@@ -13,6 +13,8 @@ from scipy import ndimage as ndi
 from skimage.feature import peak_local_max
 from skimage.segmentation import watershed
 from skimage.measure import label as sklabel, regionprops
+
+import fastmorph as fm
 from PIL import Image
 
 import inference as seg
@@ -122,11 +124,17 @@ def fuse(rgb_u8, pred):
         # recovery: any building pixel not covered -> keep as instance (coverage >= SegFormer)
         leftover = B & (inst == 0)
         lab = sklabel(leftover, connectivity=2)
-        for rp in regionprops(lab):
-            if rp.area < max(min_area // 2, 12):
-                continue
-            nid += 1
-            inst[lab == rp.label] = nid
+        # One pass instead of one full-frame comparison per component. The
+        # ids come out in the same order and with the same values: both walk
+        # the surviving labels in ascending order, and `leftover` is only
+        # true where inst is still 0, so nothing already numbered is
+        # overwritten. See fastmorph.relabel_large.
+        rel = fm.relabel_large(lab, max(min_area // 2, 12))
+        n_new = int(rel.max())
+        if n_new:
+            sel = rel > 0
+            inst[sel] = rel[sel] + nid
+            nid += n_new
 
     # ---- overlay (instances colored + roads) ----
     rng = np.random.default_rng(7)

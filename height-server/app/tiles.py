@@ -53,9 +53,24 @@ def _describe(path: Path):
 
 
 class TileIndex:
-    """DSM and DTM footprints, with the overlap query the measurement needs."""
+    """DSM and DTM footprints, with the overlap query the measurement needs.
 
-    def __init__(self):
+    One instance per epoch. The epoch's `kind` decides what the rasters in
+    `self.dsm` mean: for "dsm_dtm" they are absolute elevation and a ground
+    surface has to be found before a height exists; for "ndsm" they already
+    hold height above ground and nothing is subtracted. Keeping that on the
+    index rather than on the request is deliberate - it is a property of the
+    data, so a caller cannot get it wrong.
+    """
+
+    def __init__(self, epoch=None):
+        self.epoch = dict(epoch or config.EPOCHS[config.DEFAULT_EPOCH])
+        self.key = self.epoch["key"]
+        self.kind = self.epoch.get("kind", "dsm_dtm")
+        self.dsm_src = self.epoch.get("dsm")
+        self.dtm_src = self.epoch.get("dtm")
+        self.cache_path = (config.INDEX_PATH if self.key == "default"
+                           else config.CACHE / ("tile_index_%s.json" % self.key))
         self.dsm = []
         self.dtm = []
         self.built_at = None
@@ -68,27 +83,56 @@ class TileIndex:
         """Scan both folders. Uses the cache unless a file changed or force=True."""
         with self._lock:
             if not force and self._load_cache():
-                log.info("tile index loaded from cache: %d DSM, %d DTM",
-                         len(self.dsm), len(self.dtm))
+                log.info("[%s] tile index loaded from cache: %d DSM, %d DTM",
+                         self.key, len(self.dsm), len(self.dtm))
                 return self.summary()
 
             self.errors = []
-            self.dsm = self._scan(config.DSM_DIR, "DSM")
-            self.dtm = self._scan(config.DTM_DIR, "DTM")
+            label = "nDSM" if self.kind == "ndsm" else "DSM"
+            self.dsm = self._scan(self.dsm_src, label)
+            # An nDSM epoch has no DTM by construction, and scanning for one
+            # would report "folder does not exist" as an error on data that is
+            # complete.
+            self.dtm = (self._scan(self.dtm_src, "DTM")
+                        if self.kind != "ndsm" and self.dtm_src else [])
             self.built_at = time.time()
             self._save_cache()
-            log.info("tile index built: %d DSM, %d DTM", len(self.dsm), len(self.dtm))
+            log.info("[%s] tile index built: %d %s, %d DTM",
+                     self.key, len(self.dsm), label, len(self.dtm))
             return self.summary()
 
-    def _scan(self, folder, label):
-        if not folder.exists():
-            msg = label + " folder does not exist: " + str(folder)
+    def _scan(self, src, label):
+        """Index one source, which may be a folder of clips or a single raster.
+
+        A survey flown as 34 overlapping clips arrives as a folder; a
+        mosaicked nDSM arrives as one 50,751 x 51,313 GeoTIFF sitting beside
+        other rasters it must not be confused with. Naming the file directly
+        is the only way to index the second without dragging in its
+        neighbours, so both forms are accepted.
+        """
+        if src is None:
+            msg = label + " has no path configured"
             log.error(msg)
             self.errors.append(msg)
             return []
-        # rglob, so a folder of per-clip subfolders works as well as a flat one.
-        paths = sorted(p for p in folder.rglob("*")
-                       if p.is_file() and p.suffix.lower() in config.RASTER_EXT)
+        folder = Path(src)
+        if not folder.exists():
+            msg = label + (" file" if folder.suffix else " folder") + \
+                " does not exist: " + str(folder)
+            log.error(msg)
+            self.errors.append(msg)
+            return []
+        if folder.is_file():
+            if folder.suffix.lower() not in config.RASTER_EXT:
+                msg = "%s: %s is not a raster this server reads" % (label, folder.name)
+                log.error(msg)
+                self.errors.append(msg)
+                return []
+            paths = [folder]
+        else:
+            # rglob, so a folder of per-clip subfolders works as well as a flat one.
+            paths = sorted(p for p in folder.rglob("*")
+                           if p.is_file() and p.suffix.lower() in config.RASTER_EXT)
         if not paths:
             msg = "no rasters found under " + str(folder)
             log.error(msg)
@@ -105,16 +149,18 @@ class TileIndex:
         return out
 
     def _load_cache(self):
-        if not config.INDEX_PATH.exists():
+        if not self.cache_path.exists():
             return False
         try:
-            raw = json.loads(config.INDEX_PATH.read_text(encoding="utf-8"))
+            raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
         except Exception:
             return False
         # A cache built against other folders describes other ground.
-        if raw.get("dsm_dir") != str(config.DSM_DIR):
+        if raw.get("dsm_dir") != str(self.dsm_src):
             return False
-        if raw.get("dtm_dir") != str(config.DTM_DIR):
+        if raw.get("dtm_dir") != str(self.dtm_src):
+            return False
+        if raw.get("kind") != self.kind:
             return False
         for e in raw.get("dsm", []) + raw.get("dtm", []):
             p = Path(e["path"])
@@ -128,9 +174,11 @@ class TileIndex:
 
     def _save_cache(self):
         try:
-            config.INDEX_PATH.write_text(json.dumps({
-                "dsm_dir": str(config.DSM_DIR),
-                "dtm_dir": str(config.DTM_DIR),
+            self.cache_path.write_text(json.dumps({
+                "epoch": self.key,
+                "kind": self.kind,
+                "dsm_dir": str(self.dsm_src),
+                "dtm_dir": str(self.dtm_src),
                 "built_at": self.built_at,
                 "errors": self.errors,
                 "dsm": self.dsm,
@@ -218,8 +266,15 @@ class TileIndex:
         if cov_dsm is not None and cov_dtm is not None and cov_dsm.area:
             overlap = round(cov_dsm.intersection(cov_dtm).area / cov_dsm.area * 100, 1)
         return {
-            "dsm_dir": str(config.DSM_DIR),
-            "dtm_dir": str(config.DTM_DIR),
+            "epoch": self.key,
+            "label": self.epoch.get("label"),
+            "year": self.epoch.get("year"),
+            "platform": self.epoch.get("platform"),
+            "kind": self.kind,
+            "ground": ("zero by construction (nDSM)" if self.kind == "ndsm"
+                       else "DTM, or a ring of DSM outside the footprint"),
+            "dsm_dir": str(self.dsm_src),
+            "dtm_dir": str(self.dtm_src),
             "dsm": part(self.dsm),
             "dtm": part(self.dtm),
             "dtm_covers_pct_of_dsm": overlap,
@@ -229,4 +284,32 @@ class TileIndex:
         }
 
 
-INDEX = TileIndex()
+INDEXES = {k: TileIndex(e) for k, e in config.EPOCHS.items()}
+
+# The default epoch's index, under the name the single-epoch code used. Every
+# caller that never mentions an epoch keeps measuring exactly what it did.
+INDEX = INDEXES[config.DEFAULT_EPOCH]
+
+
+def index_for(epoch=None):
+    """The index for one epoch key, or the default. Raises KeyError if unknown.
+
+    Deliberately not forgiving. Falling back to the default epoch for a key
+    nobody recognises would answer a request for 2026 heights with 2022
+    numbers, and the caller would have no way to tell.
+    """
+    if epoch in (None, "", "default") and "default" not in INDEXES:
+        return INDEXES[config.DEFAULT_EPOCH]
+    if not epoch:
+        return INDEXES[config.DEFAULT_EPOCH]
+    return INDEXES[epoch]
+
+
+def build_all(force=False):
+    """Index every epoch. -> {key: summary}."""
+    return {k: ix.build(force=force) for k, ix in INDEXES.items()}
+
+
+def close_all_epochs():
+    for ix in INDEXES.values():
+        ix.close_all()

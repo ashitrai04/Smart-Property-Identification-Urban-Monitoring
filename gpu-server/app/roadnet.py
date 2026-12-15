@@ -89,10 +89,49 @@ WEIGHTS_PARAM = os.environ.get("ROADNET_WEIGHTS_PARAM") or _find_param_weights()
 # recall - it finds the same roads and paints less of what is not road, which
 # is the blobbiness, measured. The loader still handles both architectures, so
 # putting a v1-style checkpoint back is a path in this dict and nothing else.
-MODELS = {"param": WEIGHTS_PARAM}
-DEFAULT_VERSION = os.environ.get("ROADNET_VERSION", "param")
+WEIGHTS_V2 = os.environ.get("ROADNET_WEIGHTS_V2") or os.path.join(
+    HERE, "weights", "roadnet_dinov3_v2.pt")
+# v3 is v2 fine-tuned on the Ongole satellite years with a quarter of the
+# drone chips mixed back in so drone quality is kept. Same architecture, same
+# 439 tensors, same input contract - it is a checkpoint swap and nothing else,
+# which is why it is a line in this dict rather than a module.
+#
+# Against v2 on the road team's held-out test areas, F1 at 1 m tolerance:
+#
+#     drone 2023, 15 cm      0.916 -> 0.931
+#     satellite 2026, 30 cm  0.836 -> 0.880
+#     satellite 2017, 30 cm  0.569 -> 0.697
+#
+# The 2017 jump is the one that matters for change detection: half the
+# apparent "new road since 2017" in this city was v2 failing to see hazy
+# 2017 imagery, not road being built. On the department's own recorded
+# carriageways, measured here over 0.9 km2, recall goes 0.750 -> 0.863.
+# v3 also declines to call the railway a road, which v2 and the land-cover
+# model both do.
+#
+# v2 stays in the dict. It is the checkpoint every result before today was
+# produced with, so re-running an old job for comparison must stay possible.
+WEIGHTS_V3 = os.environ.get("ROADNET_WEIGHTS_V3") or os.path.join(
+    HERE, "weights", "roadnet_dinov3_v3.pt")
+# Two road models. "v2dino" is the DINOv3 UPerNet from the project's own
+# ortho_roads.py pipeline (epoch 9, val_f1 0.744); "param" is the frozen
+# DINOv3 + SharpDecoder trained on PARAM Rudra.
+#
+# A note for whoever reads the numbers: an earlier comparison over 1 km2 of
+# Ongole scored param at F1 0.837 and a v2-lineage checkpoint at 0.752. That
+# was model against model under the OLD post-processing. v2dino arrives with
+# its own, much more thorough geometry stage (roadnet_post.py), so the pair
+# has to be measured as a pair before either number means anything about
+# which to use.
+MODELS = {"v3dino": WEIGHTS_V3, "v2dino": WEIGHTS_V2, "param": WEIGHTS_PARAM}
+DEFAULT_VERSION = os.environ.get("ROADNET_VERSION", "v3dino")
 if DEFAULT_VERSION not in MODELS:
-    DEFAULT_VERSION = "param"
+    DEFAULT_VERSION = "v3dino"
+# If v3 has not been copied to this host yet, fall back rather than fail every
+# road job with a missing-file error: the previous checkpoint is still good.
+if DEFAULT_VERSION == "v3dino" and not os.path.exists(WEIGHTS_V3):
+    print("[roadnet] %s is absent; falling back to v2dino" % WEIGHTS_V3, flush=True)
+    DEFAULT_VERSION = "v2dino"
 
 # The default version's file. This used to be its own constant naming
 # roadnet_dinov3.pth, which outlived the file: after v1 was retired /health
@@ -133,7 +172,10 @@ STD = np.array([float(x) for x in os.environ.get(
 # The source is 3 cm, so this downsamples, which is also what makes a
 # city-sized area affordable. Raise it for speed on a large AOI; 10 cm is the
 # one to pick when precision matters more than finding every lane.
-WORK_GSD = float(os.environ.get("ROADNET_GSD", "0.20"))
+# 15 cm: the resolution ortho_roads.py works at. Every distance in
+# roadnet_post.py is in pixels at this scale, so changing it silently
+# rescales the spur, loop and merge thresholds.
+WORK_GSD = float(os.environ.get("ROADNET_GSD", "0.15"))
 # 0.45, not 0.50. Swept against centre_part_Rd_v1: the curve is flat from
 # 0.35 to 0.55 and peaks at 0.45 (F1 0.790 against 0.789 at 0.50), buying a
 # little recall for a little precision. Raise it when false road on open
@@ -144,6 +186,9 @@ THRESH = float(os.environ.get("ROADNET_THRESH", "0.45"))
 TILE = int(os.environ.get("ROADNET_TILE", "512"))
 OVERLAP = int(os.environ.get("ROADNET_OVERLAP", "64"))
 MAX_SIDE = int(os.environ.get("ROADNET_MAX_SIDE", "8192"))
+# Horizontal-flip test-time averaging, as the script runs it. Doubles the
+# forward passes; turn it off for a quick look at a large area.
+TTA = os.environ.get("ROADNET_TTA", "1").strip().lower() not in ("0", "false", "no")
 
 # The checkpoint is stored fp16: 316.2 M parameters = 632 MB. Well under that
 # and the file is incomplete rather than merely a different build.
@@ -157,6 +202,16 @@ _lock = threading.Lock()
 LOAD_INFO = {"loaded": False, "weights": WEIGHTS, "device": DEVICE}
 LOADS = {v: {"loaded": False, "weights": p, "device": DEVICE}
          for v, p in MODELS.items()}
+
+
+def _is_dino(m):
+    """Is this the DINOv3 v2 road model, rather than the SharpDecoder one?
+
+    Asked of the built module rather than the file, because the two take
+    different input scaling and different tiling and the wrong pairing loads
+    cleanly and predicts very little.
+    """
+    return type(m).__name__ == "DinoRoad"
 
 
 def _load(version=None):
@@ -229,7 +284,12 @@ def _load(version=None):
                 f"(e.g. missing={miss[:3]}, unexpected={unexp[:3]}). Do not "
                 f"trust predictions from this pair.")
         m = m.to(DEVICE).eval()
-        if FP16:
+        # The DINOv3 road model must stay fp32: its forward casts the input
+        # with .float() before normalising, so half weights meet a float32
+        # activation inside the patch embedding. Precision comes from
+        # bfloat16 autocast at inference instead, which is how it was run
+        # when it was trained.
+        if FP16 and not _is_dino(m):
             m = m.half()
         _models[version] = m
         info = dict(loaded=True, weights=WEIGHTS, device=DEVICE,
@@ -251,8 +311,14 @@ def _norm(rgb):
     return np.ascontiguousarray(x.transpose(2, 0, 1))
 
 
-def probability(rgb, version=None):
+def probability(rgb, version=None, tta=None, gsd=None):
     """Road probability for an RGB array, tiled with a feathered blend.
+
+    `tta` overrides the module default for one call. Land cover turns it
+    off: there the road probability is one channel of nine feeding an
+    argmax, the flip pass costs as much as the forward pass, and it was
+    measured to move the composed result by less than a thousandth of an
+    IoU point. The road PRODUCT keeps it on, where the mask is the answer.
 
     Tiles are blended with a cosine window rather than averaged on a hard
     seam: a hard seam leaves a faint grid in the probability field, and after
@@ -260,6 +326,20 @@ def probability(rgb, version=None):
     blobbiness this model is meant to avoid.
     """
     m = _load(version)
+    if _is_dino(m):
+        # The DINOv3 model has its own window: a 154 m tile resampled so the
+        # encoder always sees 512 px at 30 cm, horizontal-flip TTA, triangular
+        # blend. It is the script's `predict`, unchanged, and it must not be
+        # fed through the cosine-window path below, which normalises
+        # differently and tiles at a different size.
+        #
+        # `gsd` is the pixel size of `rgb` and it matters. Left out, predict
+        # assumed 15 cm and halved unconditionally, so a 30 cm satellite tile
+        # reached the model at 60 cm - half the scale it was trained on.
+        import roadnet_arch
+        return roadnet_arch.predict(
+            m, rgb, tta=TTA if tta is None else bool(tta), device=DEVICE,
+            gsd=gsd)
     h, w = rgb.shape[:2]
     if max(h, w) > MAX_SIDE:
         raise HTTPException(413, f"image is {w}x{h}; the limit is {MAX_SIDE} px "

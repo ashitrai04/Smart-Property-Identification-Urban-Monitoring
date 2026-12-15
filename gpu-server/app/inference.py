@@ -21,6 +21,8 @@ from scipy.spatial import cKDTree
 from skimage.measure import label, regionprops
 from skimage.morphology import disk, skeletonize
 import networkx as nx
+
+import fastmorph as fm
 from PIL import Image
 
 # ───────── classes ─────────
@@ -234,12 +236,11 @@ class _UF:
 
 
 def _remove_small_cc(binary, min_size):
+    # One pass over the frame rather than one per component, and the same
+    # dtype back as went in - heal_roads hands the result to cv2.line, which
+    # will not take a bool array. See fastmorph.keep_large.
     lbl = label(binary, connectivity=2)
-    out = np.zeros_like(binary)
-    for p in regionprops(lbl):
-        if p.area >= min_size:
-            out[lbl == p.label] = 1
-    return out
+    return fm.keep_large(lbl, min_size, dtype=binary.dtype)
 
 
 def _skel_neighbors(skel, r, c, visited):
@@ -263,13 +264,13 @@ def _angle_diff(a, b):
 
 def heal_roads(road_bin, close_px=2, width_px=2, max_gap=120, angle_tol_deg=45.0, walk=12, min_area=120):
     road = _remove_small_cc(road_bin, min_area)
-    road = ndimage.binary_closing(road, structure=disk(close_px)).astype(np.uint8)
+    road = fm.binary_closing(road, disk(close_px)).astype(np.uint8)
     skel = skeletonize(road.astype(bool))
     su8 = skel.astype(np.uint8); k = np.ones((3, 3), np.uint8); k[1, 1] = 0
     nc = cv2.filter2D(su8, -1, k)
     rows, cols = np.where((su8 == 1) & (nc == 1))
     if len(rows) < 2:
-        return ndimage.binary_dilation(road.astype(bool), structure=disk(width_px)).astype(np.uint8)
+        return fm.binary_dilation(road.astype(bool), disk(width_px)).astype(np.uint8)
     eps, angs = [], []
     for r0, c0 in zip(rows, cols):
         visited = {(r0, c0)}; r, c = r0, c0
@@ -296,7 +297,7 @@ def heal_roads(road_bin, close_px=2, width_px=2, max_gap=120, angle_tol_deg=45.0
             if ci == 0 or cj == 0 or dsu.same(ci, cj): continue
             cv2.line(road, (int(pts[i][1]), int(pts[i][0])), (int(pts[j][1]), int(pts[j][0])), 1, thickness=width_px)
             dsu.union(ci, cj)
-    return ndimage.binary_dilation(road.astype(bool), structure=disk(width_px)).astype(np.uint8)
+    return fm.binary_dilation(road.astype(bool), disk(width_px)).astype(np.uint8)
 
 
 def _heal(pred, avg_prob):

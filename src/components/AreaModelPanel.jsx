@@ -1,14 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import mapboxgl from "mapbox-gl";
 import { Download, Play, Ruler, Square } from "lucide-react";
 import { Button, Pill } from "./ui";
-import { gpuBase, gpuOnlyFetch, useGpuStatus } from "../lib/modelApi";
+import { beginGpuWork, gpuBase, gpuOnlyFetch, useGpuStatus } from "../lib/modelApi";
 import {
     floorBin, heightFetch, heightsAvailable, lastHeightProbe, measureFeatures,
     summarise,
 } from "../lib/heights";
 import { logActivity } from "../lib/activityLog";
 import { takeFromMap } from "../lib/mapHandoff";
+import { registerTour, unregisterTour } from "../tour/tourBus";
+import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
+import SendReportPanel from "./SendReportPanel";
+import { LAYER_COLOUR as C } from "../lib/layerPalette";
 
 /*
  * Run a model over the polygon drawn on the map, and watch it work.
@@ -36,7 +40,12 @@ const CENTRE = "area-model-centreline";
 // the server from the same palette the legend is built from.
 const LC_SRC = "area-landcover-src";
 const LC_LAYER = "area-landcover-raster";
-const LC_MIN_OPACITY = 0.8;
+// How strongly a class raster is drawn over the imagery. A class map IS the
+// answer rather than an annotation on top of one, so it starts strong - but
+// at 0.8 the ground underneath disappears, and the first thing anyone asks of
+// a classification is whether it agrees with what is actually there. 0.75
+// keeps the imagery legible through it while the colours still read.
+const LC_MIN_OPACITY = 0.75;
 
 /*
  * Height written on each roof.
@@ -68,27 +77,93 @@ const LABEL_MINZOOM = 16.5;
  * for the same four classes would be worse than an imperfect shared one.
  */
 const LAYER_COLOURS = {
-    buildings: "#FF4FD8",
-    roads: "#22D3EE",
-    road_centrelines: "#FDE047",
-    water: "#38BDF8",
-    waterbodies: "#38BDF8",
-    open: "#FBBF24",
-    openareas: "#FBBF24",
+    /*
+     * Taken from the shared palette so a result drawn here matches the layer
+     * rail exactly. This table used to hold its own values, and roads were
+     * cyan here while the same roads were pale slate in the rail - two
+     * colours for one thing, on one screen.
+     */
+    buildings: C.buildings,
+    roads: C.roads,
+    road_centrelines: C.road_centrelines,
+    water: C.waterbodies,
+    waterbodies: C.waterbodies,
+    waterlog: C.waterlog,
+    encroachment: C.encroachment,
+    road_damage: C.road_damage,
+    pothole_depth: C.pothole_depth,
+    open: C.openareas,
+    openareas: C.openareas,
+    /*
+     * Floor-change verdicts. These are a result class, not a thing on the
+     * ground, so they take the four hues the land-use palette above leaves
+     * free rather than borrowing one and meaning something else by it.
+     *
+     * Rose and violet are the two findings worth walking out to; green says
+     * the 2022 height agrees with what the survey recorded; grey says the
+     * record or the measurement is missing, which is not a finding at all.
+     * Rose against green is the one pairing deuteranopia flattens, so they
+     * are also far apart in lightness (L 55 against 78) - distinguishable
+     * without hue, and the panel prints the count beside each swatch anyway.
+     */
+    "vertical-growth": "#F43F5E",
+    "possible-removal": "#A855F7",
+    consistent: "#4ADE80",
+    unassessed: "#94A3B8",
 };
 
 /*
- * How the road model's output is cleaned up. The model returns a probability
- * per pixel; left alone that thresholds into a blobby mask with sawtooth
- * edges, so the server rebuilds geometry from it. Smooth is the default on
- * evidence: scored against the labels the model was tested on, it gives up
- * almost nothing against the raw mask (F1 0.786 against 0.790) while corridor,
- * which imposes a slowly varying width, measures 0.783. Both return
- * centrelines.
+ * What a result layer is called in the legend, where the layer's own name is
+ * a key rather than English. Only the names that need it appear here; anything
+ * missing falls back to the name the server sent, which is right for
+ * "buildings" and "roads" and wrong for "vertical-growth".
+ *
+ * The one-line note matters more than usual for the floor-change classes: a
+ * swatch tells you which polygons are which, but not that "consistent" means
+ * the 2022 measurement agreed with the record rather than that the building
+ * was unchanged - and those are different claims.
+ */
+const LAYER_LABELS = {
+    "vertical-growth": "Vertical growth",
+    "possible-removal": "Possible removal",
+    consistent: "Consistent",
+    unassessed: "Unassessed",
+    road_centrelines: "Road centrelines",
+};
+
+const LAYER_NOTES = {
+    "vertical-growth": "above its 2017 class",
+    "possible-removal": "far below, or not found",
+    consistent: "agrees with the record",
+    unassessed: "not enough to judge",
+};
+
+/*
+ * How the road model's output is drawn.
+ *
+ * The model returns a probability per pixel. Left alone that thresholds into
+ * a blobby mask with sawtooth edges, and every one of the three older modes
+ * below works on that mask - they smooth whatever shape the model drew,
+ * including the places where it drew a field.
+ *
+ * Neat is different in kind and is the default. It is the road package's own
+ * third stage (render_roads.py): the network is noded, cleaned and cut into
+ * roads at their junctions, each road is given one measured width, and the
+ * surface is rebuilt by buffering those centrelines - flat ends, with each
+ * junction filled by the straight-sided polygon spanned by the roads meeting
+ * there. Nothing is drawn that is not a road's width either side of a
+ * measured centreline, which is what removes the wedges and blobs the mask
+ * modes produce.
+ *
+ * On the older modes, scored against the labels the model was tested on,
+ * smooth gave up almost nothing against the raw mask (F1 0.786 against 0.790)
+ * and corridor measured 0.783. All four return centrelines.
  */
 const ROAD_REG = [
+    { id: "neat", label: "Neat — drawn from the measured network",
+      note: "one width per road, flat ends, straight-sided junctions" },
     { id: "smooth", label: "Smooth — follow the road edge",
-      note: "most accurate; keeps true width at junctions and laybys" },
+      note: "regularizes the mask; keeps true width at junctions and laybys" },
     { id: "corridor", label: "Corridor — centreline + width",
       note: "most uniform shapes; slightly less faithful where width varies" },
     { id: "none", label: "Raw — no regularization",
@@ -148,6 +223,23 @@ function heightLabel(p) {
     return f ? `${h}\n${f}` : h;
 }
 
+/*
+ * Heights are a drone product.
+ *
+ * The DSM and DTM are the Ongole 2022 drone survey: one flight, one epoch,
+ * covering the flight's own footprint. Satellite imagery is 2017 and 2026 and
+ * covers more ground, so measuring a satellite footprint against that surface
+ * gives the wrong epoch where the flight reached and nothing where it did
+ * not. The server mirrors this rule per job; the same test is spelled out
+ * here so the first windows of a run are not measured before the first
+ * status comes back. Kept as one function because the server's own rule is
+ * also "kind starts with sat" (buildings.variant_for).
+ */
+const isSatellite = (kind) => String(kind || "").trim().toLowerCase().startsWith("sat");
+const DRONE_ONLY_HEIGHTS =
+    "Heights come from the 2022 drone survey's DSM and DTM, so they are only "
+    + "measured on drone imagery";
+
 const FLOOR_COLOURS = ["#CCFBF1", "#7FE8DA", "#2DD4BF", "#14B8A6", "#0D9488", "#0B6B63"];
 const UNMEASURED = "#64748B";          // --text-mute: present, but no height
 const FLOOR_LABELS = ["1 (G)", "2 (G+1)", "3 (G+2)", "4 (G+3)", "5 (G+4)", "6+"];
@@ -167,6 +259,21 @@ function fmt(s) {
 
 const ring = (coords) => ({ type: "Polygon", coordinates: [coords] });
 
+/**
+ * What to call the class key above a finished raster result.
+ *
+ * Taken from the task the server named rather than from a ternary here: with
+ * four raster models the old `=== "waterchange" ? ... : "Land cover"` labelled
+ * both building and vegetation change as "Land cover". The "(2 epochs)" suffix
+ * belongs on the model picker, where it tells you what to supply; over a
+ * result it is just noise.
+ */
+function legendTitle(tasks, id) {
+    const label = tasks.find((t) => t.id === id)?.label;
+    if (!label) return id === "landcover" ? "Land cover" : "Result";
+    return label.replace(/\s*\(2 epochs\)\s*$/, "");
+}
+
 export default function AreaModelPanel({ map, aoiFeatures }) {
     const [tasks, setTasks] = useState([]);
     const [task, setTask] = useState("hisup");
@@ -175,10 +282,27 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     // versions in every branch - that is how a v3 ends up with no controls.
     const isRoad = task === "roadnet" || task === "roadnet_v2";
     const isLand = task === "landcover";
-    const isWater = task === "waterchange";
-    // Both draw their result as a class raster rather than vectors.
-    const isRasterTask = isLand || isWater;
+    // Which tasks compare two dates is the server's answer, not ours: every
+    // one of them declares needs:["imagery_id","imagery_id_b"] in AREA_TASKS.
+    // Asking the task list means a change model added later gets its second
+    // epoch picker for free. Naming one task here is what left building and
+    // vegetation change with no way to pick a second date at all, while the
+    // server refused every run they could submit.
+    const isTwoEpoch = (tasks.find((t) => t.id === task)?.needs || [])
+        .includes("imagery_id_b");
+    // A task that declares `epochs` has its two dates fixed by what exists,
+    // not chosen. Floor change compares the 2017 municipal survey against the
+    // 2022 DSM, and those are the only two floor records there are - showing
+    // the imagery picker would invite a choice the server ignores.
+    const fixedEpochs = tasks.find((t) => t.id === task)?.epochs || null;
+    // These draw their result as a class raster rather than vectors.
+    const isRasterTask = isLand || isTwoEpoch;
     const [lcLegend, setLcLegend] = useState(null);   // rows, with this run's shares
+    // Which task actually produced the rows above. The heading has to come
+    // from this and not from the select, or switching the model re-labels a
+    // finished result as something it is not — land-cover shares appearing
+    // under a "Water change" heading, which is worse than showing nothing.
+    const [lcTask, setLcTask] = useState(null);
     // Whether a class/change raster is on the map. Kept apart from the legend
     // on purpose: the overlay can be drawn and readable while its key is
     // still in flight or has failed, and losing the opacity slider in that
@@ -186,7 +310,21 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const [lcShown, setLcShown] = useState(false);
     const [imagery, setImagery] = useState([]);      // rasters the server can run on
     const [imageryId, setImageryId] = useState("");  // "" = let the server pick
-    const [imageryIdB, setImageryIdB] = useState(""); // water change: the second epoch
+    const [imageryIdB, setImageryIdB] = useState(""); // two-epoch tasks: the later epoch
+
+    // `scales` are TARGET ground sample distances in metres, not multipliers,
+    // so a preset tuned for the 3 cm drone ortho asks the model to work at
+    // 0.08-0.15 m. On a raster coarser than that it is an upsample, which
+    // invents no detail and blurs the edges the model keys on. Measured on one
+    // AOI, back when a single drone checkpoint read everything: 30 buildings
+    // on the 0.03 m drone ortho, 0 on the 0.28 m satellite, same preset and
+    // same card - and it reported "nothing was found in that area", which
+    // reads as a broken model rather than the wrong input.
+    //
+    // Satellite imagery no longer goes down that path: it has its own
+    // checkpoint, run at its own 0.30 m, so the warning is suppressed for it
+    // in coarseForHisup below. This is now only about a coarse DRONE raster.
+    // Auto ("") picks the finest raster, so it is never the coarse case.
     const [job, setJob] = useState(null);
     const [count, setCount] = useState(0);
     const [done, setDone] = useState(false);
@@ -198,11 +336,59 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const [byFloors, setByFloors] = useState(false);  // colour by storeys, not identity
     const [labels, setLabels] = useState(true);       // height written on each roof
     const [quality, setQuality] = useState("fast");
-    const [roadReg, setRoadReg] = useState("smooth");
+    const [roadReg, setRoadReg] = useState("neat");
+
+    // See the note by imageryId. Bound to the preset's own coarsest target so
+    // it stays true if the presets are ever retuned, rather than a second
+    // threshold that could drift away from the one that decides the run.
+    const coarseForHisup = useMemo(() => {
+        if (task !== "hisup" || !imageryId) return null;
+        const im = imagery.find((x) => x.id === imageryId);
+        const gsd = Number(im?.gsd_m);
+        if (!gsd) return null;
+        /*
+         * Not for satellite imagery any more.
+         *
+         * This warning compares the picked raster against the QUALITY
+         * preset's scales, and its whole claim — "0.30 m would be upsampled
+         * 2.4x, which blurs roof edges and usually finds nothing" — was true
+         * when one checkpoint, fine-tuned on the 3 cm drone ortho, read
+         * every image. It is not true now. A satellite raster is read by the
+         * satellite checkpoint, which the server runs at its own native
+         * 0.30 m and whose scales override whatever the preset sends
+         * (buildings.VARIANTS, jobs._run_hisup). Nothing is upsampled, and
+         * the run does not find nothing: measured on the same 0.1 km² AOI,
+         * 32 buildings on the 2017 scene and 85 on 2026.
+         *
+         * Leaving it up told the operator the result they were about to get
+         * was worthless, directly above a result that is not.
+         */
+        if (isSatellite(im?.kind)) return null;
+        const scales = (QUALITY.find((x) => x.id === quality) || QUALITY[0]).scales;
+        const coarsest = Math.max(...scales);
+        if (gsd <= coarsest) return null;
+        const finest = Math.min(...scales);
+        return { gsd: gsd.toFixed(2), finest, coarsest,
+                 factor: (gsd / finest).toFixed(1), trained: "0.03" };
+    }, [task, imageryId, imagery, quality]);
     const [saving, setSaving] = useState(false);
     const [submitting, setSubmitting] = useState(false);
 
     const heightOkRef = useRef(false);
+    /*
+     * Whether this run's footprints may be measured at all.
+     *
+     * Separate from heightOkRef, which only says whether the DSM machine is
+     * answering. The DSM and DTM are the Ongole 2022 DRONE survey — one
+     * flight, one epoch, the flight's own footprint — so a 2017 or 2026
+     * satellite footprint measured against it gets a height from the wrong
+     * epoch inside the flight and nothing outside it. It reads as measured,
+     * which is worse than blank. The server settles it per job (it knows its
+     * imagery even when we let it choose) and the poll adopts that answer;
+     * this is seeded from the picked imagery so the first windows, which
+     * arrive before the first status, are not measured either.
+     */
+    const heightsApplyRef = useRef(true);
     const measuringRef = useRef(0);                   // batches still in flight
 
     const featsRef = useRef([]);          // every feature drawn so far
@@ -214,15 +400,46 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     // poll tick that read the current value would finish one model's job by
     // drawing another model's result.
     const taskRef = useRef(task);
+    // Which tasks produce a class raster instead of vectors, as the server
+    // declares it. A poll tick cannot read `tasks` without going stale, and a
+    // hardcoded list here is what left the two new change models fetching an
+    // empty feature collection and reporting a finished job with nothing on
+    // the map, so keep the server's answer in a ref instead.
+    const rasterIdsRef = useRef(new Set(["landcover", "waterchange"]));
+    useEffect(() => {
+        const ids = tasks.filter((t) => t.kind === "raster").map((t) => t.id);
+        if (ids.length) rasterIdsRef.current = new Set(ids);
+    }, [tasks]);
     // Bumped on every run. A poll tick that belongs to an older run checks this
     // and stops, so stale results can never land in a newer run's layer.
     const runRef = useRef(0);
     const settleRef = useRef(null);
     const sinceRef = useRef(0);
+    const inFlightRef = useRef(false);    // a poll is out; do not start another
     const gpu = useGpuStatus();
 
     const hasAoi = Array.isArray(aoiFeatures) && aoiFeatures.length > 0;
     const running = job && (job.status === "queued" || job.status === "running");
+
+    /* The drawn area as one geometry — the same union `start` submits to the
+       server, so the block a report is addressed to is the block the model
+       actually ran in. */
+    const aoiGeometry = useMemo(() => {
+        if (!Array.isArray(aoiFeatures) || !aoiFeatures.length) return null;
+        if (aoiFeatures.length === 1) return aoiFeatures[0].geometry;
+        return { type: "MultiPolygon", coordinates: aoiFeatures.map((f) => f.geometry.coordinates) };
+    }, [aoiFeatures]);
+
+    /*
+     * While a job is in flight, tell the model API not to write the server
+     * off over a slow reply. The tunnel is slowest exactly here - this job's
+     * polling and its result tiles are what is loading it - and declaring it
+     * offline would stop the polling this panel depends on.
+     */
+    useEffect(() => {
+        if (!running) return undefined;
+        return beginGpuWork();
+    }, [running]);
 
     useEffect(() => {
         let gone = false;
@@ -243,7 +460,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const push = useCallback(() => {
         if (!map) return;
         const data = { type: "FeatureCollection", features: featsRef.current };
-        const src = map.getSource(SRC);
+        const src = getSourceSafe(map, SRC);
         if (src) { src.setData(data); return; }
         map.addSource(SRC, { type: "geojson", data });
         map.addLayer({
@@ -321,13 +538,13 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
      * fills with "layer does not exist" on every render.
      */
     const hasLayers = useCallback(
-        () => !!map && !!map.getLayer(FILL) && !!map.getLayer(LINE), [map]);
+        () => !!map && !!hasLayer(map, FILL) && !!hasLayer(map, LINE), [map]);
 
     useEffect(() => {
         if (!hasLayers()) return;
         map.setPaintProperty(FILL, "fill-opacity", opacity);
         map.setPaintProperty(LINE, "line-opacity", Math.min(1, opacity + 0.35));
-        if (map.getLayer(CENTRE)) {
+        if (hasLayer(map, CENTRE)) {
             map.setPaintProperty(CENTRE, "line-opacity", Math.min(1, opacity + 0.35));
         }
     }, [map, opacity, hasLayers]);
@@ -342,7 +559,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     }, [map, byFloors, hasLayers]);
 
     useEffect(() => {
-        if (!map || !map.getLayer(LABEL)) return;
+        if (!map || !hasLayer(map, LABEL)) return;
         map.setLayoutProperty(LABEL, "visibility", labels ? "visible" : "none");
     }, [map, labels]);
 
@@ -354,36 +571,204 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
      * trust must not look alike on the map.
      */
     useEffect(() => {
-        if (!map || !heights?.measured) return;
+        // Bound whenever there is anything worth reading on a click: a
+        // measured height, or the municipal record the feature carries. The
+        // second is new — a building that is in the ULB's books should say so
+        // when you click it, not only in the download.
+        if (!map || !(heights?.measured || job?.id)) return;
         const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
             ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
         const row = (k, v) =>
             `<div class="popup-row"><span class="popup-key">${esc(k)}</span>` +
             `<span class="popup-value">${esc(v ?? "—")}</span></div>`;
 
+        /*
+         * A road corridor answers a different question from a building, so it
+         * gets its own popup rather than a building's with the rows blank.
+         * What an operator wants from a clicked road is which recorded
+         * segment it is and whether the surface matches the books.
+         */
+        const roadRows = (p) => {
+            const rows = [];
+            if (p.RD_NAME) rows.push(row("Road", p.RD_NAME));
+            if (p.RD_ID) rows.push(row("RD_ID", p.RD_ID));
+            if (p.ROAD_CODE) rows.push(row("ROAD_CODE", p.ROAD_CODE));
+            if (p.RD_TYPE) {
+                rows.push(row("Class", `${p.RD_TYPE}${p.rd_type_name ? ` · ${p.rd_type_name}` : ""}`));
+            }
+            if (p.WRD_ID) rows.push(row("Ward", p.WRD_ID));
+            if (p.LOCALITY) rows.push(row("Locality", p.LOCALITY));
+            if (p.MTD_BY) rows.push(row("Maintained by", p.MTD_BY));
+            if (p.CON_MAT) rows.push(row("Surface", p.CON_MAT));
+            if (p.length_m != null) rows.push(row("Length", `${Number(p.length_m).toFixed(1)} m`));
+            if (p.area_m2 != null) rows.push(row("Surface area", `${p.area_m2} m²`));
+            if (p.width_measured_m != null) {
+                rows.push(row("Width measured", `${p.width_measured_m} m`));
+            }
+            if (p.width_recorded_m != null) {
+                rows.push(row("Width recorded",
+                    `${p.width_recorded_m} m${p.width_basis ? ` · ${p.width_basis}` : ""}`));
+            }
+            if (p.width_delta_m != null) {
+                const d = Number(p.width_delta_m);
+                rows.push(row("Difference", `${d > 0 ? "+" : ""}${d.toFixed(2)} m`));
+            }
+            if (p.width_finding) rows.push(row("Finding", p.width_finding));
+            // The model's own mean probability over this feature's pixels -
+            // not a derived score, the number the model produced.
+            if (p.confidence != null) {
+                rows.push(row("Confidence", `${Math.round(Number(p.confidence) * 100)}%`));
+            }
+            if (!p.RD_ID && p.segment_match) rows.push(row("Record", p.segment_match));
+            if (p.segments_touched > 1) {
+                rows.push(row("Crosses", `${p.segments_touched} recorded segments`));
+            }
+            return rows;
+        };
+
         const onClick = (e) => {
             const p = e.features?.[0]?.properties;
             if (!p) return;
+            // A road feature is one that was matched against the road network
+            // or drawn as a centreline; nothing else carries these.
+            const isRoadFeature = p.segment_match != null || p.width_finding != null
+                || String(p.layer || "").toLowerCase().startsWith("road");
+            if (isRoadFeature) {
+                const rows = roadRows(p);
+                if (!rows.length) return;
+                new mapboxgl.Popup({ maxWidth: "280px" }).setLngLat(e.lngLat)
+                    .setHTML(`<div class="popup-title">Road</div>${rows.join("")}`)
+                    .addTo(map);
+                return;
+            }
             const rows = [];
-            if (p.height_m != null) {
+            /*
+             * A change feature carries TWO heights, one per date, and the
+             * single `height_m` of a detection run is absent. Read the pair
+             * first: falling through to the single-height block showed
+             * "Height — not measured" on a building whose height had been
+             * measured twice.
+             *
+             * The epoch labels are shown next to each number on purpose. A
+             * bare "6.8 m / 10.2 m" invites the reader to subtract them, and
+             * the figure worth subtracting is `height_delta_m`, which has the
+             * offset between the two surfaces already removed - see
+             * gpu-server/app/heightchange.py.
+             */
+            const hasPair = p.height_t1_m != null || p.height_t2_m != null;
+            if (hasPair) {
+                const ep = (k, fallback) => p[k] || fallback;
+                if (p.height_t1_m != null) {
+                    rows.push(row(`Height ${ep("height_epoch_t1", "earlier")}`,
+                        `${Number(p.height_t1_m).toFixed(2)} m`));
+                }
+                if (p.height_t2_m != null) {
+                    rows.push(row(`Height ${ep("height_epoch_t2", "later")}`,
+                        `${Number(p.height_t2_m).toFixed(2)} m`));
+                }
+                if (p.height_delta_m != null) {
+                    const d = Number(p.height_delta_m);
+                    rows.push(row("Height change",
+                        `${d > 0 ? "+" : ""}${d.toFixed(2)} m`));
+                }
+                if (p.floor_delta_est != null && Number(p.floor_delta_est) !== 0) {
+                    const n = Number(p.floor_delta_est);
+                    rows.push(row("Storeys", `${n > 0 ? "+" : ""}${n}`));
+                }
+                if (p.height_verdict) {
+                    rows.push(row("Height verdict", {
+                        "vertical-growth": "grew taller",
+                        "vertical-reduction": "became shorter",
+                        "height-consistent": "no height change",
+                        "built-up": "new, this is its height",
+                        "height-removed": "this height has gone",
+                        "earlier-surface-empty": "earlier surface read flat here",
+                        "implausible": "the two dates disagree too much to use",
+                        unassessed: "not measurable on both dates",
+                    }[p.height_verdict] || p.height_verdict));
+                }
+                if (p.height_confidence) {
+                    rows.push(row("Confidence in that", p.height_confidence));
+                }
+                /*
+                 * Elevation disagreeing with the footprint pass is a finding
+                 * in its own right, and the one an operator should see before
+                 * going out to the plot.
+                 */
+                if (p.height_contradicts_footprint === true
+                    || p.height_contradicts_footprint === "true") {
+                    rows.push(row("Check", "elevation disagrees with this call"));
+                }
+                if (p.height_note) rows.push(row("Why", p.height_note));
+            } else if (p.height_m != null) {
                 rows.push(row("Height", `${Number(p.height_m).toFixed(2)} m`));
-                rows.push(row("Storeys", p.floor_label || p.floors));
+                /*
+                 * These four come from the separate height pass over a saved
+                 * result, not from the measurement a run makes as it goes, so
+                 * each is shown only when it is there. "Ground from" in
+                 * particular used to fall through to "estimated around it"
+                 * whenever the field was absent, which asserted something we
+                 * had not been told; and "Storeys" showed a dash directly
+                 * above a populated TFLOR, which is the same number by
+                 * another name.
+                 */
+                const storeys = p.floor_label || p.floors;
+                if (storeys != null) rows.push(row("Storeys", storeys));
                 if (p.ground_elev_m != null) rows.push(row("Ground", `${p.ground_elev_m} m`));
                 if (p.roof_elev_m != null) rows.push(row("Roof", `${p.roof_elev_m} m`));
-                rows.push(row("Ground from", p.height_source === "dtm"
-                    ? "surveyed DTM" : "estimated around it"));
+                if (p.height_source) {
+                    rows.push(row("Ground from", p.height_source === "dtm"
+                        ? "surveyed DTM" : "estimated around it"));
+                }
             } else {
                 rows.push(row("Height", "not measured"));
             }
             if (p.area_m2 != null) rows.push(row("Footprint", `${p.area_m2} m²`));
-            if (p.quality && p.quality !== "good") {
+
+            /*
+             * The municipal record, in the department's own field names.
+             * Same spelling as the handover file on purpose: an operator who
+             * reads BLD_ID here and BLD_ID in the shapefile never has to ask
+             * whether they are the same attribute.
+             */
+            if (p.BLD_ID) {
+                rows.push(row("BLD_ID", p.BLD_ID));
+                if (p.PCL_ID) rows.push(row("PCL_ID", p.PCL_ID));
+                if (p.OLD_H_NO) rows.push(row("House no.", p.OLD_H_NO));
+                if (p.WARD_NO != null) rows.push(row("Ward", p.WARD_NO));
+                if (p.LOCALITY) rows.push(row("Locality", p.LOCALITY));
+                if (p.ROAD_NAME) rows.push(row("Road", p.ROAD_NAME));
+                if (p.LU_CODE) {
+                    rows.push(row("Land use", `${p.LU_CODE} · ${p.LUSE_DET || ""}`.trim()));
+                }
+                if (p.TFLOR != null) rows.push(row("Floors (TFLOR)", p.TFLOR));
+                if (p.record_match) rows.push(row("Record", p.record_match));
+                // The comparison the SOP asks for, where both numbers exist.
+                if (p.area_m2_recorded != null) {
+                    rows.push(row("Recorded footprint", `${p.area_m2_recorded} m²`));
+                    if (p.area_delta_m2 != null) {
+                        const d = Number(p.area_delta_m2);
+                        rows.push(row("Difference",
+                            `${d > 0 ? "+" : ""}${d.toFixed(1)} m²`));
+                    }
+                }
+                if (p.lu_source && p.lu_source !== "none") {
+                    rows.push(row("Use from", p.lu_source));
+                }
+            }
+
+            // The height pass calls it `quality`; a height measured inside the
+            // run calls it `measurement_quality`. Reading only the first meant
+            // a footprint the server had flagged as rough said nothing at all.
+            const q = p.quality || p.measurement_quality;
+            if (q && q !== "good") {
                 const why = {
                     no_dsm: "outside the DSM coverage",
                     low_pixels: "too few pixels to measure",
                     below_min_height: "below the minimum building height",
                     rough: "uneven roof — tree overhang, or two buildings merged",
                     no_ground: "no ground level could be established",
-                }[p.quality] || p.quality;
+                }[q] || q;
                 rows.push(row("Note", why));
             }
             new mapboxgl.Popup({ maxWidth: "260px" }).setLngLat(e.lngLat)
@@ -392,27 +777,51 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         };
         const enter = () => { map.getCanvas().style.cursor = "pointer"; };
         const leave = () => { map.getCanvas().style.cursor = ""; };
-        map.on("click", FILL, onClick);
-        map.on("mouseenter", FILL, enter);
-        map.on("mouseleave", FILL, leave);
+        // Centrelines are in their own layer, and they are where the width
+        // comparison lives - so they must be clickable too, not only the
+        // corridor polygon under them.
+        for (const id of [FILL, CENTRE]) {
+            map.on("click", id, onClick);
+            map.on("mouseenter", id, enter);
+            map.on("mouseleave", id, leave);
+        }
         return () => {
-            map.off("click", FILL, onClick);
-            map.off("mouseenter", FILL, enter);
-            map.off("mouseleave", FILL, leave);
+            for (const id of [FILL, CENTRE]) {
+                map.off("click", id, onClick);
+                map.off("mouseenter", id, enter);
+                map.off("mouseleave", id, leave);
+            }
             try { leave(); } catch { /* map already gone */ }
         };
-    }, [map, heights]);
+    }, [map, heights, job]);
 
     const clearLayer = useCallback(() => {
         if (!map) return;
-        for (const id of [LABEL, CENTRE, FILL, LINE]) { try { map.getLayer(id) && map.removeLayer(id); } catch { /* gone */ } }
-        try { map.getSource(SRC) && map.removeSource(SRC); } catch { /* gone */ }
-        try { map.getLayer(LC_LAYER) && map.removeLayer(LC_LAYER); } catch { /* gone */ }
-        try { map.getSource(LC_SRC) && map.removeSource(LC_SRC); } catch { /* gone */ }
+        for (const id of [LABEL, CENTRE, FILL, LINE]) { try { hasLayer(map, id) && map.removeLayer(id); } catch { /* gone */ } }
+        try { hasSource(map, SRC) && map.removeSource(SRC); } catch { /* gone */ }
+        try { hasLayer(map, LC_LAYER) && map.removeLayer(LC_LAYER); } catch { /* gone */ }
+        try { hasSource(map, LC_SRC) && map.removeSource(LC_SRC); } catch { /* gone */ }
         featsRef.current = [];
         setLcLegend(null);
         setLcShown(false);
+        setLcTask(null);
     }, [map]);
+
+    /*
+     * A finished result belongs to the model that produced it. Switching the
+     * select therefore throws it away rather than leaving it on the map: the
+     * download links point at the old job, and the shares answer a question
+     * the operator has just stopped asking. Skipped on first render, where
+     * there is nothing to clear.
+     */
+    const lastTask = useRef(task);
+    useEffect(() => {
+        if (lastTask.current === task) return;
+        lastTask.current = task;
+        clearLayer();
+        setDone(false); setJob(null); setCount(0);
+        setErr(""); setHeights(null); setHeightNote("");
+    }, [task, clearLayer]);
 
     /*
      * Draw a finished land-cover job as map tiles, and fetch its key.
@@ -427,14 +836,20 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         if (!map) return;
         const base = gpuBase();
         if (!base) { setErr("The GPU server address is not known, so the class tiles cannot be loaded."); return; }
-        try { map.getLayer(LC_LAYER) && map.removeLayer(LC_LAYER); } catch { /* gone */ }
-        try { map.getSource(LC_SRC) && map.removeSource(LC_SRC); } catch { /* gone */ }
+        try { hasLayer(map, LC_LAYER) && map.removeLayer(LC_LAYER); } catch { /* gone */ }
+        try { hasSource(map, LC_SRC) && map.removeSource(LC_SRC); } catch { /* gone */ }
         map.addSource(LC_SRC, {
             type: "raster",
             tiles: [`${base}/results/${id}/classes/{z}/{x}/{y}.png`],
             tileSize: 256,
         });
         setLcShown(true);
+        setLcTask(taskRef.current);
+        // Drawing the overlay is the heaviest moment for the tunnel: Mapbox
+        // opens many tile connections at once. Hold the guard across it so a
+        // health probe caught in that burst cannot blacklist the server.
+        const release = beginGpuWork();
+        setTimeout(release, 25_000);
         map.addLayer({
             id: LC_LAYER, type: "raster", source: LC_SRC,
             // No fade: a class map is data, and cross-fading one zoom level
@@ -455,8 +870,12 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 // not the sentence anyone wants. Filtering on percent alone
                 // discarded every water-change row, which took the key and the
                 // opacity slider with it and left a map of unexplained colour.
+                // The background class is the one the server draws fully
+                // transparent - "no water", "no building", "no green". Test
+                // the alpha rather than the name: naming them meant each new
+                // change model added a row for ground where nothing happened.
                 const rows = (d.classes || [])
-                    .filter((c) => c.name !== "unknown" && c.name !== "no water")
+                    .filter((c) => c.name !== "unknown" && c.alpha !== 0)
                     .filter((c) => (c.percent ?? 0) > 0.05 || (c.area_m2 ?? 0) > 0)
                     .sort((a, b) => (b.percent ?? b.area_m2 ?? 0) - (a.percent ?? a.area_m2 ?? 0));
                 setLcLegend(rows);
@@ -468,7 +887,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     useEffect(() => {
         if (!map) return;
         try {
-            if (map.getLayer(LC_LAYER)) map.setPaintProperty(LC_LAYER, "raster-opacity", opacity);
+            if (hasLayer(map, LC_LAYER)) map.setPaintProperty(LC_LAYER, "raster-opacity", opacity);
         } catch { /* the layer went away between the check and the set */ }
     }, [map, opacity, lcLegend]);
 
@@ -517,7 +936,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     }, []);
 
     const measureBatch = useCallback(async (feats) => {
-        if (!heightOkRef.current || !feats.length) return;
+        if (!heightsApplyRef.current || !heightOkRef.current || !feats.length) return;
         measuringRef.current += 1;
         try {
             const props = await measureFeatures(
@@ -567,6 +986,12 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         if (featsRef.current.some((f) => f.properties.height_m != null)) {
             recount();
         } else {
+            // A handoff is an uploaded picture, not one of the registered
+            // rasters, so there is no imagery kind to judge by and the
+            // drone-only rule cannot be applied. Cleared explicitly so a
+            // satellite area run earlier in the session does not leave this
+            // path silently refusing to measure.
+            heightsApplyRef.current = true;
             heightsAvailable().then((hp) => {
                 heightOkRef.current = hp.ok;
                 if (hp.ok) measureBatch(featsRef.current);
@@ -614,18 +1039,107 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         } catch { /* the job still finished; this only costs the overlay */ }
     }, [push]);
 
+    /*
+     * Replay a run that was done once and saved, for the guided tour.
+     *
+     * Seven models over one block is a quarter of an hour of GPU time, which
+     * is not a demonstration, it is a wait. So each was run for real against
+     * the Ongole drone survey, and what it returned is replayed here through
+     * exactly the same drawing, legend and export code a live run uses - the
+     * panel cannot tell the difference, and neither can the map.
+     *
+     * This is a replay of a real result, not a mock-up: the vectors are the
+     * model's own output and the class rasters are served from that job's
+     * saved tiles. Nothing here invents a number.
+     */
+    const replaySaved = useCallback(async (which) => {
+        try {
+            const idx = await (await fetch("/tour/platform/index.json")).json();
+            const run = idx?.runs?.[which];
+            if (!run || run.status !== "done") return null;
+
+            clearLayer();
+            setErr(""); setDone(true);
+            setJob({ id: run.job, status: "done", percent: 100, saved: true });
+            taskRef.current = which;
+
+            const isRaster = rasterIdsRef.current.has(which);
+            if (run.features && !isRaster) {
+                const d = await (await fetch(`/tour/platform/${which}.geojson`)).json();
+                featsRef.current = (d.features || []).map((f, i) => {
+                    const layer = String(f.properties?.layer || "").toLowerCase();
+                    return {
+                        type: "Feature", geometry: f.geometry,
+                        properties: { ...f.properties, colour: LAYER_COLOURS[layer] || nextColour(),
+                                      stage: "reg", t: 0, id: i,
+                                      // The saved footprints were measured against the
+                                      // DSM once and carry their storey count, so the
+                                      // height beat colours by floors without needing
+                                      // the elevation machine to be switched on.
+                                      floorBin: floorBin(f.properties?.floors) },
+                    };
+                });
+                setCount(featsRef.current.length);
+                push();
+                if (featsRef.current.some((f) => Number.isFinite(f.properties?.height_m))) {
+                    setHeights(summarise(featsRef.current.map((f) => f.properties)));
+                }
+            }
+            if (isRaster) await showLandcover(run.job);
+            return run;
+        } catch {
+            return null;   // the tour carries on; only this overlay is missing
+        }
+    }, [clearLayer, push, showLandcover]);
+
     // ── running ─────────────────────────────────────────────────
     const poll = useCallback((id) => {
         if (pollRef.current) clearInterval(pollRef.current);
         const mine = runRef.current;
+        inFlightRef.current = false;
         pollRef.current = setInterval(async () => {
             if (runRef.current !== mine) return;   // a newer run owns the layer
+            /*
+             * One request at a time.
+             *
+             * setInterval does not wait for an async callback, and this tick
+             * is 1.2 s while a round trip through the Cloudflare tunnel runs
+             * 3-11 s under load. Without this guard a slow tunnel stacks up
+             * eight or ten concurrent polls, every one of them sending the
+             * same stale `since` cursor because none has returned to advance
+             * it — so each gets the same buildings back and pushes them
+             * again. Measured on a 225 s run: the server emitted 180
+             * buildings and the panel drew 5,826, every footprint about 32
+             * times over. The count, the export and the area statistics were
+             * all wrong by that factor, and silently so, because nothing
+             * errors — it is simply the same building drawn on top of itself.
+             *
+             * Skipping a tick costs nothing: the cursor means the next poll
+             * collects whatever accumulated meanwhile.
+             */
+            if (inFlightRef.current) return;
+            inFlightRef.current = true;
             try {
                 const [liveRes, statRes] = await Promise.all([
                     gpuOnlyFetch(`/area/${id}/live?since=${sinceRef.current}`),
                     gpuOnlyFetch(`/area/${id}`),
                 ]);
-                if (statRes.ok) setJob(await statRes.json());
+                if (statRes.ok) {
+                    const js = await statRes.json();
+                    setJob(js);
+                    // The job's own verdict on whether its imagery may be
+                    // measured. This is the one that counts: the server knows
+                    // which raster it chose, which the panel does not when the
+                    // picker was left blank.
+                    if (typeof js?.heights?.apply === "boolean"
+                        && js.heights.apply !== heightsApplyRef.current) {
+                        heightsApplyRef.current = js.heights.apply;
+                        if (!js.heights.apply) {
+                            heightOkRef.current = false;
+                            setHeightNote(js.heights.why || DRONE_ONLY_HEIGHTS);
+                        }
+                    }
+                }
                 if (!liveRes.ok) return;
                 const d = await liveRes.json();
                 sinceRef.current = d.next;
@@ -639,6 +1153,12 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             properties: {
                                 colour: nextColour(), stage: "raw", t: Date.now(),
                                 _reg: it.reg, area_m2: it.area_m2, floorBin: 0,
+                                // Inferred from the surveyed neighbours and the
+                                // notified estates, when those are on the server.
+                                // Absent for a district that has neither, which
+                                // is why these are spread rather than defaulted.
+                                ...(it.lu_class ? { lu_class: it.lu_class,
+                                                    lu_source: it.lu_source } : {}),
                             },
                         };
                         featsRef.current.push(f);
@@ -654,22 +1174,47 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 if (["done", "failed", "cancelled"].includes(d.status)) {
                     clearInterval(pollRef.current); pollRef.current = null;
                     if (d.status === "done") {
-                        setDone(true);
                         // Land cover's result is the class raster, not vectors:
                         // loadResult would fetch an empty collection and the
                         // panel would report a finished job with nothing drawn.
-                        if (["landcover", "waterchange"].includes(taskRef.current))
+                        if (rasterIdsRef.current.has(taskRef.current))
                             await showLandcover(id);
                         // Nothing streamed means this task writes its result at
                         // the end rather than per window. Fetch it.
                         else if (!featsRef.current.length) await loadResult(id);
+                        // Only now. Flipping `done` before the result is in
+                        // renders one frame of "Finished, but nothing was
+                        // found in that area" over a run that found plenty -
+                        // seen on a road run that went on to show 26 features.
+                        setDone(true);
                         logActivity?.({ kind: "model",
                                        label: `Area run — ${featsRef.current.length} features` });
                     }
                 }
             } catch { /* transient; the next tick retries */ }
+            finally { inFlightRef.current = false; }
         }, 1200);
     }, [push, measureBatch, loadResult, showLandcover]);
+
+    /*
+     * Let the guided tour operate this panel.
+     *
+     * Re-registered every render so the closures are fresh - the tour calls
+     * these between steps, by which time the panel's state has moved on.
+     */
+    useEffect(() => {
+        registerTour("areaModel", {
+            pick: (id) => setTask(id),
+            replay: (id) => replaySaved(id),
+            clear: () => { clearLayer(); setDone(false); setJob(null); setCount(0); },
+            setOpacity: (v) => setOpacity(v),
+            byFloors: (v) => setByFloors(!!v),
+            // What is on screen now, so a step can read out the real figure.
+            result: () => ({ count, legend: lcLegend, task: lcTask || task }),
+            tasks: () => tasks,
+        });
+        return () => unregisterTour("areaModel");
+    });
 
     const start = async () => {
         if (!hasAoi) return;
@@ -701,11 +1246,28 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         setHeights(null); setByFloors(false); setHeightNote("");
         clearLayer();
 
-        // Asked once per run, not per window: if the DSM laptop is off, the run
-        // should not spend a timeout on every batch discovering that again.
-        const hp = await heightsAvailable(true);
-        heightOkRef.current = hp.ok;
-        if (!hp.ok) setHeightNote(hp.reason);
+        /*
+         * Do heights even apply to this imagery?
+         *
+         * Seeded from the picked raster's kind so the first windows are
+         * already handled; the poll replaces it with the server's own answer,
+         * which is the one that counts when the raster was left to the server
+         * to choose. Optimistic when nothing was picked: the server corrects
+         * it within a tick, and the alternative is withholding heights on a
+         * drone run for the first second.
+         */
+        const picked = imageryId ? imagery.find((x) => x.id === imageryId) : null;
+        heightsApplyRef.current = picked ? !isSatellite(picked.kind) : true;
+        if (!heightsApplyRef.current) {
+            heightOkRef.current = false;
+            setHeightNote(DRONE_ONLY_HEIGHTS);
+        } else {
+            // Asked once per run, not per window: if the DSM laptop is off, the run
+            // should not spend a timeout on every batch discovering that again.
+            const hp = await heightsAvailable(true);
+            heightOkRef.current = hp.ok;
+            if (!hp.ok) setHeightNote(hp.reason);
+        }
 
         sinceRef.current = 0;
         const q = QUALITY.find((x) => x.id === quality) || QUALITY[0];
@@ -721,7 +1283,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     // Omitted entirely when blank, so the server keeps its own
                     // rule: the finest raster that intersects the area.
                     ...(imageryId ? { imagery_id: imageryId } : {}),
-                    ...(isWater && imageryIdB ? { imagery_id_b: imageryIdB } : {}),
+                    ...(isTwoEpoch && imageryIdB ? { imagery_id_b: imageryIdB } : {}),
                     scales: q.scales, min_votes: q.votes,
                     // Only meaningful to the road model; the server hands each
                     // task the parameters it knows and ignores the rest.
@@ -832,6 +1394,109 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         return [...by.entries()].sort((a, b) => b[1] - a[1]);
     })();
 
+    // Counted off the features rather than the job's own tally, so it grows
+    // with the live feed instead of appearing all at once at the end.
+    const useCounts = (() => {
+        const by = new Map();
+        for (const f of featsRef.current) {
+            const u = f.properties?.lu_class;
+            if (u && u !== "unknown") by.set(u, (by.get(u) || 0) + 1);
+        }
+        return [...by.entries()].sort((a, b) => b[1] - a[1]);
+    })();
+
+    /*
+     * Whether that use was read off a record or worked out.
+     *
+     * Floor change carries the use the 2017 surveyor wrote down; the detector
+     * has no record for a building it just found, so it infers one and says
+     * where from. Calling both "inferred" would understate the first and
+     * calling both "recorded" would overstate the second, and the difference
+     * is exactly what decides whether an operator can act on it.
+     */
+    const useInferred = featsRef.current.some((f) => f.properties?.lu_source);
+
+    /*
+     * Detections against the municipal record, counted off the features so it
+     * fills as the run streams. Null until at least one feature carries a
+     * verdict, because the server only attaches these where the 2017 survey
+     * is on the machine - and an empty table here would read as "nothing
+     * found" rather than "not checked".
+     */
+    const recordCheck = (() => {
+        let matched = 0, partial = 0, unrecorded = 0, seen = 0;
+        for (const f of featsRef.current) {
+            const m = f.properties?.record_match;
+            if (!m) continue;
+            seen += 1;
+            if (m.startsWith("matched")) matched += 1;
+            else if (m.startsWith("overlaps")) partial += 1;
+            else unrecorded += 1;
+        }
+        if (!seen) return null;
+        return [
+            ["In the record", matched, "found and matched"],
+            ["Uncertain", partial, "overlaps a record, not conclusively"],
+            ["Not in the record", unrecorded, "worth verifying"],
+        ].filter(([, n]) => n > 0);
+    })();
+
+    /*
+     * The same comparison for roads: which recorded segment a corridor is,
+     * and how its measured width sits against the books. Counted off the
+     * centrelines only, because a corridor is drawn twice - once as a
+     * surface, once as a centreline - and the centreline is the only
+     * geometry that carries a measured width.
+     *
+     * The long sentences are the server's own wording, shortened here for a
+     * narrow panel; anything unrecognised falls through as written, so a new
+     * finding on the server shows up rather than disappearing.
+     */
+    const roadCheck = (() => {
+        const SHORT = {
+            "as recorded": ["Width as recorded", ""],
+            "narrower on the ground than the recorded carriageway":
+                ["Narrower than recorded", "carriageway may be encroached"],
+            "wider on the ground than the recorded carriageway":
+                ["Wider than recorded", "carriageway widened since survey"],
+            "surfaced wider than the recorded right of way":
+                ["Beyond the right of way", "surface outside the corridor"],
+            "within the recorded right of way": ["Within the right of way", ""],
+            "too short a stretch to judge the width":
+                ["Too short to judge", "junction stub"],
+        };
+        let matched = 0, unmapped = 0, seen = 0;
+        const findings = new Map();
+        for (const f of featsRef.current) {
+            const p = f.properties || {};
+            if (String(p.layer || "").toLowerCase() !== "road_centrelines") continue;
+            if (!p.segment_match) continue;
+            seen += 1;
+            if (p.segment_match.startsWith("matched")) matched += 1;
+            else unmapped += 1;
+            const w = p.width_finding;
+            if (w && w !== "no recorded width to compare") {
+                findings.set(w, (findings.get(w) || 0) + 1);
+            }
+        }
+        if (!seen) return null;
+        const rows = [
+            ["On a recorded road", matched, "named from the road layer"],
+            ["Not in the network", unmapped, "no recorded segment here"],
+        ].filter(([, n]) => n > 0);
+        for (const [w, n] of findings) {
+            const [label, note] = SHORT[w] || [w, ""];
+            rows.push([label, n, note]);
+        }
+        return rows;
+    })();
+
+    // What can go out in the department's schema. Keyed off a field only that
+    // feature class carries, so a water or land-cover run does not offer a
+    // download that would come back empty.
+    const hasBuildings = featsRef.current.some((f) => f.properties?.BLD_ID);
+    const hasRoadRecord = featsRef.current.some((f) => f.properties?.RD_ID);
+
     return (
         <div className="space-y-2.5">
             <div className="flex items-center justify-between">
@@ -841,7 +1506,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 <Pill colour={gpu.ok ? "var(--ok)" : "var(--warn)"}>{gpu.ok ? "GPU" : "offline"}</Pill>
             </div>
 
-            <select value={task} onChange={(e) => setTask(e.target.value)} disabled={running}
+            <select data-tour="model-select" value={task} onChange={(e) => setTask(e.target.value)} disabled={running}
                     className="w-full rounded-md px-2 py-1.5 text-[11px]"
                     style={{ background: "var(--surface)", border: "1px solid var(--line)", color: "var(--text-primary)" }}>
                 {list.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
@@ -852,14 +1517,29 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 choice of one is not a choice. "Auto" keeps the old behaviour:
                 the finest raster covering the area - which with 3 cm drone
                 cover means a satellite epoch could never be picked. */}
-            {imagery.length > 1 && (
+            {fixedEpochs && (
+                <div className="rounded-md px-2 py-1.5 text-[11px] space-y-1"
+                     style={{ background: "var(--surface)", border: "1px solid var(--line)" }}>
+                    <div style={{ color: "var(--text-dim)" }}>
+                        Fixed epochs — these are the only two floor records that exist
+                    </div>
+                    {fixedEpochs.map((e, i) => (
+                        <div key={e.id} style={{ color: "var(--text-primary)" }}>
+                            {i === 0 ? "A" : "B"} · {e.label}
+                            <span style={{ color: "var(--text-dim)" }}> — {e.note}</span>
+                        </div>
+                    ))}
+                </div>
+            )}
+
+            {!fixedEpochs && imagery.length > 1 && (
                 <select value={imageryId} onChange={(e) => setImageryId(e.target.value)}
                         disabled={running}
                         className="w-full rounded-md px-2 py-1.5 text-[11px]"
                         style={{ background: "var(--surface)", border: "1px solid var(--line)",
                                  color: "var(--text-primary)" }}>
                     <option value="">
-                        {isWater ? "Earlier epoch — pick one" : "Imagery: auto — finest covering the area"}
+                        {isTwoEpoch ? "Earlier epoch — pick one" : "Imagery: auto — finest covering the area"}
                     </option>
                     {imagery.map((im) => (
                         <option key={im.id} value={im.id}>
@@ -870,11 +1550,25 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 </select>
             )}
 
-            {/* Water change needs two dates. The second list excludes whatever
+            {coarseForHisup && !fixedEpochs && (
+                <p className="text-[10px] leading-snug rounded-md px-2 py-1.5"
+                   style={{ color: "var(--warn-text, #f5c451)",
+                            background: "var(--warn-bg, rgba(245,196,81,0.08))",
+                            border: "1px solid var(--warn-line, rgba(245,196,81,0.28))" }}>
+                    This model was trained on the {coarseForHisup.trained} m drone survey
+                    and works at {coarseForHisup.finest}–{coarseForHisup.coarsest} m.
+                    The imagery you picked is {coarseForHisup.gsd} m, so it would be
+                    upsampled {coarseForHisup.factor}× — that blurs roof edges rather
+                    than revealing them, and the run usually finds nothing.
+                    Use a drone scene, or Building change for satellite pairs.
+                </p>
+            )}
+
+            {/* A two-epoch task needs two dates. The second list excludes whatever
                 the first is set to: comparing a scene with itself is not a
                 comparison, and the server refuses it anyway - better to make
                 it unpickable than to explain the refusal afterwards. */}
-            {isWater && imagery.length > 1 && (
+            {isTwoEpoch && imagery.length > 1 && (
                 <>
                     <select value={imageryIdB} onChange={(e) => setImageryIdB(e.target.value)}
                             disabled={running}
@@ -940,7 +1634,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             ) : !running ? (
                 <Button variant="primary" className="w-full" onClick={start}
                         disabled={!gpu.ok || !hasAoi || submitting
-                                  || (isWater && (!imageryId || !imageryIdB))}>
+                                  || (isTwoEpoch && (!imageryId || !imageryIdB))}>
                     <Play size={13} /> {submitting ? "Starting…"
                         : done ? "Run again" : "Run on this area"}
                 </Button>
@@ -974,11 +1668,11 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 What there is, is the share of the drawn area each class takes —
                 which is the answer a land-use survey wanted in the first place. */}
             {(lcShown || (lcLegend && lcLegend.length > 0)) && (
-                <div className="space-y-2 rounded-md p-2"
+                <div data-tour="result-legend" className="space-y-2 rounded-md p-2"
                      style={{ background: "var(--surface-2)", border: "1px solid var(--line)" }}>
                     <div className="flex items-center justify-between text-[11px]">
                         <span style={{ color: "var(--text-primary)" }}>
-                            {isWater ? "Water change" : "Land cover"}
+                            {legendTitle(tasks, lcTask || task)}
                         </span>
                         <div className="flex items-center gap-1.5">
                             <a className="text-[10px] underline" style={{ color: "var(--text-dim)" }}
@@ -1041,10 +1735,105 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                                     <span className="inline-block h-2.5 w-4 shrink-0 rounded-[2px]"
                                           style={{ background: LAYER_COLOURS[name] || "#94A3B8",
                                                    border: "1px solid var(--line)" }} />
+                                    <span style={{ color: "var(--text-dim)" }}>
+                                        {LAYER_LABELS[name] || name}
+                                    </span>
+                                    {LAYER_NOTES[name] && (
+                                        <span style={{ color: "var(--text-mute)" }}>
+                                            {LAYER_NOTES[name]}
+                                        </span>
+                                    )}
+                                    <span className="mono ml-auto" style={{ color: "var(--text-mute)" }}>{n}</span>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+
+                    {/*
+                     * What the detected buildings are, where the ground around
+                     * them says so. The server only sends this when the survey
+                     * and the industrial estates are on the machine, so its
+                     * absence is a missing layer, not a missing finding - which
+                     * is why it says "inferred" when it is there and says
+                     * nothing at all when it is not.
+                     */}
+                    {useCounts.length > 0 && (
+                        <div className="space-y-1 border-t pt-2" style={{ borderColor: "var(--line)" }}>
+                            <div className="text-[10px]" style={{ color: "var(--text-mute)" }}>
+                                {useInferred ? "Inferred use" : "Recorded use · 2017 survey"}
+                            </div>
+                            {useCounts.map(([name, n]) => (
+                                <div key={name} className="flex items-center gap-2 text-[10px]">
                                     <span style={{ color: "var(--text-dim)" }}>{name}</span>
                                     <span className="mono ml-auto" style={{ color: "var(--text-mute)" }}>{n}</span>
                                 </div>
                             ))}
+                        </div>
+                    )}
+
+                    {/*
+                     * How the detections line up against the municipal record.
+                     * This is the comparison the whole exercise is for, so it
+                     * is on the panel and not only in the download - and the
+                     * middle row exists because a footprint drawn slightly
+                     * differently from its own 2017 polygon must not be
+                     * counted as a building the record is missing.
+                     */}
+                    {recordCheck && (
+                        <div className="space-y-1 border-t pt-2" style={{ borderColor: "var(--line)" }}>
+                            <div className="text-[10px]" style={{ color: "var(--text-mute)" }}>
+                                Against the 2017 municipal record
+                            </div>
+                            {recordCheck.map(([label, n, note]) => (
+                                <div key={label} className="flex items-baseline gap-2 text-[10px]">
+                                    <span style={{ color: "var(--text-dim)" }}>{label}</span>
+                                    {note && (
+                                        <span style={{ color: "var(--text-mute)" }}>{note}</span>
+                                    )}
+                                    <span className="mono ml-auto" style={{ color: "var(--text-mute)" }}>{n}</span>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+
+                    {/*
+                     * The road corridors against the delivered road network.
+                     * A width narrower than the recorded carriageway is the
+                     * finding worth acting on, so it is stated on the panel
+                     * rather than left in the file.
+                     */}
+                    {roadCheck && (
+                        <div className="space-y-1 border-t pt-2" style={{ borderColor: "var(--line)" }}>
+                            <div className="text-[10px]" style={{ color: "var(--text-mute)" }}>
+                                Against the recorded road network
+                            </div>
+                            {roadCheck.map(([label, n, note]) => (
+                                <div key={label} className="flex items-baseline gap-2 text-[10px]">
+                                    <span style={{ color: "var(--text-dim)" }}>{label}</span>
+                                    {note && (
+                                        <span style={{ color: "var(--text-mute)" }}>{note}</span>
+                                    )}
+                                    <span className="mono ml-auto" style={{ color: "var(--text-mute)" }}>{n}</span>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+
+                    {/*
+                     * The handover download. The same features as the
+                     * GeoPackage above, but carrying only the department's
+                     * own fields, spelled and sized as DATAMODEL.xlsx issues
+                     * them - which is the file an evaluator opens, so it is
+                     * offered as plainly as the working one.
+                     */}
+                    {job?.id && (done || !running) && (hasBuildings || hasRoadRecord) && (
+                        <div className="flex items-center gap-2 border-t pt-2 text-[10px]"
+                             style={{ borderColor: "var(--line)" }}>
+                            <span style={{ color: "var(--text-mute)" }}>Department format</span>
+                            <a className="ml-auto underline" style={{ color: "var(--text-dim)" }}
+                               href={`${gpuBase()}/results/${job.id}/datamodel.zip`}>Shapefile</a>
+                            <a className="underline" style={{ color: "var(--text-dim)" }}
+                               href={`${gpuBase()}/results/${job.id}/datamodel.gpkg`}>GeoPackage</a>
                         </div>
                     )}
 
@@ -1131,7 +1920,11 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                                 numbers at any zoom.
                             </p>
 
-                            {done && job?.id && (
+                            {/* Not offered on satellite: the server refuses it,
+                                and this button writes into the result file the
+                                QGIS exports read, so offering it there invites
+                                a wrong height into the issued record. */}
+                            {done && job?.id && job?.heights?.apply !== false && (
                                 <Button className="w-full" onClick={saveHeights} disabled={saving}>
                                     <Ruler size={12} />
                                     {saving ? "Saving…" : "Save heights into the result file"}
@@ -1159,6 +1952,26 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 <p className="text-[10px]" style={{ color: "var(--text-dim)" }}>
                     Finished, but nothing was found in that area.
                 </p>
+            )}
+
+            {/* A finished run can be mailed to whoever monitors the block it
+                sits in. Offered only when there is actually a result: a run
+                that found nothing has nothing to report on. */}
+            {done && hasAoi && (count > 0 || (lcLegend && lcLegend.length > 0)) && (
+                <SendReportPanel
+                    map={map}
+                    geometry={aoiGeometry}
+                    task={task}
+                    taskLabel={chosen?.label || task}
+                    job={job}
+                    feats={featsRef.current}
+                    legend={lcLegend}
+                    heights={heights}
+                    imagery={imagery}
+                    imageryId={imageryId}
+                    imageryIdB={imageryIdB}
+                    isRaster={isRasterTask}
+                />
             )}
         </div>
     );

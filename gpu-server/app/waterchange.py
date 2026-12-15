@@ -88,17 +88,23 @@ PALETTE = np.array([_hex2rgb(CHANGE[i][1]) for i in sorted(CHANGE)], np.uint8)
 COLORMAP = {i: (*_hex2rgb(CHANGE[i][1]), CHANGE[i][2]) for i in sorted(CHANGE)}
 
 
-def clean_water(lab, px_area_m2, min_water_m2=None):
-    """The water mask of one epoch, with specks removed.
+def clean_water(lab, px_area_m2, min_water_m2=None, target=("water",)):
+    """The target-class mask of one epoch, with specks removed.
 
     Open then close before the size filter: the open kills single-pixel
     noise, the close re-joins a body that thresholding split in two, and
     doing the size filter after both means a real tank is measured whole
     rather than as fragments that each fall under the floor.
+
+    `target` is a tuple of land-cover class names. It defaults to water, so
+    every existing caller behaves exactly as before; building and vegetation
+    change pass their own classes and get the same treatment, because the
+    question is identical - which pixels are this thing, on each date.
     """
     from scipy import ndimage
     floor = MIN_WATER_M2 if min_water_m2 is None else float(min_water_m2)
-    m = (lab == lc.CLASSES.index("water")).astype(np.uint8)
+    idx = [lc.CLASSES.index(c) for c in target]
+    m = np.isin(lab, idx).astype(np.uint8)
     k = np.ones((3, 3), np.uint8)
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, k)
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k)
@@ -113,7 +119,8 @@ def clean_water(lab, px_area_m2, min_water_m2=None):
     return np.isin(lb, keep), int(len(keep))
 
 
-def compare(lab_a, lab_b, px_area_m2, min_water_m2=None, min_change_m2=None):
+def compare(lab_a, lab_b, px_area_m2, min_water_m2=None, min_change_m2=None,
+            target=("water",), built=None, natural=None):
     """Change map and per-class areas for two aligned land-cover maps.
 
     Pure: no files, no model, no server. The two labels must already be on
@@ -126,11 +133,17 @@ def compare(lab_a, lab_b, px_area_m2, min_water_m2=None, min_change_m2=None):
                          % (lab_a.shape, lab_b.shape))
     floor = MIN_CHANGE_M2 if min_change_m2 is None else float(min_change_m2)
 
-    wa, n_a = clean_water(lab_a, px_area_m2, min_water_m2)
-    wb, n_b = clean_water(lab_b, px_area_m2, min_water_m2)
+    wa, n_a = clean_water(lab_a, px_area_m2, min_water_m2, target)
+    wb, n_b = clean_water(lab_b, px_area_m2, min_water_m2, target)
 
-    built = [lc.CLASSES.index(c) for c in BUILT_CLASSES]
-    natural = [lc.CLASSES.index(c) for c in NATURAL_CLASSES]
+    # Whatever the target is, the two ways of losing it are "something was
+    # built where it was" and "it reverted to open ground". A caller with a
+    # different target supplies its own split; water keeps the original one.
+    # The target itself is never counted as its own replacement.
+    b_names = BUILT_CLASSES if built is None else tuple(built)
+    n_names = NATURAL_CLASSES if natural is None else tuple(natural)
+    built = [lc.CLASSES.index(c) for c in b_names if c not in target]
+    natural = [lc.CLASSES.index(c) for c in n_names if c not in target]
 
     chg = np.zeros(lab_a.shape, np.uint8)
     chg[wa & wb] = RETAINED

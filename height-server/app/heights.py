@@ -32,7 +32,7 @@ from pyproj import Transformer
 from rasterio.warp import Resampling, reproject, transform_bounds
 
 from . import config
-from .tiles import INDEX
+from .tiles import INDEX, index_for
 
 log = logging.getLogger("height.measure")
 
@@ -140,19 +140,24 @@ def _rasterize(geom, shape, transform):
 MAX_TILE_TRIES = 4
 
 
-def _blank():
+def _blank(epoch=None):
     return {
         "height_m": None, "mean_height_m": None, "max_height_m": None,
         "min_height_m": None, "floors": None, "floor_label": None,
         "ground_elev_m": None, "roof_elev_m": None, "height_source": None,
         "dtm_minus_ring_m": None, "n_pixels": 0, "gsd_m": None,
         "roughness_m": None, "dsm_tile": None, "dtm_tile": None,
+        # Stamped on every row, measured or not. A height with no epoch beside
+        # it is a number nobody can check, and these three surfaces are years
+        # apart - the label has to travel with the value, not alongside it in
+        # a summary that gets dropped on the first join.
+        "height_epoch": epoch,
         "quality": "no_dsm",
     }
 
 
-def measure_one(geom_wgs, edge_buffer=None, want_ring=True):
-    """Height metrics for a single EPSG:4326 polygon.
+def measure_one(geom_wgs, edge_buffer=None, want_ring=True, epoch=None):
+    """Height metrics for a single EPSG:4326 polygon, against one epoch.
 
     Returns a dict that always has `quality`; everything numeric is None when
     the measurement could not be made, so a caller can attach the result to a
@@ -163,19 +168,21 @@ def measure_one(geom_wgs, edge_buffer=None, want_ring=True):
     silently loses every building sitting on a nodata margin - a third of them
     in the survey this was built for.
     """
+    idx = index_for(epoch)
+    key = idx.key
     if geom_wgs is None or geom_wgs.is_empty:
-        out = _blank()
+        out = _blank(key)
         out["quality"] = "empty_geometry"
         return out
 
-    dsm_tiles = INDEX.covering(geom_wgs, "DSM")
+    dsm_tiles = idx.covering(geom_wgs, "DSM")
     if not dsm_tiles:
-        return _blank()
+        return _blank(key)
 
     best = None
     for tile in dsm_tiles[:MAX_TILE_TRIES]:
         try:
-            r = _measure_on(tile, geom_wgs, edge_buffer, want_ring)
+            r = _measure_on(tile, geom_wgs, edge_buffer, want_ring, idx)
         except Exception as e:
             log.warning("clip %s failed for one footprint: %s", tile["name"], e)
             continue
@@ -185,18 +192,23 @@ def measure_one(geom_wgs, edge_buffer=None, want_ring=True):
         # a genuine "below_min_height" is reported rather than an empty margin.
         if best is None or r["n_pixels"] > best["n_pixels"]:
             best = r
-    return best if best is not None else _blank()
+    return best if best is not None else _blank(key)
 
 
-def _measure_on(tile, geom_wgs, edge_buffer, want_ring):
-    """One attempt, against one DSM clip."""
-    blank = _blank()
-    ds = INDEX.open(tile["path"])
+def _measure_on(tile, geom_wgs, edge_buffer, want_ring, idx=None):
+    """One attempt, against one clip of one epoch."""
+    idx = idx or INDEX
+    blank = _blank(idx.key)
+    ds = idx.open(tile["path"])
     geom = _to_crs(geom_wgs, ds.crs)
     gsd = (abs(ds.res[0]) + abs(ds.res[1])) / 2.0
 
-    # Read a margin wide enough to hold the outside ground ring too.
-    margin = config.RING_OUTER_M + 2 * gsd
+    # Read a margin wide enough to hold the outside ground ring too - except
+    # on an nDSM, where no ring is read. At 0.3 m that margin is 29 pixels of
+    # street on every side of a 33-pixel house, so keeping it would make the
+    # satellite epochs read seven times the data they use.
+    margin = (2 * gsd if idx.kind == "ndsm"
+              else config.RING_OUTER_M + 2 * gsd)
     b = geom.buffer(margin).bounds
     dsm, transform = _read_window(ds, b)
     if dsm is None:
@@ -219,13 +231,21 @@ def _measure_on(tile, geom_wgs, edge_buffer, want_ring):
         blank["quality"] = "low_pixels"
         return blank
 
+    # An nDSM is already height above ground, so there is no ground to find:
+    # subtracting anything from it would subtract the terrain twice. Taking
+    # this shortcut rather than feeding it ground=0 through the DTM and ring
+    # code also means a satellite epoch never reads a drone DTM by accident.
+    if idx.kind == "ndsm":
+        return _finish(blank, dsm, roof, n, ground=0.0, source="ndsm",
+                       absolute=False)
+
     # Ground, route 1: the surveyed DTM, read onto the DSM grid. The DTM clips
     # overlap exactly as the DSM ones do, so the same walk applies - the first
     # clip covering this ground may hold nodata where the next one holds terrain.
     dtm_ground = None
-    for dtile in INDEX.covering(geom_wgs, "DTM")[:MAX_TILE_TRIES]:
+    for dtile in idx.covering(geom_wgs, "DTM")[:MAX_TILE_TRIES]:
         try:
-            dtm = _read_aligned(INDEX.open(dtile["path"]), shape, transform, ds.crs, b)
+            dtm = _read_aligned(idx.open(dtile["path"]), shape, transform, ds.crs, b)
         except Exception as e:
             log.warning("DTM clip %s failed: %s", dtile["name"], e)
             continue
@@ -261,7 +281,22 @@ def _measure_on(tile, geom_wgs, edge_buffer, want_ring):
     if dtm_ground is not None and ring_ground is not None:
         blank["dtm_minus_ring_m"] = round(dtm_ground - ring_ground, 2)
 
-    roof_vals = dsm[roof]
+    return _finish(blank, dsm, roof, n, ground, source, absolute=True)
+
+
+def _finish(blank, surface, roof, n, ground, source, absolute=True):
+    """The percentiles, storey count and quality verdict, once ground is known.
+
+    Shared by both epoch kinds so the two paths cannot drift apart: a 2017
+    satellite height and a 2022 drone height have to be produced by the same
+    arithmetic or the difference between them is partly the arithmetic.
+
+    `absolute` says whether the surface carries elevation above datum (a DSM)
+    or height above ground (an nDSM). It only decides whether the elevation
+    columns can be filled - an nDSM has no datum, so reporting a ground or
+    roof elevation from it would be inventing one.
+    """
+    roof_vals = surface[roof]
     ndsm = roof_vals - ground
     ndsm = np.clip(ndsm, 0.0, config.MAX_HEIGHT)
 
@@ -288,8 +323,9 @@ def _measure_on(tile, geom_wgs, edge_buffer, want_ring):
         "min_height_m": round(min_h, 2),
         "floors": floors,
         "floor_label": label,
-        "ground_elev_m": round(ground, 2),
-        "roof_elev_m": round(float(np.nanpercentile(roof_vals, 95)), 2),
+        "ground_elev_m": round(ground, 2) if absolute else None,
+        "roof_elev_m": (round(float(np.nanpercentile(roof_vals, 95)), 2)
+                        if absolute else None),
         "height_source": source,
         "roughness_m": round(rough, 2),
         "quality": quality,
@@ -297,16 +333,17 @@ def _measure_on(tile, geom_wgs, edge_buffer, want_ring):
     return blank
 
 
-def measure_many(geoms_wgs, edge_buffer=None, want_ring=True):
-    """Measure a batch, grouped so each raster is opened once."""
+def measure_many(geoms_wgs, edge_buffer=None, want_ring=True, epoch=None):
+    """Measure a batch against one epoch, grouped so each raster is opened once."""
     out = []
     for g in geoms_wgs:
         try:
-            out.append(measure_one(g, edge_buffer=edge_buffer, want_ring=want_ring))
+            out.append(measure_one(g, edge_buffer=edge_buffer,
+                                   want_ring=want_ring, epoch=epoch))
         except Exception as e:
             log.exception("measure failed: %s", e)
             r = {"quality": "error", "error": str(e), "height_m": None,
-                 "floors": None, "n_pixels": 0}
+                 "floors": None, "n_pixels": 0, "height_epoch": epoch}
             out.append(r)
     return out
 

@@ -9,6 +9,8 @@ Legend ids: 1 New Construction | 2 Demolished | 3 New/Widened Road
 import numpy as np
 import cv2
 from skimage.measure import label as sklabel, regionprops
+
+import fastmorph as fm
 import inference as seg
 
 CD = {
@@ -41,11 +43,9 @@ def _veg(rgb):
 def _clean(m, min_area):
     m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, _O)
     lab = sklabel(m, connectivity=2)
-    out = np.zeros_like(m)
-    for rp in regionprops(lab):
-        if rp.area >= min_area:
-            out[lab == rp.label] = 1
-    return out.astype(bool)
+    # Same components, same threshold - one pass rather than one per
+    # component. See fastmorph.keep_large.
+    return fm.keep_large(lab, min_area)
 
 
 def change(rgb1, rgb2, model, mode="building"):

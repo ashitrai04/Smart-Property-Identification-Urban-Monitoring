@@ -11,6 +11,8 @@ without seams.
 import json
 import math
 import os
+import re
+import sys
 import threading
 import time
 import traceback
@@ -21,6 +23,7 @@ import geopandas as gpd
 import numpy as np
 import rasterio
 import shapely
+import shapely.ops          # `import shapely` alone does not bind .ops
 from rasterio.enums import Resampling
 from rasterio.features import geometry_mask, shapes
 from rasterio.transform import Affine
@@ -64,11 +67,67 @@ class _Sink:
         self.crs = src_crs
         self.counts = {}
 
+    #: Issued fields the data model declares as whole numbers. Listed so a
+    #: layer written here keeps them whole: pandas promotes an int column to
+    #: float the moment one row has no value, and a ward then reads as 36.0
+    #: on the map and in the GeoJSON download while the handover says 36.
+    #: Restricted to these names on purpose - a general "looks integral"
+    #: rule would turn an area of 189.0 m2 into 189 and then break on the
+    #: next appended batch.
+    _INT_FIELDS = ("WARD_NO", "TFLOR")
+
     def add(self, layer, geoms, props):
         if not len(geoms):
             return
         gdf = gpd.GeoDataFrame(props, geometry=list(geoms), crs=self.crs).to_crs(4326)
         gdf = gdf[~gdf.geometry.is_empty]
+        # Rings wound the way GeoJSON wants them: exterior counter-clockwise,
+        # holes clockwise (RFC 7946). GeoPackage does not care, but everything
+        # downstream of it is GeoJSON and Mapbox decides what is a hole from
+        # the winding alone - so a road network written the other way round
+        # came out with its blocks filled in and spurious wedges across the
+        # open ground, because the renderer never saw a hole at all. The road
+        # surface for one AOI measured 11,270 m2 on disk and painted 23,475.
+        try:
+            gdf["geometry"] = [
+                shapely.ops.orient(g, 1.0)
+                if g is not None and g.geom_type in ("Polygon", "MultiPolygon")
+                else g for g in gdf.geometry]
+        except Exception as e:                                   # noqa: BLE001
+            print("[sink] ring orientation skipped: %s" % e, flush=True)
+        # GeoPackage field names are case-insensitive. A layer carrying both
+        # the issued LUSE_DET and a lowercase luse_det therefore cannot be
+        # written at all - OGR refuses the second with "Error adding field
+        # 'luse_det' to layer" and the whole job fails. The floor-change task
+        # did exactly that, for six fields, and failed every time it ran.
+        #
+        # Collapse them here rather than in each task: keep the issued
+        # spelling, and take its value from the other column wherever the
+        # issued one is empty, so nothing is lost by collapsing.
+        seen = {}
+        for c in [c for c in gdf.columns if c != gdf.geometry.name]:
+            k = str(c).lower()
+            if k not in seen:
+                seen[k] = c
+                continue
+            keep, drop = seen[k], c
+            if str(drop).isupper() and not str(keep).isupper():
+                keep, drop = drop, keep
+            filled = [b if (a is None or a != a or a == "") else a
+                      for a, b in zip(gdf[keep], gdf[drop])]
+            gdf = gdf.drop(columns=[drop])
+            gdf[keep] = filled
+            seen[k] = keep
+        for c in self._INT_FIELDS:
+            if c not in gdf.columns:
+                continue
+            try:
+                import pandas as _pd
+                gdf[c] = _pd.array(
+                    [None if v is None or v != v else int(v) for v in gdf[c]],
+                    dtype="Int64")
+            except (TypeError, ValueError):
+                pass
         if not len(gdf):
             return
         mode = "a" if layer in self.counts else "w"
@@ -231,7 +290,7 @@ def _aoi_in_crs(aoi, crs):
     return s.iloc[0]
 
 
-def _emit_live(out_dir, geoms, raws, src_crs, window):
+def _emit_live(out_dir, geoms, raws, src_crs, window, props=None):
     """Append this window's buildings to the job's live feed.
 
     A line of JSON per building, appended and flushed as each window finishes,
@@ -250,8 +309,27 @@ def _emit_live(out_dir, geoms, raws, src_crs, window):
             for i in range(half):
                 reg_ll = [[round(x, 7), round(y, 7)] for x, y in gs.iloc[i].exterior.coords]
                 raw_ll = [[round(x, 7), round(y, 7)] for x, y in gs.iloc[half + i].exterior.coords]
-                fh.write(json.dumps({"w": window, "reg": reg_ll, "raw": raw_ll,
-                                     "area_m2": round(geoms[i].area, 2)}) + "\n")
+                rec = {"w": window, "reg": reg_ll, "raw": raw_ll,
+                       "area_m2": round(geoms[i].area, 2)}
+                # Whatever the window worked out about this building travels
+                # with it. The saved GeoPackage is not fetched for a task that
+                # streams, so anything missing here never reaches the map.
+                #
+                # The issued field names go out as issued. The panel shows
+                # them to an operator who will also see them in the handover
+                # file, and two spellings for one attribute is how a reviewer
+                # ends up asking which of them is authoritative.
+                if props:
+                    for k in ("lu_class", "lu_source", "record_match",
+                              "matched_bld_id", "area_m2_recorded",
+                              "area_delta_m2", "height_m", "measurement_quality",
+                              "BLD_ID", "PCL_ID", "LU_CODE", "LUSE_DET",
+                              "WARD_ID", "WARD_NO", "ROAD_NAME", "LOCALITY",
+                              "OLD_H_NO", "TFLOR"):
+                        v = props[i].get(k)
+                        if v is not None:
+                            rec[k] = v
+                fh.write(json.dumps(rec) + "\n")
             fh.flush()
     except Exception as e:
         # The live feed is a view of the job, never the job itself.
@@ -323,6 +401,272 @@ def _aoi_cells(aoi, T, W, H, win, step):
     return cells
 
 
+def _clip_roads_to_aoi(L, S, aoi):
+    """Cut road centrelines and surfaces back to the drawn polygon.
+
+    `L` carries length_m and width_m; the length is recomputed from the clipped
+    geometry so a road that half left the area is reported at the length that
+    remains. Width is a property of the road, not of the clip, so it is kept.
+    Pieces are exploded, because clipping a line at two places gives a
+    MultiLineString and a feature per piece is what the map and the handover
+    file both want.
+    """
+    if aoi is None:
+        return L, S
+
+    def cut(gdf, linear):
+        if gdf is None or not len(gdf):
+            return gdf
+        g = gdf.copy()
+        g["geometry"] = g.geometry.intersection(aoi)
+        g = g[~g.geometry.is_empty & g.geometry.notna()]
+        if not len(g):
+            return g.reset_index(drop=True)
+        g = g.explode(index_parts=False)
+        want = "LineString" if linear else "Polygon"
+        g = g[g.geom_type == want]
+        g = g[~g.geometry.is_empty & g.geometry.notna()]
+        if not len(g):
+            return g.reset_index(drop=True)
+        if linear:
+            g["length_m"] = [round(float(x.length), 1) for x in g.geometry]
+            g = g[g["length_m"] > 2]
+        return g.reset_index(drop=True)
+
+    return cut(L, True), cut(S, False)
+
+
+def _use_context(aoi, crs, need=("survey", "estates", "roads")):
+    """The survey and the industrial estates behind a detected building's use.
+
+    A building the detector finds has no record attached to it: the model
+    returns a shape, and a shape alone cannot say whether it is a shed or a
+    house. What can say is the ground around it - the 2017 survey recorded a
+    use for every building it visited, and the notified industrial estates are
+    a statement about the land itself.
+
+    Loaded once per job and handed to every window. Returns
+    (survey, estates, roads), any of which may be None: a district with no
+    survey on this machine still gets its footprints, just without a use on
+    them. `need` narrows the read - a road job has no use for 48,968 surveyed
+    buildings, and the survey is the expensive one.
+    """
+    try:
+        import geopandas as gpd
+        import floorchange as FC
+    except Exception:
+        return None, None, None
+    geo = os.environ.get("GEO_DATA_DIR") or r"D:\GEO_SERVE"
+    survey_path = os.path.join(geo, "Ongole_survey_2017.gpkg")
+    ctx_path = os.path.join(geo, "_reference", "ongole_context.gpkg")
+    survey = estates = roads = None
+    try:
+        if "survey" in need and os.path.exists(survey_path) and aoi is not None:
+            # Padded, because a building on the AOI edge is judged by
+            # neighbours that may sit just outside it.
+            x0, y0, x1, y1 = aoi.bounds
+            pad = 120.0
+            survey = gpd.read_file(survey_path, layer="buildings_2017",
+                                   bbox=(x0 - pad, y0 - pad, x1 + pad, y1 + pad))
+            if survey.crs != crs:
+                survey = survey.to_crs(crs)
+            if "lu_class" not in survey.columns and "lu_code" in survey.columns:
+                survey = survey.assign(
+                    lu_class=survey["lu_code"].map(FC.LU_CLASS).fillna("other"))
+            survey.sindex          # built once here, reused every window
+    except Exception as e:
+        print(f"[use] survey unreadable, footprints will carry no use: {e}", flush=True)
+        survey = None
+    try:
+        if "estates" in need and os.path.exists(ctx_path):
+            estates = gpd.read_file(ctx_path, layer="industrial_zones")
+            if estates.crs != crs:
+                estates = estates.to_crs(crs)
+    except Exception as e:
+        print(f"[use] industrial zones unreadable: {e}", flush=True)
+        estates = None
+    try:
+        if "roads" in need and os.path.exists(ctx_path) and aoi is not None:
+            # Bbox-read like the survey: 14,284 segments city-wide, and a
+            # nearest-segment query over an AOI has no use for the rest.
+            x0, y0, x1, y1 = aoi.bounds
+            pad = 150.0
+            roads = gpd.read_file(ctx_path, layer="road_network",
+                                  bbox=(x0 - pad, y0 - pad, x1 + pad, y1 + pad))
+            if roads.crs != crs:
+                roads = roads.to_crs(crs)
+            roads.sindex
+    except Exception as e:
+        # Expected on a GEO_SERVE built before the road layer arrived.
+        print(f"[use] road network unavailable, road fields will be voted "
+              f"from neighbours: {e}", flush=True)
+        roads = None
+    return survey, estates, roads
+
+
+def _detected_attrs(geoms, crs, survey, estates, roads=None,
+                    source_date=None, mint_from=0):
+    """The issued data-model record for one window's footprints, or None.
+
+    Returns a DataFrame with the department's field names on it, so a detected
+    footprint leaves this server carrying the same attributes as a surveyed
+    one - which is what makes the two comparable at all.
+    """
+    if survey is None and estates is None:
+        return None
+    try:
+        import geopandas as gpd
+        import datamodel as DM
+        g = gpd.GeoDataFrame(geometry=list(geoms), crs=crs)
+        return DM.attributes_for_detected(g, survey, estates=estates,
+                                          roads=roads, source_date=source_date,
+                                          mint_from=mint_from)
+    except Exception as e:
+        print(f"[attrs] data-model attribution skipped for this window: {e}",
+              flush=True)
+        return None
+
+
+def _road_attrs(geoms, crs, roads, props, width_key=None, source_date=None):
+    """Merge the recorded road record into a road layer's props, in place.
+
+    Same bargain as `_detected_attrs`: a corridor we extract should leave this
+    server naming the segment it is, in the department's own field names, so
+    the two networks can be compared without a lookup table. Never raises -
+    the geometry is the job, and the attribution is the part that can fail.
+
+    Returns the number of features that matched a recorded segment.
+    """
+    if roads is None or not len(roads) or not geoms:
+        return 0
+    try:
+        import geopandas as gpd
+        import pandas as pd
+        import datamodel as DM
+        data = {}
+        if width_key:
+            data[width_key] = [p.get(width_key) for p in props]
+        g = gpd.GeoDataFrame(data, geometry=list(geoms), crs=crs)
+        rec = DM.attributes_for_roads(g, roads, width_col=width_key,
+                                      source_date=source_date)
+        matched = 0
+        for pos, p in enumerate(props):
+            row = rec.iloc[pos]
+            if row["segment_match"] == DM.SEG_MATCHED:
+                matched += 1
+            for k, v in row.items():
+                if v is None or (isinstance(v, float) and pd.isna(v)):
+                    continue
+                if isinstance(v, str) and not v.strip():
+                    continue
+                p[k] = v.item() if hasattr(v, "item") else v
+        return matched
+    except Exception as e:
+        print(f"[roads] recorded-network attribution skipped: {e}", flush=True)
+        return 0
+
+
+def _feature_confidence(geoms, prob, transform):
+    """The model's own mean probability under each feature, 0-1, or None.
+
+    This is the confidence score the SOP asks to accompany every detected
+    feature, and it is not a stand-in for one: it is the value the model
+    produced for the pixels the feature is drawn over, averaged.
+
+    Rasterized per feature over that feature's own pixel window rather than
+    once over the whole AOI - an AOI at the 80 MP ceiling would need a label
+    raster the size of the probability raster, and this needs a few hundred
+    pixels at a time. Never raises; a feature that cannot be sampled gets
+    None, which reads as "not scored" rather than as a low score.
+    """
+    import numpy as np
+    from rasterio.features import rasterize
+    from rasterio.transform import rowcol
+
+    out = [None] * len(geoms)
+    H, W = prob.shape
+    for i, g in enumerate(geoms):
+        try:
+            if g is None or g.is_empty:
+                continue
+            x0, y0, x1, y1 = g.bounds
+            (r0, r1), (c0, c1) = rowcol(transform, [x0, x1], [y1, y0])
+            r0, r1 = sorted((int(r0), int(r1)))
+            c0, c1 = sorted((int(c0), int(c1)))
+            # One pixel of margin, so a feature thinner than a pixel still
+            # covers something to average.
+            r0, c0 = max(0, r0 - 1), max(0, c0 - 1)
+            r1, c1 = min(H, r1 + 2), min(W, c1 + 2)
+            if r1 <= r0 or c1 <= c0:
+                continue
+            win = prob[r0:r1, c0:c1]
+            wt = transform * Affine.translation(c0, r0)
+            mask = rasterize([(g, 1)], out_shape=win.shape, transform=wt,
+                             fill=0, dtype="uint8", all_touched=True).astype(bool)
+            if not mask.any():
+                continue
+            out[i] = round(float(np.asarray(win)[mask].mean()), 4)
+        except Exception:
+            continue
+    return out
+
+
+def _road_summary(roads, m_surf, n_surf, m_cl, n_cl, cprops):
+    """What the road job can say about itself against the recorded network.
+
+    Read by the panel, so it is written in whole counts and plain words
+    rather than as a ratio nobody can check.
+    """
+    if roads is None or not len(roads):
+        return {"recorded_network": "not available on this server"}
+    out = {"recorded_network": f"{len(roads)} recorded segments in this area",
+           "surfaces_matched": int(m_surf), "surfaces": int(n_surf),
+           "centrelines_matched": int(m_cl), "centrelines": int(n_cl)}
+    try:
+        import datamodel as DM
+        tally = {}
+        for p in cprops:
+            f = p.get("width_finding")
+            if f and f != DM.W_NO_RECORD:
+                tally[f] = tally.get(f, 0) + 1
+        if tally:
+            out["width_findings"] = tally
+        wide = [p for p in cprops
+                if p.get("width_finding") in (DM.W_NARROWER, DM.W_OVER_ROW)]
+        if wide:
+            out["needs_a_look"] = len(wide)
+    except Exception:
+        pass
+    return out
+
+
+def _measure_heights(geoms, crs, want=True):
+    """height_m / mean / quality per footprint, or None. Never raises.
+
+    The DSM lives on another machine that is off more often than not, so a
+    height is an enrichment and never a precondition: a window whose heights
+    do not come back still produces its footprints, just without TFLOR on
+    them. Called per window rather than once at the end because the footprints
+    stream to the map as they are found, and an attribute added after the
+    stream has passed would never be seen.
+    """
+    if not want or not len(geoms):
+        return None
+    try:
+        import geopandas as gpd
+        import height as H
+        wgs = gpd.GeoSeries(list(geoms), crs=crs).to_crs(4326)
+        feats = [{"type": "Feature", "geometry": g.__geo_interface__,
+                  "properties": {}} for g in wgs]
+        rows, status = H.enrich(feats)
+        if (status or {}).get("state") in ("failed", "not_configured", "error"):
+            return None
+        return [r.get("properties") or {} for r in rows]
+    except Exception as e:
+        print(f"[height] skipped for this window: {e}", flush=True)
+        return None
+
+
 def _run_hisup(job, img, out_dir):
     """Delineate buildings over an area of a registered orthomosaic.
 
@@ -337,14 +681,86 @@ def _run_hisup(job, img, out_dir):
     to throw almost all of it away would dominate the runtime.
     """
     import buildings as B
+    import datamodel as DM
+    import floorchange as FC
 
     params = job.get("params") or {}
-    scales = [float(s) for s in (params.get("scales") or B.SCALES)]
+    # Which checkpoint reads this imagery. The drone fine-tune for drone, the
+    # 2017/2026 satellite fine-tune for satellite - the one the change
+    # detection runs on, which is the only one of the two that has ever seen
+    # a 30 cm roof. `hisup_variant` in the params overrides it, for comparing
+    # the two on the same ground.
+    hisup_variant = params.get("hisup_variant") or B.variant_for(img.get("kind"))
+    _vspec = B.VARIANTS.get(hisup_variant) or B.VARIANTS[B.DEFAULT_VARIANT]
+    # The resolution to run at comes from the CHECKPOINT, not from the quality
+    # preset. The preset's four scales were swept against the drone model; the
+    # webapp sends them on every request, so letting them win would have fed
+    # the satellite checkpoint 8 cm imagery it has never seen. `hisup_scales`
+    # and `work_gsd_m` are still honoured, for deliberate comparisons.
+    scales = [float(s) for s in (params.get("hisup_scales")
+                                 or _vspec.get("scales")
+                                 or params.get("scales")
+                                 or B.SCALES)]
     min_votes = int(params.get("min_votes") or B.MIN_VOTES)
     core = float(params.get("core") or B.CORE)
     lo = float(params.get("lo") or B.LO)
+    # The smallest confident core, and the chip the model is run on. Both
+    # belong to the checkpoint, not to the task: the drone floor of 18.6 m2
+    # is six times the suite's 35 px2 at 30 cm.
+    core_m2 = float(params.get("core_m2") or _vspec.get("core_m2") or B.CORE_M2)
+    tile_px = params.get("tile_px") or _vspec.get("tile") or B.TILE
+    overlap_px = params.get("overlap_px")
+    if overlap_px is None:
+        overlap_px = _vspec.get("overlap", B.OVERLAP)
     want_reg = bool(params.get("regularize", True))
-    work = float(params.get("work_gsd_m") or 0.125)
+    # One footprint per building, rather than one per detection. The detector
+    # decides each 384 px chip on its own and the window keeps whatever is
+    # centred in it, so two chips can each return most of the same roof and
+    # both survive: measured over fourteen finished runs, 0.05-2.07 % of the
+    # drawn area was reported twice and up to 21 % of footprints overlapped a
+    # neighbour, worst on the largest areas. That is a wrong number in the
+    # areas column before it is an untidy map - a ward total is the sum of
+    # this layer. `repair` resolves it: a duplicate roof is dropped, a
+    # footprint inside another is dropped, and a partial overlap is cut off
+    # the lower-ranked polygon, the larger roof keeping the shared strip, as
+    # the detector's own dedup already ranks them.
+    want_repair = bool(params.get("repair", True))
+    work = float(params.get("work_gsd_m") or _vspec.get("work") or 0.125)
+    # Heights turn a footprint into a floor count, which is an issued field.
+    # Default on: the call is cheap when the DSM machine answers and a no-op
+    # when it does not, and TFLOR left empty for want of asking is worse than
+    # TFLOR left empty because nothing could be measured.
+    # Heights come from the Ongole DRONE survey's DSM and DTM - one epoch,
+    # one flight, the drone footprint. Measuring a 2026 satellite footprint
+    # against a 2022 drone surface produces a number that looks measured and
+    # is not: a different epoch, and outside the flight it is nothing at all.
+    # So heights are offered for drone imagery and withheld for satellite,
+    # unless the caller asks for them explicitly. A blank TFLOR is better
+    # than a confident wrong one on an issued record.
+    want_height = params.get("height")
+    if want_height is None:
+        want_height = hisup_variant != "satellite"
+    want_height = bool(want_height)
+    clip_aoi = bool(params.get("clip_aoi", False))
+    # `hisup_only` forces the plain HiSup path on satellite too, for
+    # comparing the two; it is not what a normal run wants.
+    use_suite = (hisup_variant == "satellite"
+                 and not params.get("hisup_only"))
+    # The suite's own defaults unless the caller asks otherwise; see the
+    # recall pass in the change task for the one caller that does.
+    bldg_thresh = params.get("bldg_thresh")
+    bldg_thresh = 0.25 if bldg_thresh is None else float(bldg_thresh)
+    suite_conf = params.get("conf")
+    # What actually decides the count: a SAM mask is kept at score_hi alone,
+    # or at score_lo with the HiSup prior agreeing. Lowering the engine's own
+    # confidence does nothing while these two stand above it.
+    score_hi = params.get("score_hi")
+    score_hi = 0.28 if score_hi is None else float(score_hi)
+    score_lo = params.get("score_lo")
+    score_lo = 0.20 if score_lo is None else float(score_lo)
+    # TIME_ST for anything we detect is the date of the picture it came from,
+    # not the date the job ran - the feature is evidence about that epoch.
+    epoch_date = img.get("captured")
 
     with rasterio.open(img["cog_path"]) as src:
         native = abs(src.transform.a)
@@ -366,7 +782,15 @@ def _run_hisup(job, img, out_dir):
             raise ValueError("the drawn area does not overlap this imagery")
 
         sink = _Sink(out_dir / "results.gpkg", src.crs)
+        # Read before the first window so the cost is paid once, and so a
+        # missing survey is reported at the start rather than per window.
+        survey_ctx, estates_ctx, roads_ctx = _use_context(aoi, src.crs)
+        use_tally = {}
+        repair_tally = {}
+        written = []            # every footprint already written, for seams
         total = 0
+        unrecorded = 0      # footprints with no surveyed record under them
+        measured = 0        # footprints the DSM machine returned a height for
         n, done = len(cells), 0
         db.update_job(job["id"], stats={"windows": n, "gsd": gsd, "scales": scales})
 
@@ -381,6 +805,52 @@ def _run_hisup(job, img, out_dir):
                 continue
 
             def _one():
+                # The satellite checkpoint is not a stand-alone delineator.
+                # In the suite that trained it, HiSup supplies a *prior* at
+                # 0.25 and SAM 3.1 supplies the instances - the code says so
+                # ("soft booster, never kills SAM 3.1 across sensor domains")
+                # and skips the tile on a weak mask only when SAM is absent.
+                #
+                # Measured on the 2017 scene over a 12-point grid: this
+                # checkpoint's mask clears 0.25 on 0-8 % of pixels and is
+                # often flat (max 0.15), while on 2026 it clears 0.25 on
+                # 15-56 %. HiSup alone therefore finds next to nothing on
+                # 2017 - which is exactly the "clusters of buildings, no
+                # detection" being reported - even though change detection
+                # finds 317 buildings on the same epoch, because change
+                # detection runs the pair the suite's way.
+                #
+                # So satellite runs the suite's extractor, with the suite's
+                # chip and its 35 px2 floor. Drone keeps the HiSup-native
+                # multi-scale vote, which is what that checkpoint was swept
+                # for.
+                if use_suite:
+                    import bldgchange_arch as A
+                    hm, sam = A.load_models(backend="sam3")
+                    # Both detection thresholds, on the job rather than only
+                    # in the module. A change run needs a second, deliberately
+                    # over-eager pass over the later epoch: differencing two
+                    # delineations inherits the recall of the weaker one, so
+                    # every roof the later pass misses is reported as a
+                    # demolition. Asking "is anything at all standing here"
+                    # at a lower threshold is what separates a demolition
+                    # from a miss, and it needs these two numbers.
+                    if suite_conf is not None:
+                        sam.confidence_threshold = float(suite_conf)
+                    got = A.extract_epoch_buildings(
+                        rgb, hm, sam, backend="sam3", device=str(B.DEVICE),
+                        tile_size=int(tile_px), overlap=int(overlap_px),
+                        bldg_thresh=float(bldg_thresh),
+                        score_hi=float(score_hi), score_lo=float(score_lo),
+                        min_area_px=int(round(core_m2 / (gsd * gsd))))
+                    # The extractor returns bare polygons; _dedup wants
+                    # (geometry, score) and sorts on the score. They arrive
+                    # already de-duplicated per tile and SAM's own score is
+                    # not carried out, so area stands in as the ranking -
+                    # the larger roof wins an overlap, as it does there.
+                    return B._dedup([(g, g.area) for g in got
+                                     if g is not None and not g.is_empty
+                                     and g.geom_type == "Polygon"])
                 passes = []
                 for target in scales:
                     f = gsd / target
@@ -389,7 +859,10 @@ def _run_hisup(job, img, out_dir):
                     else:
                         im = cv2.resize(rgb, (max(64, int(w * f)), max(64, int(h * f))),
                                         interpolation=(cv2.INTER_AREA if f < 1 else cv2.INTER_CUBIC))
-                    px = B._detect_one(im, target, core, lo, B.CORE_M2)
+                    px = B._detect_one(im, target, core, lo, core_m2,
+                                       variant=hisup_variant,
+                                       tile_px=int(tile_px),
+                                       overlap_px=int(overlap_px))
                     passes.append(B._dedup(B._to_shapely(px, 1.0 / f if f else 1.0)))
                 return B._vote(passes, 0.5, min_votes)[0] if len(passes) > 1 else passes[0]
 
@@ -434,17 +907,146 @@ def _run_hisup(job, img, out_dir):
                 keep = [i for i, g in enumerate(geoms) if aoi.contains(g.centroid)]
                 geoms = [geoms[i] for i in keep]
                 raws = [raws[i] for i in keep]
+                # A footprint whose centre is inside is kept WHOLE, so part of
+                # a building on the boundary sits outside the drawn shape -
+                # measured on an Ongole AOI, 11 of 47 footprints crossed it,
+                # the worst by half of itself and 11 m at most. That is
+                # deliberate: area_m2 and the floor count are measurements of
+                # a building, and a roof cut down the middle by the operator's
+                # pencil is a wrong measurement, not a tidier one. Ask for
+                # `clip_aoi` and the geometry is cut to the shape instead, in
+                # which case area_m2 means the part inside it.
+                if clip_aoi:
+                    cut = [(g.intersection(aoi), r.intersection(aoi))
+                           for g, r in zip(geoms, raws)]
+                    geoms = [g for g, _ in cut if g.geom_type == "Polygon"
+                             and not g.is_empty]
+                    raws = [(r if r.geom_type == "Polygon" and not r.is_empty
+                             else g)
+                            for g, r in cut if g.geom_type == "Polygon"
+                            and not g.is_empty]
+            # Before anything is attributed or measured: a footprint that is
+            # about to be dropped should not cost a survey lookup or a DSM
+            # call, and its ward must not be handed to the row after it.
+            # Previously written footprints near this window are passed in as
+            # fixed, outranking everything new, so a roof cut in half by a
+            # window seam is mended too - the overlap is resolved against what
+            # is already on disk, not only within the window.
+            if geoms and want_repair:
+                import changehisup as CH
+                keep_n = len(geoms)
+                wb = shapely.box(*shapely.total_bounds(geoms)).buffer(2.0)
+                near = [g for g in written if g.intersects(wb)]
+                fixed, _sc, rep = CH.repair(
+                    geoms + near,
+                    scores=[g.area for g in geoms] + [1e12] * len(near),
+                    min_area_m2=core_m2)
+                sel = [(i, g) for i, g in zip(rep["index"], fixed) if i < keep_n]
+                geoms = [g for _, g in sel]
+                raws = [raws[i] for i, _ in sel]
+                for k in ("duplicate", "contained", "cut", "sliver", "invalid"):
+                    if rep.get(k):
+                        repair_tally[k] = repair_tally.get(k, 0) + rep[k]
+                written.extend(geoms)
             if geoms:
-                sink.add("buildings", geoms,
-                         [{"area_m2": round(g.area, 2), "n_vertices": len(g.exterior.coords) - 1}
-                          for g in geoms])
-                _emit_live(out_dir, geoms, raws, src.crs, done)
+                props = [{"area_m2": round(g.area, 2),
+                          "n_vertices": len(g.exterior.coords) - 1} for g in geoms]
+                # A footprint with the issued attributes on it is a different
+                # object to a footprint: it has a ward, a use and - where it
+                # matches a surveyed record - a building and parcel id, so it
+                # can be counted by zone and compared with what the ULB holds.
+                # Where it matches nothing, it says so, and that is the
+                # discrepancy the SOP is really asking for.
+                attrs = _detected_attrs(geoms, src.crs, survey_ctx, estates_ctx,
+                                        roads=roads_ctx, source_date=epoch_date,
+                                        mint_from=total)
+                heights = _measure_heights(geoms, src.crs, want=want_height)
+                if heights is not None:
+                    measured += sum(1 for h in heights
+                                    if h.get("height_m") is not None)
+                for k, pr in enumerate(props):
+                    if heights is not None:
+                        h = heights[k]
+                        pr["height_m"] = h.get("height_m")
+                        pr["mean_height_m"] = h.get("mean_height_m")
+                        pr["measurement_quality"] = h.get("quality")
+                    if attrs is None:
+                        continue
+                    a = attrs.iloc[k]
+                    # Coerced to the issued types here rather than only in the
+                    # handover, so the live stream, the GeoJSON download and
+                    # the shapefile all agree: WARD_NO is 36, not 36.0, and
+                    # TFLOR is 2, not 2.0. An operator reading the map and an
+                    # evaluator reading the .dbf must see the same value.
+                    pr.update(DM.coerce_record(a.to_dict(), DM.BUILDINGS))
+                    # TFLOR is the issued floor count. For a footprint that
+                    # matched a record it is the surveyed number, already
+                    # copied above; for one that did not, it can only come
+                    # from the measurement, and only where that measurement
+                    # is good enough to support a count.
+                    if pr.get("TFLOR") in (None, "") and heights is not None:
+                        h = heights[k]
+                        if h.get("quality") not in (None, "error", "low_pixels"):
+                            n = FC.floors_from_height(h.get("height_m"))
+                            pr["TFLOR"] = None if n is None else int(round(n))
+                    for f in ("record_match", "matched_bld_id", "area_m2_recorded",
+                              "area_delta_m2", "lu_class", "lu_source",
+                              "attr_source"):
+                        v = a[f]
+                        pr[f] = None if v is None or v != v else v
+                    use_tally[pr.get("lu_class") or "unknown"] = \
+                        use_tally.get(pr.get("lu_class") or "unknown", 0) + 1
+                    if pr.get("record_match") == DM.UNRECORDED:
+                        unrecorded += 1
+                sink.add("buildings", geoms, props)
+                _emit_live(out_dir, geoms, raws, src.crs, done, props)
                 total += len(geoms)
             _progress(job["id"], done / n)
 
-    return {"layers": sink.counts,
-            "stats": {"features": {"buildings": total}, "windows": n, "gsd": gsd,
-                      "scales": scales, "min_votes": min_votes, "regularized": want_reg}}
+    stats = {"features": {"buildings": total}, "windows": n, "gsd": gsd,
+             "scales": scales, "min_votes": min_votes, "regularized": want_reg,
+             "data_model": "GIS-DATAMODEL / Buildings"}
+    if use_suite:
+        stats["thresholds"] = {"bldg_thresh": bldg_thresh,
+                               "score_hi": score_hi, "score_lo": score_lo,
+                               "conf": suite_conf if suite_conf is not None
+                               else "module default"}
+    if want_repair:
+        stats["overlap_repair"] = dict(
+            repair_tally,
+            note=("Footprints are one per building: a roof returned by two "
+                  "chips is kept once, and where two outlines share ground "
+                  "the smaller gives up the shared strip. Areas in this "
+                  "layer can therefore be added together."))
+    if use_tally:
+        stats["by_land_use"] = dict(sorted(use_tally.items(), key=lambda kv: -kv[1]))
+        stats["land_use_note"] = (
+            "Recorded use where the footprint matches a 2017 survey record. "
+            "Otherwise inferred: industrial where it sits inside a notified "
+            "estate, else the commonest building use among surveyed buildings "
+            "within 60 m. Every feature says which, in lu_source.")
+    if survey_ctx is not None and total:
+        stats["record_check"] = {
+            "detected": total,
+            "unrecorded": unrecorded,
+            "matched": total - unrecorded,
+            "note": ("A footprint sharing at least half of the smaller area "
+                     "with a surveyed building is treated as that building "
+                     "and inherits its record. The rest are buildings the "
+                     "2017 survey does not hold - a list to verify, not a "
+                     "finding, because the survey is eight years older than "
+                     "the imagery."),
+        }
+    if want_height and total:
+        stats["height"] = {
+            "measured": measured, "of": total,
+            "note": ("TFLOR is the surveyed floor count where the footprint "
+                     "matched a record, and a calibrated estimate from the "
+                     "2022 surface model otherwise. Footprints under tree "
+                     "cover return no height and are left without a count "
+                     "rather than given a guessed one."),
+        }
+    return {"layers": sink.counts, "stats": stats}
 
 
 # ── task: roadnet (DINOv3 road extraction over an area) ──────────
@@ -459,17 +1061,25 @@ def _run_hisup(job, img, out_dir):
 ROADNET_MAXPIX = int(os.environ.get("ROADNET_MAX_PIXELS", str(80_000_000)))
 
 
-def _run_roadnet(job, img, out_dir, version="v1"):
+def _run_roadnet(job, img, out_dir, version=None):
     import roadnet as R
     import roadreg
 
     params = job.get("params") or {}
     want_reg = bool(params.get("regularize", True))
-    mode = str(params.get("reg_mode") or "smooth")
+    # "neat" is the road package's own third stage - render_roads.py, ported
+    # in roadneat.py - and it is the default for both drone and satellite.
+    # "smooth" and "corridor" regularize the MASK, which is a different and
+    # older idea: it smooths whatever shape the model drew, including the
+    # places where the model drew a field. "neat" rebuilds the surface from
+    # the measured centreline network instead, so a road is a road's width
+    # wide and nothing else is drawn at all.
+    mode = str(params.get("reg_mode") or "neat")
     if not want_reg:
         mode = "none"
-    if mode not in ("corridor", "smooth", "none"):
-        raise ValueError(f"reg_mode must be corridor, smooth or none (got {mode})")
+    if mode not in ("neat", "corridor", "smooth", "none"):
+        raise ValueError("reg_mode must be neat, corridor, smooth or none "
+                         f"(got {mode})")
     thr = float(params.get("threshold") or R.THRESH)
     work = float(params.get("work_gsd_m") or R.WORK_GSD)
 
@@ -519,7 +1129,7 @@ def _run_roadnet(job, img, out_dir, version="v1"):
             if valid.mean() < 0.02:
                 _progress(job["id"], 0.85 * done / n)
                 continue
-            prob = _on_gpu(job["id"], lambda: R.probability(rgb, version))
+            prob = _on_gpu(job["id"], lambda: R.probability(rgb, version, gsd=gsd))
             prob = np.asarray(prob, np.float32)
             prob[~valid] = 0.0
             # Feather the window edges so neighbouring windows blend instead of
@@ -534,23 +1144,144 @@ def _run_roadnet(job, img, out_dir, version="v1"):
 
         prob = acc / np.maximum(wsum, 1e-6)
         del acc, wsum
-        mask = prob >= thr
-
         # Outside the drawn polygon is not an answer, so cut before the
         # geometry is built - a corridor half inside the AOI would otherwise be
         # smoothed using pixels the operator did not ask about.
+        #
+        # The cut is applied to the PROBABILITY, not just to the threshold
+        # mask. The geometry chain below reads `prob`, so clipping only `mask`
+        # left every road drawn from `prob` free to run outside the drawn area:
+        # the operator saw results in ground they had not asked about. Windows
+        # are tiled on a grid, so the accumulator's box is always larger than
+        # the polygon - there is always something out there to draw.
         if aoi is not None:
             from rasterio.features import rasterize as _rz
             bt = T * Affine.translation(bx0, by0)
             inside = _rz([(aoi, 1)], out_shape=(bh, bw), transform=bt, fill=0,
                          dtype="uint8").astype(bool)
-            mask &= inside
+            prob = np.where(inside, prob, 0.0).astype(np.float32)
+
+        mask = prob >= thr
 
         _progress(job["id"], 0.9)
+
+        # Geometry from the project's own ortho_roads.py chain when the
+        # DINOv3 model produced the raster: skeleton graph, clean, bridge the
+        # gaps that lie on predicted road, then width from edge-to-edge cross
+        # sections of the predicted surface. It is measurably better geometry
+        # than thresholding and regularizing a mask - it measures each road's
+        # width instead of imposing one - but every distance in it is in
+        # pixels at roadnet_arch.RES, so it only applies when the raster was
+        # built at that resolution.
+        # The recorded network behind every corridor we are about to draw.
+        # Read once, roads only: a road job has no use for the building
+        # survey, and that read is the expensive one.
+        bt = T * Affine.translation(bx0, by0)
+        ctx_aoi = aoi
+        if ctx_aoi is None:
+            from rasterio.transform import array_bounds as _ab
+            ctx_aoi = shapely.box(*_ab(bh, bw, bt))
+        roads_ctx = _use_context(ctx_aoi, src.crs, need=("roads",))[2]
+        epoch_date = img.get("captured")
+
+        # The geometry stage belongs to the DINOv3 UPerNet lineage, not to one
+        # checkpoint of it: v3 is v2 fine-tuned, same architecture and same
+        # output. Testing the version STRING was a trap - naming the next
+        # checkpoint v3dino silently turned the whole of roadnet_post off and
+        # left road jobs emitting raw mask polygons that still looked
+        # plausible. Test the family instead, so a new checkpoint keeps it.
+        #
+        # It is NOT gated on resolution any more. It used to require the
+        # raster to be at roadnet_arch.RES, which only the drone ortho ever
+        # is, so satellite silently fell back to the older mask-regularizing
+        # path: the same area came out smooth from drone imagery and blobby
+        # from satellite. ortho_roads.py reads the pixel size off the file and
+        # derives every distance from it, so the chain works at any of the
+        # 10-35 cm it accepts; `gsd` is how it gets told.
+        ver = (version or R.DEFAULT_VERSION)
+        use_post = ver.endswith("dino") and mode != "none"
+        if use_post:
+            import roadnet_post as _RP
+            # With "neat" the cleaning rules run once, inside roadneat, in the
+            # script's own order (noding first, then 0a-0c). Letting the first
+            # stage tidy as well would apply the same three rules twice, on a
+            # network that has not been noded yet.
+            neat = mode == "neat"
+            L, S = _RP.centrelines(prob, bt, src.crs, thresh=thr, gsd=gsd,
+                                   tidy=not neat)
+            applied = "ortho_roads"
+            if neat and len(L):
+                import roadneat as _RN
+                try:
+                    Ln, Sn = _RN.neaten(
+                        L, crs=src.crs,
+                        window_m=float(np.hypot(bh, bw) * gsd),
+                        caps=str(params.get("caps") or "flat"),
+                        smooth=bool(params.get("smooth_bends", False)),
+                        snap=bool(params.get("snap_widths", False)),
+                        junction=float(params.get("junction_m")
+                                       or _RN.JUNCTION))
+                    if len(Ln):
+                        L, S, applied = Ln, Sn, "ortho_roads+render_roads"
+                    else:
+                        print("[roadnet] neat render produced nothing; "
+                              "keeping the first stage's geometry", flush=True)
+                except Exception as e:
+                    # The first stage's output is already a usable result.
+                    # Losing the run because the renderer tripped would be a
+                    # worse outcome than a slightly blobbier road.
+                    print("[roadnet] neat render failed, keeping the first "
+                          "stage: %s: %s" % (type(e).__name__, e), flush=True)
+            # Zeroing the probability outside the AOI is not enough on its own.
+            # A centreline that runs along the boundary is re-centred on the
+            # middle of its road and then simplified, which can nudge a point
+            # over; and the road SURFACE is that centreline buffered by its
+            # measured width, so a road on the edge spills half its width into
+            # ground nobody asked about. Measured on the Ongole 2026 test area:
+            # 1.33 % of surface area and 0.38 % of centreline length were
+            # outside the drawn polygon before this clip. Clip the geometry,
+            # and recompute the numbers from what is left, so the reported
+            # area and length describe what was actually drawn.
+            L, S = _clip_roads_to_aoi(L, S, aoi)
+            sink = _Sink(out_dir / "results.gpkg", src.crs)
+            m_surf = m_cl = 0
+            if len(S):
+                conf = _feature_confidence(list(S.geometry), prob, bt)
+                sprops = [{"area_m2": round(g.area, 2),
+                           "confidence": c,
+                           "REMARKS": "extracted road surface"}
+                          for g, c in zip(S.geometry, conf)]
+                m_surf = _road_attrs(list(S.geometry), src.crs, roads_ctx,
+                                     sprops, source_date=epoch_date)
+                sink.add("roads", list(S.geometry), sprops)
+            if len(L):
+                # The width comparison belongs here and nowhere else: this is
+                # the only output that measures a width per feature, from
+                # edge-to-edge cross sections of the predicted surface.
+                cconf = _feature_confidence(list(L.geometry), prob, bt)
+                cprops = [{"length_m": float(a), "width_m": float(b),
+                           "RD_LEN": round(float(a), 2),
+                           "confidence": c,
+                           "REMARKS": "extracted centreline"}
+                          for a, b, c in zip(L["length_m"], L["width_m"], cconf)]
+                m_cl = _road_attrs(list(L.geometry), src.crs, roads_ctx,
+                                   cprops, width_key="width_m",
+                                   source_date=epoch_date)
+                sink.add("road_centrelines", list(L.geometry), cprops)
+            _progress(job["id"], 1.0)
+            return {"layers": sink.counts,
+                    "stats": {"features": {"roads": int(len(S)), "centrelines": int(len(L))},
+                              "windows": n, "gsd": gsd, "threshold": thr,
+                              "regularize": mode, "applied": applied,
+                              "road_area_m2": round(float(S.area.sum()), 1) if len(S) else 0.0,
+                              "centreline_km": round(float(L["length_m"].sum()) / 1000, 3) if len(L) else 0.0,
+                              "median_width_m": round(float(L["width_m"].median()), 2) if len(L) else None,
+                              "data_model": _road_summary(roads_ctx, m_surf, len(S),
+                                                          m_cl, len(L), cprops if len(L) else [])}}
+
         polys, lines, how = roadreg.regularize_roads(mask, gsd, mode=mode)
 
         sink = _Sink(out_dir / "results.gpkg", src.crs)
-        bt = T * Affine.translation(bx0, by0)
         geoms, props = [], []
         for g in polys:
             if g.is_empty or g.geom_type != "Polygon":
@@ -565,9 +1296,21 @@ def _run_roadnet(job, img, out_dir, version="v1"):
                 mg = mg.buffer(0)
             if mg.is_empty or mg.geom_type != "Polygon":
                 continue
+            # The mask was cut to the AOI, but "smooth" rounds the boundary
+            # afterwards and a rounded corner can bulge a few pixels past it.
+            if aoi is not None:
+                mg = mg.intersection(aoi)
+                if mg.is_empty or mg.geom_type != "Polygon":
+                    continue
             geoms.append(mg)
-            props.append({"area_m2": round(mg.area, 2)})
+            props.append({"area_m2": round(mg.area, 2),
+                          "REMARKS": "extracted road surface"})
+        m_surf = m_cl = 0
         if geoms:
+            for pr, c in zip(props, _feature_confidence(geoms, prob, bt)):
+                pr["confidence"] = c
+            m_surf = _road_attrs(geoms, src.crs, roads_ctx, props,
+                                 source_date=epoch_date)
             sink.add("roads", geoms, props)
 
         cls, cprops = [], []
@@ -575,9 +1318,22 @@ def _run_roadnet(job, img, out_dir, version="v1"):
             pts = _pix_to_map(np.asarray(ln.coords, float), bt)
             if len(pts) >= 2:
                 g = shapely.LineString(pts)
+                if aoi is not None:
+                    g = g.intersection(aoi)
+                    if g.is_empty or g.geom_type != "LineString" or g.length <= 2:
+                        continue
                 cls.append(g)
-                cprops.append({"length_m": round(g.length, 2)})
+                # No measured width on this path - the regularizer imposes one
+                # rather than measuring it - so the recorded width is reported
+                # and nothing is compared against it.
+                cprops.append({"length_m": round(g.length, 2),
+                               "RD_LEN": round(g.length, 2),
+                               "REMARKS": "extracted centreline"})
         if cls:
+            for pr, c in zip(cprops, _feature_confidence(cls, prob, bt)):
+                pr["confidence"] = c
+            m_cl = _road_attrs(cls, src.crs, roads_ctx, cprops,
+                               source_date=epoch_date)
             sink.add("road_centrelines", cls, cprops)
 
         _progress(job["id"], 1.0)
@@ -589,7 +1345,9 @@ def _run_roadnet(job, img, out_dir, version="v1"):
                       "windows": n, "gsd": gsd, "threshold": thr,
                       "regularize": mode, "applied": how,
                       "road_area_m2": round(total_m2, 1),
-                      "centreline_km": round(total_km, 3)}}
+                      "centreline_km": round(total_km, 3),
+                      "data_model": _road_summary(roads_ctx, m_surf, len(geoms),
+                                                  m_cl, len(cls), cprops)}}
 
 
 # ── task: pothole ────────────────────────────────────────────────
@@ -738,6 +1496,21 @@ LANDCOVER_MAX_GSD = float(os.environ.get("LANDCOVER_MAX_GSD", "1.0"))
 # is 3.2 m at the 0.20 m working grid - about the distance over which black
 # padding in the window still pulls the global-pooled context around.
 LANDCOVER_EDGE_PX = int(os.environ.get("LANDCOVER_EDGE_PX", "16"))
+# A pixel this dark in every band carries no signal, whatever the alpha band
+# claims. Imagery that has been warped, re-tiled or clipped often arrives with
+# black fill that is flagged VALID, and the classifier reads black as water
+# with high confidence - which is how a dry tank bed came back as "25.6 ha of
+# water gained". Dropping these costs nothing real: genuine open water in
+# shadow still sits well above this in at least one band.
+LANDCOVER_BLACK_MAX = int(os.environ.get("LANDCOVER_BLACK_MAX", "6"))
+
+
+def _drop_black(rgb, valid):
+    """Mark near-black fill as invalid, regardless of the alpha band."""
+    if LANDCOVER_BLACK_MAX <= 0:
+        return valid
+    dark = rgb.max(axis=2) <= LANDCOVER_BLACK_MAX
+    return valid & ~dark if dark.any() else valid
 
 
 def _run_landcover(job, img, out_dir):
@@ -855,12 +1628,17 @@ def _run_landcover(job, img, out_dir):
                 return None
             src_win = Window(x * scale, y * scale, w * scale, h * scale)
             rgb, valid = _read_rgb(src, src_win, w, h)
+            valid = _drop_black(rgb, valid)
             done += 1
             if valid.mean() < 0.02:
                 _progress(job["id"], 0.85 * done / n)
                 continue
 
-            p = np.asarray(_on_gpu(job["id"], lambda: lc.probabilities(rgb)), np.float32)
+            # gsd, not lc.WORK_GSD: a big AOI is coarsened above, and the
+            # specialist models have to be told the scale they are handed or
+            # they quietly read the tile at the wrong ground resolution.
+            p = np.asarray(_on_gpu(job["id"], lambda: lc.probabilities(rgb, gsd)),
+                           np.float32)
 
             # Trust nothing within LANDCOVER_EDGE_PX of the survey's edge. On a
             # window with no nodata in it this erosion is a no-op, so interior
@@ -962,7 +1740,8 @@ def _run_landcover(job, img, out_dir):
 WATERCHANGE_VECTOR = ("encroached", "receded", "gained")
 
 
-def _epoch_labels(path, crs, transform, W, H, cells, job, lc, weight_of, phase):
+def _epoch_labels(path, crs, transform, W, H, cells, job, lc, weight_of, phase,
+                  gsd=None):
     """Land-cover labels for one epoch, on a grid that is NOT its own.
 
     The two epochs have different CRSs and resolutions, so each is warped
@@ -1002,11 +1781,13 @@ def _epoch_labels(path, crs, transform, W, H, cells, job, lc, weight_of, phase):
                 lo, hi = np.percentile(sel, 2), np.percentile(sel, 98)
                 arr = np.clip((f - lo) * 255.0 / max(hi - lo, 1e-6), 0, 255).astype(np.uint8)
             rgb = np.ascontiguousarray(arr.transpose(1, 2, 0))
+            valid = _drop_black(rgb, valid)
             done += 1
             if valid.mean() < 0.02:
                 _progress(job["id"], phase(done / n))
                 continue
-            p = np.asarray(_on_gpu(job["id"], lambda: lc.probabilities(rgb)), np.float32)
+            p = np.asarray(_on_gpu(job["id"], lambda: lc.probabilities(rgb, gsd)),
+                           np.float32)
             v = valid
             if LANDCOVER_EDGE_PX > 0 and not valid.all():
                 v = cv2.erode(valid.astype(np.uint8), np.ones((3, 3), np.uint8),
@@ -1023,22 +1804,29 @@ def _epoch_labels(path, crs, transform, W, H, cells, job, lc, weight_of, phase):
     return lab
 
 
-def _run_waterchange(job, img, out_dir):
-    """Water gained, lost, encroached or receded between two epochs.
+def _run_waterchange(job, img, out_dir, kind="water"):
+    """Two-epoch change for one land-cover class: water, buildings or green.
 
     Both epochs go through the same land-cover model on the same grid, so the
-    comparison is symmetric. Using a better water detector on only one epoch -
-    NDWI on the one that happens to have a near-infrared band, say - would
+    comparison is symmetric. Using a better detector on only one epoch - NDWI
+    on the one that happens to have a near-infrared band, say - would
     manufacture apparent change wherever the two methods simply disagree.
+
+    `kind` only selects which class is the subject and what the outcomes are
+    called. Everything else - the grid, the model, the filters, the vector
+    output - is shared, which is why the three products agree with each other.
     """
     import landcover as lc
     import waterchange as wc
+    import classchange as cc
     from rasterio.transform import from_origin
+
+    spec = None if kind == "water" else cc.TARGETS[kind]
 
     params = job.get("params") or {}
     other_id = params.get("imagery_id_b")
     if not other_id:
-        raise ValueError("water change needs two epochs: pass imagery_id_b")
+        raise ValueError("%s change needs two epochs: pass imagery_id_b" % kind)
     other = db.get_imagery(other_id)
     if not other or other["status"] != "ready":
         raise ValueError("the second epoch (%s) is not ready" % other_id)
@@ -1046,7 +1834,11 @@ def _run_waterchange(job, img, out_dir):
         raise ValueError("both epochs are the same imagery")
 
     want_vectors = params.get("vectorize")
-    names = (list(WATERCHANGE_VECTOR) if want_vectors is None
+    # Retained is context, not a finding, so it is not vectorised for any
+    # of the three; everything that actually changed is.
+    default_vec = WATERCHANGE_VECTOR if spec is None else tuple(
+        n for n in cc.names(kind) if n != "retained")
+    names = (list(default_vec) if want_vectors is None
              else [] if want_vectors in (False, 0, "none", [])
              else [str(n) for n in want_vectors])
     min_area = float(params.get("min_area_m2") or LANDCOVER_MIN_AREA_M2)
@@ -1098,16 +1890,20 @@ def _run_waterchange(job, img, out_dir):
             return np.outer(np.clip(fy / edge, 0.02, 1.0), np.clip(fx / edge, 0.02, 1.0))
 
         lab_a = _epoch_labels(img["cog_path"], crs, T, W, H, cells, job, lc,
-                              weight_of, lambda f: 0.45 * f)
+                              weight_of, lambda f: 0.45 * f, gsd=target)
         if lab_a is None:
             return None
         lab_b = _epoch_labels(other["cog_path"], crs, T, W, H, cells, job, lc,
-                              weight_of, lambda f: 0.45 + 0.45 * f)
+                              weight_of, lambda f: 0.45 + 0.45 * f, gsd=target)
         if lab_b is None:
             return None
 
-    chg, stats = wc.compare(lab_a, lab_b, px_area,
-                            params.get("min_water_m2"), params.get("min_change_m2"))
+    if spec is None:
+        chg, stats = wc.compare(lab_a, lab_b, px_area,
+                                params.get("min_water_m2"), params.get("min_change_m2"))
+    else:
+        chg, stats = cc.compare(kind, lab_a, lab_b, px_area,
+                                params.get("min_water_m2"), params.get("min_change_m2"))
     del lab_a
 
     inside = geometry_mask([aoi], out_shape=(H, W), transform=T,
@@ -1121,11 +1917,13 @@ def _run_waterchange(job, img, out_dir):
                 compress="deflate", nodata=0, BIGTIFF="IF_SAFER")
     with rasterio.open(out_dir / "classes.tif", "w", **prof) as dst:
         dst.write(chg, 1)
-        dst.write_colormap(1, {i: tuple(wc.COLORMAP[i]) for i in sorted(wc.CHANGE)})
+        cmap = wc.COLORMAP if spec is None else cc.colormap(kind)
+        dst.write_colormap(1, {i: tuple(cmap[i]) for i in sorted(cmap)})
 
     sink = _Sink(out_dir / "results.gpkg", crs)
     totals = {}
-    by_name = {wc.CHANGE[i][0]: i for i in sorted(wc.CHANGE)}
+    by_name = ({wc.CHANGE[i][0]: i for i in sorted(wc.CHANGE)} if spec is None
+               else {v[0]: i for i, v in spec["colours"].items()})
     for name in names:
         k = by_name.get(name)
         if k is None:
@@ -1137,17 +1935,33 @@ def _run_waterchange(job, img, out_dir):
         geoms = [shapely.geometry.shape(g)
                  for g, v in shapes(m, mask=m.astype(bool), transform=T) if v == 1]
         geoms = [g.simplify(target * 0.75) for g in geoms if g.area >= min_area]
+        # Back inside the drawn shape. The raster mask is `all_touched`, so a
+        # boundary pixel only partly inside is kept whole, and simplifying
+        # afterwards cuts corners outward as well - together they put about
+        # 0.3 % of the reported area outside the polygon the operator drew.
+        # Small, but the answer's boundary is the one they asked for.
+        if aoi is not None:
+            cut = []
+            for g in geoms:
+                g = g.intersection(aoi)
+                if g.is_empty:
+                    continue
+                cut.extend(x for x in getattr(g, "geoms", [g])
+                           if x.geom_type == "Polygon" and x.area >= min_area)
+            geoms = cut
         geoms = [g for g in geoms if not g.is_empty]
         if geoms:
             sink.add(name, geoms,
                      [{"change": name, "area_m2": round(g.area, 2),
-                       "note": wc.CHANGE[k][3]} for g in geoms])
+                       "note": (wc.CHANGE[k][3] if spec is None
+                                else spec["notes"].get(k, ""))} for g in geoms])
             totals[name] = len(geoms)
     _progress(job["id"], 1.0)
 
-    counts = np.bincount(chg.ravel(), minlength=len(wc.CHANGE))
+    counts = np.bincount(chg.ravel(), minlength=6)
     stats.update({
-        "model": "waterchange",
+        "model": "waterchange" if spec is None else "%schange" % kind,
+        "kind": kind,
         "work_gsd_m": target,
         "windows": len(cells),
         "epoch_a": {"id": img["id"], "name": img["name"]},
@@ -1156,6 +1970,418 @@ def _run_waterchange(job, img, out_dir):
         "features": totals,
         "min_area_m2": min_area,
     })
+    return {"layers": sink.counts, "stats": stats}
+
+
+_EPOCH_DATE = re.compile(r"(19|20)\d{2}")
+
+
+def _epoch_year(rec):
+    """A year for an epoch, from its capture date or failing that its name.
+
+    Only used to decide which of the two is the later one. Returns None when
+    nothing in the record says, and the caller then trusts the order it was
+    given rather than guessing.
+    """
+    for field in ("captured", "name"):
+        v = rec.get(field)
+        if not v:
+            continue
+        m = _EPOCH_DATE.search(str(v))
+        if m:
+            return int(m.group(0))
+    return None
+
+
+# How many footprints one height-change pass will measure. Each one is
+# measured TWICE - once per epoch - so the real request count is double this.
+# 6000 is about a minute against a local height server and well under the
+# point where a drawn AOI gets there at all.
+HC_MAX_FOOTPRINTS = int(os.environ.get("HC_MAX_FOOTPRINTS", "6000"))
+# Unchanged buildings kept for calibration when the AOI is too big to measure
+# whole. They are the only population the offset between the two surfaces can
+# be measured from, so they are sampled rather than dropped.
+HC_CALIB_SAMPLE = int(os.environ.get("HC_CALIB_SAMPLE", "1200"))
+
+
+def _heightchange(job, gdf, t1, t2, year_t1, year_t2):
+    """Height on both dates for the change polygons. -> (per_row, calib, meta).
+
+    `per_row` is keyed by gdf index so the caller can attach the columns to
+    whichever subset it is writing out; it is empty whenever nothing could be
+    measured, and `meta` then says why in words a user can act on.
+
+    The summary is deliberately NOT produced here. These rows are measured
+    before the not-a-building filter runs - the filter needs them - so
+    summarising at this point would count rejected detections as findings.
+    The caller summarises what survives.
+
+    Never raises on an unreachable height server: footprint change is the
+    product and height change is an enrichment of it, exactly as height is an
+    enrichment of detection. A dead DSM machine must not fail the job.
+    """
+    import buildings as B
+    import height as H
+    import heightchange as HC
+
+    # Which elevation survey describes each date. Resolved from the capture
+    # year and platform rather than assumed, because measuring a 2026 frame
+    # against the 2022 drone flight would return a four-year-old height under
+    # this year's label - the one failure mode that looks like a result.
+    try:
+        ep1 = H.epoch_for(year_t1, B.variant_for(t1.get("kind")), require=True)
+        ep2 = H.epoch_for(year_t2, B.variant_for(t2.get("kind")), require=True)
+    except RuntimeError as e:
+        return {}, None, {"state": "unavailable", "detail": str(e)}
+    if not ep1 or not ep2:
+        avail = ", ".join("%s (%s)" % (e.get("key"), e.get("year"))
+                          for e in H.epochs()) or "none"
+        return {}, None, {"state": "no_epoch",
+                          "detail": "no elevation survey matches %s (%s) or "
+                                    "%s (%s). This server holds: %s"
+                                    % (t1["name"], year_t1, t2["name"],
+                                       year_t2, avail)}
+    if ep1 == ep2:
+        return {}, None, {"state": "same_epoch",
+                          "detail": "both dates resolve to the %s elevation "
+                                    "survey, so there is no height change to "
+                                    "measure" % ep1}
+
+    # Which rows to measure. The three findings are always measured in full;
+    # persistent buildings are what calibration needs, and are sampled when
+    # measuring all of them would cost more than the finding is worth.
+    find = gdf.index[gdf["change_type"] != "PERSISTENT"].tolist()
+    pers = gdf.index[gdf["change_type"] == "PERSISTENT"].tolist()
+    budget = max(0, HC_MAX_FOOTPRINTS - len(find))
+    if len(pers) > min(budget, HC_CALIB_SAMPLE):
+        keep = min(budget, HC_CALIB_SAMPLE)
+        if keep <= 0:
+            return {}, None, {"state": "too_many",
+                              "detail": "%d change polygons in this area, past "
+                                        "the %d one pass measures. Draw a "
+                                        "smaller area."
+                                        % (len(gdf), HC_MAX_FOOTPRINTS)}
+        # An even stride, not a random draw: the offset between two surfaces
+        # can vary across a scene, so the calibration sample has to be spread
+        # over it rather than clustered wherever the rows happen to start.
+        step = max(1, len(pers) // keep)
+        pers = pers[::step][:keep]
+    rows_idx = sorted(find + pers)
+    if not rows_idx:
+        return {}, None, {"state": "empty",
+                          "detail": "no change polygons to measure"}
+
+    sub = gdf.loc[rows_idx]
+    wgs = sub.to_crs(4326)
+    feats = [{"type": "Feature", "geometry": g.__geo_interface__, "properties": {}}
+             for g in wgs.geometry]
+    print("[bldgchange] measuring %d footprints against %s and %s"
+          % (len(feats), ep1, ep2), flush=True)
+
+    measured = {}
+    for tag, ep in (("t1", ep1), ("t2", ep2)):
+        # A fresh copy per epoch: enrich fills properties in place, and the
+        # second call would otherwise overwrite the first epoch's answers.
+        batch = [{"type": "Feature", "geometry": f["geometry"], "properties": {}}
+                 for f in feats]
+        batch, st = H.enrich(batch, epoch=ep)
+        if st.get("state") in ("failed", "not_configured", "error"):
+            return {}, None, {
+                "state": "unavailable", "epoch_t1": ep1, "epoch_t2": ep2,
+                "detail": "the %s heights could not be measured - the height "
+                          "server said %s%s"
+                          % (ep, st.get("state"),
+                             ": " + st["detail"] if st.get("detail") else "")}
+        measured[tag] = (batch, st)
+        # Below the 0.90 detect_change reports once this hook returns, so
+        # the bar never runs backwards.
+        _progress(job["id"], 0.84 if tag == "t1" else 0.88)
+
+    b1, s1 = measured["t1"]
+    b2, s2 = measured["t2"]
+
+    def _h(f):
+        """-> (height, quality, pixel count). The pixel count is what lets a
+        flat reading be told apart from a failed one - see
+        heightchange.EMPTY_MIN_PIXELS."""
+        p = f.get("properties") or {}
+        v = p.get("height_m")
+        return ((float(v) if isinstance(v, (int, float)) else None),
+                p.get("quality"), p.get("n_pixels") or 0)
+
+    h1 = [_h(f) for f in b1]
+    h2 = [_h(f) for f in b2]
+
+    # Calibrate on the buildings this same run called unchanged - the only
+    # population whose true height delta is known to be about zero.
+    pers_set = set(pers)
+    pairs = [(h1[i][0], h2[i][0]) for i, ix in enumerate(rows_idx)
+             if ix in pers_set
+             and h1[i][1] in HC.USABLE and h2[i][1] in HC.USABLE]
+    calib = HC.calibrate(pairs)
+    print("[bldgchange] height calibration: %s" % calib["note"], flush=True)
+
+    per_row = {}
+    for i, ix in enumerate(rows_idx):
+        row = HC.classify(gdf.at[ix, "change_type"], h1[i][0], h1[i][1],
+                          h2[i][0], h2[i][1], calib,
+                          px1=h1[i][2], px2=h2[i][2])
+        row["height_epoch_t1"] = ep1
+        row["height_epoch_t2"] = ep2
+        per_row[ix] = row
+
+    # What the server says about each surface, carried into the summary so
+    # the caveat can be specific rather than generic.
+    steps = {e["key"]: e.get("quantised_step_m") for e in H.epochs()}
+    meta = {
+        "state": "ok",
+        "epoch_t1": ep1,
+        "epoch_t2": ep2,
+        "quantised": {k: steps.get(k) for k in (ep1, ep2) if steps.get(k)},
+        "measured_rows": len(rows_idx),
+        "persistent_sampled": (len(pers) if len(pers) <
+                               int((gdf["change_type"] == "PERSISTENT").sum())
+                               else None),
+        "server": {"t1": s1.get("state"), "t2": s2.get("state"),
+                   "measured_t1": s1.get("measured"),
+                   "measured_t2": s2.get("measured")},
+    }
+    return per_row, calib, meta
+
+
+def _run_buildingchange(job, img, out_dir):
+    """Instance-matched building change across two epochs.
+
+    HiSup and SAM 3.1 extract individual footprints from each date and the two
+    sets are matched as whole buildings, so the finding is "this building is
+    new" rather than "these pixels changed class". That distinction is the
+    reason this does not go through the land-cover path the water and
+    vegetation products share: a demolition and a roof repaint look alike to a
+    per-pixel class comparison, and a two-metre off-nadir lean between two
+    satellite passes looks like a demolition next to a new build.
+
+    The pass is asymmetric - the later epoch supplies the pixel grid, the
+    near-infrared band for the vegetation check, and the frame the classes are
+    named against - so which raster is "later" matters, and it is decided from
+    the capture dates rather than from the order the two were passed in.
+    """
+    import bldgchange as BC
+
+    params = job.get("params") or {}
+    other_id = params.get("imagery_id_b")
+    if not other_id:
+        raise ValueError("building change needs two epochs: pass imagery_id_b")
+    other = db.get_imagery(other_id)
+    if not other or other["status"] != "ready":
+        raise ValueError("the second epoch (%s) is not ready" % other_id)
+    if other["id"] == img["id"]:
+        raise ValueError("both epochs are the same imagery")
+
+    ya, yb = _epoch_year(img), _epoch_year(other)
+    if ya and yb and ya != yb:
+        t1, t2 = (img, other) if ya < yb else (other, img)
+        order = "capture date (%s then %s)" % (min(ya, yb), max(ya, yb))
+    else:
+        # Nothing to order by: the first imagery is taken as the earlier one,
+        # which is the order the webapp sends them in.
+        t1, t2 = img, other
+        order = "the order given (dates not readable)"
+    print("[bldgchange] epochs resolved by %s: T1=%s T2=%s"
+          % (order, t1["name"], t2["name"]), flush=True)
+
+    with rasterio.open(t2["cog_path"]) as s2:
+        if not s2.crs or not s2.crs.is_projected:
+            raise ValueError("this tool needs a projected raster (metre CRS)")
+        aoi = _aoi_in_crs(params.get("aoi"), s2.crs)
+        px_m = float(abs(s2.transform.a))
+    if aoi is None or aoi.is_empty:
+        raise ValueError("draw an area first - comparing two whole scenes is "
+                         "not something you want to wait for")
+
+    db.update_job(job["id"], stats={"model": "buildingchange", "gsd": px_m})
+    _progress(job["id"], 0.04)
+
+    # Measured heights and rejected detections, filled in by _post below. It
+    # runs inside detect_change because the counts, the GeoPackage, the raster
+    # mask and the preview are all made from the table it returns - filtering
+    # afterwards would leave the rejected polygons drawn on the map.
+    hc = {"rows": {}, "stats": {"state": "off"}, "filter": {"state": "off"}}
+    want_heights = params.get("heights", True)
+    want_filter = params.get("filter_changes", True)
+
+    def _post(gdf_in):
+        """Height on both dates, then drop what is not a building.
+
+        In that order on purpose: the filter's strongest rule is "the later
+        surface reads flat ground here", so the heights have to exist before
+        anything can be rejected with them.
+        """
+        import changefilter as CF
+        import heightchange as HC
+
+        rows, calib, meta = {}, None, {"state": "off"}
+        if want_heights and len(gdf_in):
+            try:
+                rows, calib, meta = _heightchange(job, gdf_in, t1, t2, ya, yb)
+            except Exception as e:
+                print("[bldgchange] height change skipped: %s: %s"
+                      % (type(e).__name__, e), flush=True)
+                meta = {"state": "error",
+                        "detail": "%s: %s" % (type(e).__name__, e)}
+            if meta.get("state") != "ok":
+                print("[bldgchange] no height change: %s - %s"
+                      % (meta.get("state"), meta.get("detail", "")), flush=True)
+
+        if want_filter and len(gdf_in):
+            kept, kept_idx, report = CF.apply(gdf_in, heights=rows)
+            hc["filter"] = report
+            print("[bldgchange] filter dropped %d of %d findings: %s"
+                  % (report["n_dropped"], report["n_findings_in"],
+                     report["dropped"] or "nothing"), flush=True)
+        else:
+            kept, kept_idx = gdf_in, list(gdf_in.index)
+            hc["filter"] = {"state": "off",
+                            "note": "not-a-building filtering was turned off "
+                                    "for this run; every detection is reported"}
+
+        # Re-key onto the positions the kept table will have once
+        # detect_change resets its index, so the caller can attach the height
+        # columns by row position without carrying the old index around.
+        hc["rows"] = {i: rows[ix] for i, ix in enumerate(kept_idx) if ix in rows}
+
+        # Summarise what SURVIVED. Summarising before the filter would count
+        # a rejected scrub patch as a building that grew.
+        if meta.get("state") == "ok":
+            survivors = [rows[ix] for ix in kept_idx if ix in rows]
+            stats = HC.summarise(survivors, calib,
+                                 epoch_t1=meta["epoch_t1"],
+                                 epoch_t2=meta["epoch_t2"],
+                                 quantised=meta.get("quantised"))
+            stats.update(meta)
+            hc["stats"] = stats
+        else:
+            hc["stats"] = meta
+        return kept
+
+    res = BC.detect_change(
+        t1["cog_path"], t2["cog_path"], out_dir,
+        aoi_bounds=aoi.bounds, clip_geom=aoi,
+        conf=params.get("conf"), lean_tol_m=params.get("lean_tol_m"),
+        tile_size=params.get("tile_size"), chunk_px=params.get("chunk_px"),
+        gpkg_t2=params.get("gpkg_t2"), shift_m=params.get("shift_m"),
+        post_filter=_post,
+        progress=lambda p: _progress(job["id"], p),
+        cancelled=lambda: _cancelled(job["id"]))
+    if res is None:
+        return None                      # cancelled mid-run
+
+    import datamodel as DM
+
+    gdf = res["changes"]
+    hc_rows, hc_stats = hc["rows"], hc["stats"]
+    min_area = float(params.get("min_area_m2") or 0)
+    sink = _Sink(out_dir / "results.gpkg", res["crs"])
+    totals = {}
+    # Read once, not once per change class. A missing survey is not fatal:
+    # the change layers are still the product, they just carry no record.
+    try:
+        aoi_ctx = _aoi_in_crs(params.get("aoi"), res["crs"])
+    except Exception:
+        aoi_ctx = None
+    if aoi_ctx is None and len(gdf):
+        aoi_ctx = gdf.geometry.union_all().envelope
+    survey_ctx, estates_ctx, roads_ctx = _use_context(aoi_ctx, res["crs"])
+    # One layer per finding, named as the legend names it. "Persistent" is
+    # context rather than a finding, so it is written only when asked for -
+    # it is also by far the largest layer, and it is what makes a download
+    # of a whole block slow.
+    want = params.get("vectorize")
+    names = (["new", "demolished", "expanded"] if want is None
+             else [] if want in (False, 0, "none", []) else [str(n) for n in want])
+    for name in names:
+        ctype = {"new": "NEW_CONSTRUCTION", "demolished": "DEMOLISHED",
+                 "expanded": "EXPANDED", "persistent": "PERSISTENT"}.get(name)
+        if ctype is None or not len(gdf):
+            continue
+        sub = gdf[gdf["change_type"] == ctype]
+        if min_area:
+            sub = sub[sub.geometry.area >= min_area]
+        if not len(sub):
+            continue
+        # NDVI is absent whenever the later epoch has no near-infrared band,
+        # and pandas renders an all-missing column as NaN rather than None.
+        # NaN is not JSON and reads as a number in QGIS, so it is normalised
+        # back to a real null here.
+        def _num(v):
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                return None
+            return None if v != v else v
+
+        props = [{"change": name, "area_m2": round(_num(r.area_sqm) or 0.0, 2),
+                  "match_score": _num(r.match_score) or 0.0,
+                  "ndvi_t2": _num(r.ndvi_t2),
+                  "epoch": str(r.epoch), "source": str(r.source),
+                  "note": BC.CLASSES[BC.TYPE_TO_ID[ctype]][2],
+                  # Empty dict where this row was not measured - a sampled
+                  # persistent layer carries heights on some rows and not
+                  # others, and a missing column reads better than a zero.
+                  **hc_rows.get(r.Index, {})}
+                 for r in sub.itertuples()]
+
+        # The issued attributes, so a change is a change to a *building* the
+        # ULB can look up rather than a loose polygon. A demolition that names
+        # the building and parcel it removes is a record the department can
+        # act on; one that names only a location is a picture.
+        attrs = _detected_attrs(list(sub.geometry), res["crs"], survey_ctx,
+                                estates_ctx, roads=roads_ctx,
+                                source_date=res.get("date_t2"),
+                                mint_from=sum(totals.values()))
+        if attrs is not None:
+            for pr, (_, a) in zip(props, attrs.iterrows()):
+                # The issued fields coerced to their issued types, the rest
+                # as they are: a change feature and a detected footprint must
+                # read the same, because they end up in the same handover.
+                pr.update(DM.coerce_record(a.to_dict(), DM.BUILDINGS))
+                for f in ("record_match", "match_overlap", "matched_bld_id",
+                          "area_m2_recorded", "area_delta_m2", "lu_class",
+                          "lu_source", "attr_source"):
+                    v = a[f]
+                    pr[f] = None if v is None or v != v else v
+        sink.add(name, list(sub.geometry), props)
+        totals[name] = len(sub)
+    _progress(job["id"], 1.0)
+
+    c = res["counts"]
+    stats = {
+        "model": "buildingchange",
+        "kind": "building",
+        "work_gsd_m": res["px_m"],
+        "windows": res["chunks"],
+        "epoch_a": {"id": t1["id"], "name": t1["name"]},
+        "epoch_b": {"id": t2["id"], "name": t2["name"]},
+        "epoch_order": order,
+        "features": totals,
+        # The legend and the report both read `classes`; without it every
+        # class is filtered out as having no extent and the outcome table
+        # comes out empty.
+        "classes": BC.class_stats(gdf),
+        "px_area_m2": round(res["px_m"] ** 2, 4),
+        "buildings_t1": int(len(res["t1"])),
+        "buildings_t2": int(len(res["t2"])),
+        "new": c["NEW_CONSTRUCTION"], "demolished": c["DEMOLISHED"],
+        "expanded": c["EXPANDED"], "persistent": c["PERSISTENT"],
+        "area_new_m2": round(float(gdf[gdf.change_type == "NEW_CONSTRUCTION"].area_sqm.sum()) if len(gdf) else 0.0, 1),
+        "area_demolished_m2": round(float(gdf[gdf.change_type == "DEMOLISHED"].area_sqm.sum()) if len(gdf) else 0.0, 1),
+        "coreg_shift_m": [res["shift_dx_m"], res["shift_dy_m"]],
+        "nir_check": res["has_nir_t2"],
+        "height_change": hc_stats,
+        "rejected": hc["filter"],
+        "min_area_m2": min_area,
+        "applied": "change_detection_suite",
+        "elapsed_s": res["elapsed_s"],
+    }
     return {"layers": sink.counts, "stats": stats}
 
 
@@ -1185,22 +2411,65 @@ def run_job(job):
     db.update_job(jid, status="running", started=time.time(), result_dir=str(out_dir),
                   device=json.dumps(gpu.device_info()), message=None)
     try:
+        # One job runs at a time, so anything another task left on the card is
+        # dead weight. Free it before this task loads, or a 6 GB card runs out
+        # the first time someone picks a second model.
+        free_vram(keep=_KEEPS.get(job["task"], ()))
         if job["task"] in ("segment", "fusion"):
             res = _run_segmentation(job, img, out_dir, fusion=job["task"] == "fusion")
         elif job["task"] == "hisup":
             res = _run_hisup(job, img, out_dir)
         elif job["task"] in ("roadnet", "roadnet_v2", "roadnet_param"):
             # The older names are kept so jobs queued before the retirement
-            # still run; they all resolve to the one remaining checkpoint.
-            # One runner, two checkpoints. The task name carries the version so
-            # a result is traceable to the weights that produced it; nothing
-            # else about the run differs.
-            res = _run_roadnet(job, img, out_dir,
-                               version="param")
+            # still run. One runner, several checkpoints; the run is otherwise
+            # identical, so this only picks which weights.
+            #
+            # This was pinned to "param" and is now the module default
+            # (v3dino). Measured over 1.44 km2 of Ongole against the
+            # department's own recorded network - 586 segments, 28.4 km of
+            # centreline - with recall counted as recorded centreline found
+            # within 5 m and precision as detected road lying within 10 m of
+            # some recorded road:
+            #
+            #     param    recall 0.783   precision 0.845   F1 0.813
+            #     v2dino   recall 0.797   precision 0.800   F1 0.799
+            #     v3dino   recall 0.827   precision 0.810   F1 0.819
+            #
+            # v3dino finds 4.4 points more of the recorded network than
+            # param. Its precision reads lower, but that figure counts a real
+            # lane the department never recorded as an error, and v3dino
+            # paints 9.95 % of the frame as road against param's 7.10 % - so
+            # some unknown part of the gap is unrecorded road being found
+            # rather than error. The recall difference is not ambiguous in
+            # that way: it is measured only against roads the department does
+            # record.
+            #
+            # ROADNET_VERSION overrides it, and param is still in the
+            # registry, so going back is an environment variable.
+            #
+            # The two older task names exist so a result stays traceable to
+            # the weights that produced it, so they must keep resolving to
+            # those weights - routing them to the new default would relabel
+            # history. Only the plain name follows the default.
+            #
+            # version=None rather than naming the default here: _run_roadnet
+            # imports roadnet itself, and this scope has no handle on it.
+            res = _run_roadnet(job, img, out_dir, version={
+                "roadnet_v2": "v2dino",
+                "roadnet_param": "param",
+            }.get(job["task"]))
         elif job["task"] == "landcover":
             res = _run_landcover(job, img, out_dir)
         elif job["task"] == "waterchange":
             res = _run_waterchange(job, img, out_dir)
+        elif job["task"] == "buildingchange":
+            res = _run_buildingchange(job, img, out_dir)
+        elif job["task"] == "floorchange":
+            res = _run_floorchange(job, img, out_dir)
+        elif job["task"] == "vegchange":
+            res = _run_waterchange(job, img, out_dir, kind="vegetation")
+        elif job["task"] == "openplot":
+            res = _run_openplot(job, img, out_dir)
         elif job["task"] == "pothole":
             res = _run_pothole(job, img, out_dir)
         elif job["task"] == "refine":
@@ -1210,13 +2479,22 @@ def run_job(job):
         else:
             raise ValueError(f"unknown task {job['task']}")
         if res is None:
-            db.update_job(jid, message="cancelled", finished=time.time())
+            # status too, not just the message. Without it the row stayed
+            # "running" for ever: the webapp polls status, so the panel kept
+            # showing a progress bar and a Stop button for a job that had
+            # already ended, and never offered "Run again" - which reads
+            # exactly like "I cannot re-run anything after one run".
+            db.update_job(jid, status="cancelled", message="cancelled",
+                          finished=time.time())
             return
         db.update_job(jid, status="done", progress=1.0, layers=res["layers"], stats=res["stats"],
                       finished=time.time())
     except Exception as e:
         if _cancelled(jid):
-            db.update_job(jid, message="cancelled", finished=time.time())
+            # Same as the clean cancel above: a terminal status, or the row
+            # never leaves "running" and the panel waits on it for ever.
+            db.update_job(jid, status="cancelled", message="cancelled",
+                          finished=time.time())
             return
         traceback.print_exc()
         db.update_job(jid, status="failed", message=str(e)[:500], finished=time.time())
@@ -1225,12 +2503,36 @@ def run_job(job):
 
 
 def worker():
+    """Pull one job at a time, for ever.
+
+    Nothing in here is allowed to end the loop. This thread dying is not a
+    failed job, it is a server that queues work and never runs it - which is
+    exactly what a CUDA out-of-memory used to cause, by way of an exception
+    raised inside run_job's `finally`. A job that fails is recorded as failed
+    and the next one starts.
+    """
     while not _stop.is_set():
-        job = db.next_queued()
-        if job:
-            run_job(job)
-        else:
-            _stop.wait(3)
+        try:
+            job = db.next_queued()
+            if job:
+                run_job(job)
+                if not gpu.healthy():
+                    # The context is gone: every later job would fail at its
+                    # first allocation. Drop the resident models so a restart
+                    # is all that is needed, and say so once, loudly.
+                    print("[worker] the CUDA context did not survive job %s - "
+                          "every model has been dropped and this process needs "
+                          "restarting to use the GPU again" % job.get("id"),
+                          flush=True)
+                    try:
+                        free_vram()
+                    except Exception:                        # noqa: BLE001
+                        pass
+            else:
+                _stop.wait(3)
+        except Exception:                                    # noqa: BLE001
+            traceback.print_exc()
+            _stop.wait(2)
 
 
 _worker = None
@@ -1254,3 +2556,435 @@ def ensure_worker():
     if _worker is None or not _worker.is_alive():
         return start_worker()
     return _worker
+
+
+# ── keeping the card free enough to load the next model ──────────
+#
+# Every model module holds its network in a module-level global and never
+# lets go, which is right when one model is asked for over and over and wrong
+# the moment a second one is. On a 6 GB card a run of building delineation
+# followed by open plot failed with CUDA out of memory: the first model was
+# still resident, and the second needs 3.5 GB of its own. The queue runs one
+# job at a time, so nothing is in use between jobs - the memory is simply
+# being hoarded.
+#
+# Each entry is (module name, the global holding the model). A module that is
+# not imported is skipped, so this costs nothing on a server that has only
+# ever been asked for one task.
+_RESIDENT = [
+    # Two checkpoints in a dict, keyed by imagery kind, not one model. It
+    # named "_model", which buildings no longer defines - and getattr would
+    # have returned None and quietly skipped the biggest thing on the card.
+    ("buildings", "_models"),
+    ("landcover", "_model"),
+    # The building specialist land cover borrows its building class from.
+    # It is a third ViT-L resident beside land cover and the road model, so
+    # on a job that is not land cover it must be droppable like the rest.
+    ("buildings_dino", "_model"),
+    # roadnet keeps one entry PER VERSION in a dict, not a single model, so
+    # this names the dict. It used to name "_model", which roadnet has never
+    # defined: getattr returned None, the loop skipped it, and the road model
+    # was the one thing free_vram could not free. Nothing failed loudly - the
+    # card just stayed 1.3 GB fuller than the log claimed.
+    ("roadnet", "_models"),
+    ("pothole", "_model"),
+    ("inference", "_MODEL"),
+    ("fusion", "_SAM"),
+    ("fusion", "_SP"),
+    # SAM 3.1 at fp16 plus HiSup is ~2 GB of weights and most of a 6 GB card,
+    # so these must be droppable like anything else.
+    ("bldgchange_arch", "_HISUP"),
+    ("bldgchange_arch", "_SAM"),
+]
+
+
+# What each task needs left alone. A task absent from here keeps nothing, so
+# a new task frees everything by default - the safe direction: the cost of
+# dropping a model that was about to be reused is a reload, and the cost of
+# keeping one that was not is a failed job.
+_KEEPS = {
+    "segment": ("inference", "fusion"),
+    "fusion": ("inference", "fusion"),
+    "refine": ("fusion",),
+    "hisup": ("buildings",),
+    "roadnet": ("roadnet",), "roadnet_v2": ("roadnet",), "roadnet_param": ("roadnet",),
+    "landcover": ("landcover",),
+    "waterchange": ("landcover",),
+    "buildingchange": ("bldgchange_arch",),
+    "vegchange": ("landcover",),
+    "openplot": ("openplot",),
+    "pothole": ("pothole",),
+}
+
+
+def free_vram(keep=()):
+    """Drop every resident model but `keep`, and give the memory back.
+
+    Returns what was dropped, so a job log says why a reload happened rather
+    than leaving someone wondering why the second run was slower.
+    """
+    dropped = []
+    for mod_name, attr in _RESIDENT:
+        if mod_name in keep:
+            continue
+        mod = sys.modules.get(mod_name)
+        cur = getattr(mod, attr, None) if mod is not None else None
+        if cur is None:
+            continue
+        if isinstance(cur, dict):
+            # A per-version registry (roadnet). Emptying it in place drops
+            # every resident checkpoint; rebinding the name would leave the
+            # module's own reference pointing at the old dict.
+            if not cur:
+                continue
+            cur.clear()
+        else:
+            setattr(mod, attr, None)
+        info = getattr(mod, "LOAD_INFO", None)
+        if isinstance(info, dict):
+            info.update(loaded=False)
+        loads = getattr(mod, "LOADS", None)
+        if isinstance(loads, dict):
+            for v in loads.values():
+                if isinstance(v, dict):
+                    v.update(loaded=False)
+        dropped.append(f"{mod_name}.{attr}")
+    global _openplot
+    if "openplot" not in keep and _openplot is not None:
+        _openplot = None
+        dropped.append("openplot")
+    if dropped:
+        import gc
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        print("[vram] released", ", ".join(dropped), flush=True)
+    return dropped
+
+
+# ── task: open plot ──────────────────────────────────────────────
+OPENPLOT_WEIGHTS = os.environ.get(
+    "OPENPLOT_WEIGHTS", str(Path(__file__).resolve().parent.parent / "weights" / "openplot_m2f.pt"))
+_openplot = None
+
+
+def _openplot_model():
+    global _openplot
+    if _openplot is None:
+        # A ViT-L at 1024 px peaks at 3.5 GB in half precision, which does not
+        # fit beside another model on a 6 GB card.
+        free_vram(keep=("openplot",))
+        import openplot_arch as OP
+        import torch
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        _openplot, info = OP.load(OPENPLOT_WEIGHTS, dev)
+        print("[openplot] ready", {k: v for k, v in info.items() if k != "metrics"}, flush=True)
+    return _openplot
+
+
+def _run_floorchange(job, img, out_dir):
+    """Floors in the 2017 survey against height from the 2022 DSM.
+
+    Unlike every other task here this one reads no imagery. Its two epochs are
+    a vector survey and a surface model, and the AOI is the only thing it takes
+    from the map. `img` is accepted so the job plumbing is unchanged, and is
+    used only to anchor the CRS.
+
+    The judgement about what the numbers support lives in floorchange.py; this
+    function is the plumbing around it.
+    """
+    import floorchange as FC
+    import geopandas as gpd
+    import height as H
+
+    params = job.get("params") or {}
+    geo = os.environ.get("GEO_DATA_DIR") or r"D:\GEO_SERVE"
+    survey_path = params.get("survey_gpkg") or os.path.join(geo, "Ongole_survey_2017.gpkg")
+    ctx_path = params.get("context_gpkg") or os.path.join(geo, "_reference", "ongole_context.gpkg")
+    if not os.path.exists(survey_path):
+        raise ValueError(
+            "the 2017 survey layer is not on this machine. Run "
+            "local-server/prepare_survey_2017.py, then sync_geo.bat push")
+
+    aoi = _aoi_in_crs(params.get("aoi"), "EPSG:32644")
+    if aoi is None or aoi.is_empty:
+        raise ValueError("draw an area first - this tool runs building by "
+                         "building and the whole city is 48,968 of them")
+
+    _progress(job["id"], 0.04)
+    gdf = gpd.read_file(survey_path, layer="buildings_2017", bbox=aoi.bounds)
+    # Which surveyed buildings count as "in this area": the ones whose
+    # centre is inside it, the same rule the building tool uses, so the
+    # two tools mean the same thing by the drawn shape. `intersects`
+    # took every record that so much as touched the line, and on an
+    # Ongole AOI that put 19 % of the reported area outside it. A
+    # surveyed footprint is never cut: it is a record, not a
+    # measurement of pixels, so it is in or out whole.
+    gdf = gdf[gdf.geometry.centroid.within(aoi)]
+    if not len(gdf):
+        return {"layers": {}, "stats": {"model": "floorchange", "kind": "building",
+                                        "features": {}, "classes": {},
+                                        "note": "no surveyed 2017 buildings in that area"}}
+    db.update_job(job["id"], stats={"model": "floorchange", "surveyed": int(len(gdf))})
+
+    industrial = municipal = None
+    if os.path.exists(ctx_path):
+        try:
+            industrial = gpd.read_file(ctx_path, layer="industrial_zones")
+            municipal = gpd.read_file(ctx_path, layer="municipal_boundary")
+        except Exception as e:
+            print(f"[floorchange] context layers unreadable, continuing without: {e}",
+                  flush=True)
+
+    # Measure 2022. The height server wants EPSG:4326 and answers in input
+    # order, so the join back is positional - see height.enrich.
+    _progress(job["id"], 0.10)
+    wgs = gdf.to_crs(4326)
+    feats = [{"type": "Feature", "geometry": g.__geo_interface__, "properties": {}}
+             for g in wgs.geometry]
+    print(f"[floorchange] measuring {len(feats):,} footprints against the 2022 DSM",
+          flush=True)
+    # enrich returns (features, status) and fills properties in place, keeping
+    # input order - so the join below is positional, as its docstring promises.
+    rows, hstatus = H.enrich(feats)
+    if len(rows) != len(gdf):
+        raise ValueError(f"height server returned {len(rows)} rows for "
+                         f"{len(gdf)} footprints; refusing to join by position")
+    # Without this the job still "succeeds": every height comes back None,
+    # every building is filed unassessed, and the map shows a clean empty
+    # result for what is actually an unreachable DSM machine.
+    # "partial" is the normal state, not a fault: a footprint under a tree or
+    # with too few DSM pixels legitimately comes back without a height, and
+    # classify() files those as unassessed. Only a dead or absent server is
+    # an error - those three states mean no building got measured.
+    if (hstatus or {}).get("state") in ("failed", "not_configured", "error"):
+        raise ValueError(
+            "the 2022 heights could not be measured - the height server said "
+            f"{hstatus.get('state')}"
+            + (f": {hstatus.get('detail')}" if hstatus.get("detail") else "")
+            + ". This tool needs the DSM machine awake; it is the only source "
+              "of the 2022 epoch.")
+    _progress(job["id"], 0.70)
+
+    gdf = gdf.reset_index(drop=True)
+    gdf["height_2022_m"] = [r["properties"].get("height_m") for r in rows]
+    gdf["quality"] = [r["properties"].get("quality") for r in rows]
+    gdf["mean_height_2022_m"] = [r["properties"].get("mean_height_m") for r in rows]
+    gdf["floors_2022_est"] = [FC.floors_from_height(h) for h in gdf["height_2022_m"]]
+    verdicts = [FC.classify(f17, h, q, m) for f17, h, q, m
+                in zip(gdf["floors_2017"], gdf["height_2022_m"], gdf["quality"],
+                       gdf["mean_height_2022_m"])]
+    gdf["verdict"] = [v[0] for v in verdicts]
+    gdf["confidence"] = [v[1] for v in verdicts]
+    gdf["note"] = [v[2] for v in verdicts]
+    # Shown only where a verdict rests on it, so nobody reads a delta of +1 as
+    # a finding when the module has just called the building consistent.
+    gdf["floor_delta"] = [
+        (int(e) - int(f)) if (e is not None and str(v) != "unassessed") else None
+        for e, f, v in zip(gdf["floors_2022_est"], gdf["floors_2017"], gdf["verdict"])]
+
+    gdf = FC.enrich_context(gdf, industrial, municipal)
+    _progress(job["id"], 0.80)
+
+    sink = _Sink(out_dir / "results.gpkg", gdf.crs)
+    totals, classes = {}, {}
+    CLASS_NOTE = {
+        "vertical-growth": "measured taller in 2022 than its recorded class supports",
+        "possible-removal": "measured far shorter than its recorded class, or nothing found",
+        "consistent": "2022 height sits inside the range for its recorded 2017 class",
+        "unassessed": "no 2017 floor count, or no usable 2022 measurement",
+    }
+    for name in ("vertical-growth", "possible-removal", "consistent", "unassessed"):
+        sub = gdf[gdf["verdict"] == name]
+        if not len(sub):
+            continue
+        # A python list holding None and ints becomes a float column, and the
+        # Nones come back as NaN - which int() refuses and JSON cannot carry.
+        # Both conversions have to treat NaN as the missing value it is.
+        def _i(v):
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                return None
+            return None if v != v else int(v)
+
+        def _f(v):
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                return None
+            return None if v != v else round(v, 2)
+
+        # The issued data model, as the survey spells it. Resolved once per
+        # layer rather than per feature, and tolerant of a survey GeoPackage
+        # built before the preparation script carried the whole model - a
+        # field that is not there comes out empty rather than failing the job.
+        import datamodel as DM
+        lower = {str(c).lower(): c for c in sub.columns}
+        dm_cols = {f: lower[f.lower()] for f in DM.FIELDS[DM.BUILDINGS]
+                   if f.lower() in lower}
+
+        props = []
+        for r in sub.itertuples():
+            rec = {f: getattr(r, col, None) for f, col in dm_cols.items()}
+            rec["ULB_CODE"] = rec.get("ULB_CODE") or DM.ULB_CODE
+            props.append({
+                **DM.coerce_record(rec),
+                "verdict": name, "confidence": r.confidence, "note": r.note,
+                "floors_2017": _i(r.floors_2017) or 0,
+                "floors_2022_est": _i(r.floors_2022_est),
+                "floor_delta": _i(r.floor_delta),
+                "height_2022_m": _f(r.height_2022_m),
+                "mean_height_2022_m": _f(r.mean_height_2022_m),
+                "measurement_quality": r.quality,
+                "lu_class": r.lu_class, "luse_det": r.luse_det,
+                "industrial_zone": r.industrial_zone,
+                "in_industrial_zone": bool(r.in_industrial_zone),
+                "inside_municipal_limit": (None if r.inside_municipal_limit is None
+                                           else bool(r.inside_municipal_limit)),
+                "ward_no": _i(r.ward_no),
+                "locality": r.locality, "road_name": r.road_name,
+                "old_h_no": r.old_h_no, "bld_id": r.bld_id,
+                "area_m2_2017": _f(r.area_m2_2017) or 0.0,
+            })
+        sink.add(name, list(sub.geometry), props)
+        totals[name] = len(sub)
+        area = float(sub.geometry.area.sum())
+        classes[name] = {"count": len(sub), "area_m2": round(area, 2),
+                         "area_ha": round(area / 1e4, 4), "note": CLASS_NOTE[name]}
+
+    # The roll-up the module argues is the trustworthy reading. The flag bar is
+    # set so ~15% of any class clears it, so a ward near 15% is unremarkable
+    # and one well above it is worth a visit.
+    by_ward, by_use = {}, {}
+    assessed = gdf[gdf["verdict"] != "unassessed"]
+    for key, col, dest in (("ward", "ward_no", by_ward), ("use", "lu_class", by_use)):
+        if col not in assessed.columns:
+            continue
+        for val, grp in assessed.groupby(col):
+            n = len(grp)
+            flagged = int((grp["verdict"] == "vertical-growth").sum())
+            if col == "ward_no":
+                if val != val:
+                    continue          # NaN ward: nothing to roll up under
+                k = str(int(val))
+            else:
+                k = str(val)
+            dest[k] = {"assessed": n, "growth_flagged": flagged,
+                       "pct": round(100.0 * flagged / n, 1) if n else 0.0}
+
+    _progress(job["id"], 1.0)
+    stats = {
+        "model": "floorchange", "kind": "building",
+        "epoch_a": {"name": "2017 municipal survey", "source": "surveyed floor count"},
+        "epoch_b": {"name": "2022 drone DSM", "source": "measured height"},
+        "surveyed_in_aoi": int(len(gdf)),
+        "assessed": int(len(assessed)),
+        "features": totals,
+        "classes": classes,
+        "by_ward": dict(sorted(by_ward.items(), key=lambda kv: -kv[1]["pct"])),
+        "by_land_use": by_use,
+        "in_industrial_zone": int(gdf["in_industrial_zone"].sum()),
+        "calibration": {"cuts_m": FC.CUTS, "baseline_flag_rate_pct": 15,
+                        "exact_agreement_pct": 54},
+        "height_server": hstatus,
+        "caveat": ("2017 floors were surveyed, 2022 floors are estimated from a "
+                   "surface model. There is no 2017 DSM, so a per-building "
+                   "disagreement cannot be separated into real growth and "
+                   "measurement error. Read the ward table, not the pins."),
+    }
+    return {"layers": totals, "stats": stats}
+
+
+def _run_openplot(job, img, out_dir):
+    """Vacant and undeveloped plots, as separate polygons.
+
+    The model has only ever seen plots at 0.195 m, and a plot is defined by
+    how big it is, so the imagery is resampled to that whatever it arrives
+    as - running a 3 cm ortho at native scale shows it a world where every
+    parcel is forty times too large.
+    """
+    import openplot_arch as OP
+    import shapely.geometry
+    from rasterio.features import shapes
+    from rasterio.transform import from_origin
+
+    params = job.get("params") or {}
+    score_thr = float(params.get("threshold") or OP.SCORE_THR)
+    net = _openplot_model()
+
+    with rasterio.open(img["cog_path"]) as src:
+        if not src.crs or not src.crs.is_projected:
+            raise ValueError("open plot needs projected imagery")
+        aoi = _aoi_in_crs(params.get("aoi"), src.crs)
+        if aoi is None:
+            raise ValueError("open plot runs inside a drawn area: pass an aoi")
+        bx0, by0, bx1, by1 = aoi.bounds
+        work = OP.WORK_GSD
+        W = max(OP.TILE, int(round((bx1 - bx0) / work)))
+        H = max(OP.TILE, int(round((by1 - by0) / work)))
+        T = from_origin(bx0, by1, work, work)
+        step = OP.TILE - 128                       # overlap, so a plot on a seam survives
+        cells = [(x, y) for y in _grid(H, OP.TILE, step) for x in _grid(W, OP.TILE, step)]
+        db.update_job(job["id"], stats={"windows": len(cells), "gsd": work, "model": "openplot"})
+
+        from rasterio.vrt import WarpedVRT
+        geoms, props = [], []
+        with WarpedVRT(src, crs=src.crs, transform=T, width=W, height=H,
+                       resampling=Resampling.average) as vrt:
+            for n, (x, y) in enumerate(cells):
+                if _cancelled(job["id"]):
+                    return None
+                w_ = min(OP.TILE, W - x)
+                h_ = min(OP.TILE, H - y)
+                arr = vrt.read([1, 2, 3], window=Window(x, y, w_, h_),
+                               out_shape=(3, OP.TILE, OP.TILE), resampling=Resampling.average)
+                rgb = np.ascontiguousarray(arr.transpose(1, 2, 0)).astype(np.uint8)
+                _progress(job["id"], 0.9 * (n + 1) / len(cells))
+                if rgb.max() < 10:
+                    continue
+                x_t = OP.normalise(rgb)
+                if getattr(net, "_half", False):
+                    x_t = x_t.half()
+                x_t = x_t.to(net._device)
+                scores, masks = _on_gpu(job["id"], lambda: OP.infer(net, x_t, score_thr))
+                if len(scores) == 0:
+                    continue
+                sx, sy = w_ / OP.TILE, h_ / OP.TILE
+                for s_, m_ in zip(scores.tolist(), (masks > OP.MASK_THR).cpu().numpy()):
+                    mm = m_.astype(np.uint8)
+                    if not mm.any():
+                        continue
+                    tt = from_origin(bx0 + x * work, by1 - y * work, work * sx, work * sy)
+                    for g, v in shapes(mm, mask=mm.astype(bool), transform=tt):
+                        if v != 1:
+                            continue
+                        poly = shapely.geometry.shape(g)
+                        if not poly.is_valid:
+                            poly = poly.buffer(0)
+                        poly = poly.intersection(aoi).simplify(work)
+                        if poly.is_empty or poly.area < 120:
+                            continue
+                        geoms.append(poly)
+                        props.append({"score": round(float(s_), 3),
+                                      "area_m2": round(poly.area, 1)})
+
+    # Plots found twice on overlapping tiles are one plot.
+    keep_g, keep_p = [], []
+    for g, p in sorted(zip(geoms, props), key=lambda t: -t[1]["score"]):
+        if any(g.intersection(k).area > 0.5 * min(g.area, k.area) for k in keep_g):
+            continue
+        keep_g.append(g); keep_p.append(p)
+
+    sink = _Sink(out_dir / "results.gpkg", src.crs)
+    sink.add("open_plots", keep_g, keep_p)
+    _progress(job["id"], 1.0)
+    total = round(sum(p["area_m2"] for p in keep_p), 1)
+    return {"layers": sink.counts,
+            "stats": {"model": "openplot", "work_gsd_m": work, "windows": len(cells),
+                      "plots": len(keep_g), "area_m2": total,
+                      "area_ha": round(total / 1e4, 3), "score_thr": score_thr}}

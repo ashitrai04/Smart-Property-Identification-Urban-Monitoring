@@ -1,0 +1,588 @@
+"""Two-epoch building change, differenced from the delineation the map shows.
+
+Why this sits next to bldgchange.py
+-----------------------------------
+Both read the same satellite checkpoint. The difference is everything around
+it. `bldgchange.detect_change` warps the earlier epoch onto the later one's
+pixel grid (bilinear), CLAHE-stretches it, shifts it by a correlation peak
+that is flat to about two pixels, and only then shows it to the model; it then
+merges the two sets of polygons with a single duplicate test at IoU 0.35 and
+skips the regularizer. The delineation task reads each raster on its own grid,
+regularizes, and resolves seams window by window - and that is the result that
+looks right on screen.
+
+So this module takes the delineation output of each epoch as given and does
+the comparison in vector space:
+
+    repair(T1) , repair(T2)  ->  align  ->  classify
+
+Three consequences worth naming:
+
+* Nothing is resampled across epochs. 2017 is read at 0.2792 m and 2026 at
+  0.30 m, each by the pass that was swept for it. A co-registration error is
+  corrected once, on the footprints, as a median translation - a flat
+  correlation peak moves polygons by a known number of metres instead of
+  moving pixels by a guess.
+* Overlaps are resolved rather than tolerated. A duplicate is dropped, a
+  contained footprint is dropped, and a partial overlap is *cut*: the
+  lower-ranked polygon gives up the shared strip, so what the ULB downloads
+  has one footprint per building and areas that can be summed. The old
+  IoU-0.35 merge left every overlap under that threshold in place, which is
+  why two roofs could be reported where there is one.
+* "New" is a statement about a building, not about pixels. A small 2017 shed
+  replaced by a large 2026 house matches on containment and is reported as
+  expanded, not as one demolition plus one new build.
+
+Everything here is pure geometry: no GPU, no raster reads except the optional
+vegetation check. That makes it cheap to re-run with different thresholds on
+delineation output that is already on disk.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import shapely
+from shapely import affinity
+from shapely.geometry import Polygon
+from shapely.ops import unary_union
+from shapely.strtree import STRtree
+
+# --- repair -----------------------------------------------------------------
+# The floor is the satellite variant's own: 35 px2 at 30 cm is 3.15 m2, and
+# anything under about 6 m2 on a 30 cm roof is a fragment rather than a
+# building. Holes smaller than a 2x2 m courtyard are decoding noise.
+MIN_AREA_M2 = 6.0
+HOLE_M2 = 4.0
+# Two polygons agreeing this well are the same roof seen twice.
+DUP_IOU = 0.55
+# ... and one lying this far inside another is a piece of it.
+CONTAIN_FRAC = 0.80
+# Shared area is cut, however little there is of it: measured over fourteen
+# delineation runs, a 2 % tolerance left 0.05 % of the drawn area reported
+# twice and no tolerance left none, for 11 % more vertices and a tenth of a
+# second on 431 footprints. An areas column that can be summed is worth more
+# than the vertices. CUT_M2 only stops two polygons that merely touch from
+# being rebuilt for a square centimetre of overlap.
+CUT_FRAC = 0.0
+CUT_M2 = 0.01
+# area / convex-hull area. A cut can leave an L-shaped rind along a wall;
+# below this it is a sliver, not a building.
+MIN_FILL = 0.35
+
+# --- matching ---------------------------------------------------------------
+# A roof leans with off-nadir angle, so the same building across two passes
+# does not land on itself. 0.30 is what the pair survives at 30 cm.
+MATCH_IOU = 0.30
+# ... or, for very unequal footprints, the smaller lying mostly inside the
+# larger. This is what keeps "rebuilt bigger" out of the new/demolished pile.
+COVER_MATCH = 0.65
+# Any shared ground above this fraction of the smaller footprint means the
+# two epochs are talking about the same plot, whether or not they agree on
+# how many buildings are on it.
+LINK_FRAC = 0.20
+GROW_FRAC = 0.25
+GROW_M2 = 20.0
+MAX_SHIFT_M = 4.0
+
+
+def _parts(g):
+    if g is None or g.is_empty:
+        return []
+    return [p for p in shapely.get_parts(g)
+            if p is not None and not p.is_empty and p.geom_type == "Polygon"]
+
+
+def _largest(g):
+    ps = _parts(g)
+    return max(ps, key=lambda p: p.area) if ps else None
+
+
+def as_polygon(g):
+    """One valid Polygon, or None. Self-intersections are mended, a multipart
+    result keeps its largest piece - a detection that decoded into two lobes
+    joined at a point is one building, and the pinch is the artefact."""
+    if g is None or g.is_empty:
+        return None
+    if not g.is_valid:
+        try:
+            g = shapely.make_valid(g)
+        except Exception:
+            try:
+                g = g.buffer(0)
+            except Exception:
+                return None
+    if g is None or g.is_empty:
+        return None
+    return g if g.geom_type == "Polygon" else _largest(g)
+
+
+def fill_holes(g, hole_m2=HOLE_M2):
+    if g is None or hole_m2 <= 0 or not g.interiors:
+        return g
+    keep = [r for r in g.interiors if Polygon(r).area >= hole_m2]
+    if len(keep) == len(g.interiors):
+        return g
+    out = as_polygon(Polygon(g.exterior, keep))
+    return out if out is not None else g
+
+
+def is_sliver(g, min_fill=MIN_FILL):
+    try:
+        h = g.convex_hull.area
+    except Exception:
+        return False
+    return h > 0 and (g.area / h) < min_fill
+
+
+def repair(geoms, scores=None, *, min_area_m2=MIN_AREA_M2, hole_m2=HOLE_M2,
+           dup_iou=DUP_IOU, contain_frac=CONTAIN_FRAC, cut_frac=CUT_FRAC,
+           cut_m2=CUT_M2, min_fill=MIN_FILL):
+    """Make one epoch's footprints valid, hole-free and mutually exclusive.
+
+    Returns (geoms, scores, report), the geometries in the caller's own order
+    with report["index"] saying which input each survivor came from - a
+    footprint carries a ward and a parcel id by the time it gets here, and
+    dropping the polygon without dropping its attributes would mis-attribute
+    every row after it. The report counts what each rule removed,
+    because "2,314 footprints" means something different before and after
+    1,100 of them turn out to be the same roof found twice.
+
+    Rank decides who wins an overlap: the caller's score if it has one, the
+    area otherwise - the larger roof keeps the shared strip, which is the rule
+    the delineation path's own dedup already uses.
+    """
+    rep = {"input": len(geoms), "invalid": 0, "tiny": 0, "holes": 0,
+           "duplicate": 0, "contained": 0, "cut": 0, "sliver": 0,
+           "overlap_m2_before": 0.0}
+    items = []
+    src_idx = []                  # items[k] came from geoms[src_idx[k]]
+    for i, g in enumerate(geoms):
+        s = None if scores is None else scores[i]
+        g0 = g
+        g = as_polygon(g)
+        if g is None:
+            rep["invalid"] += 1
+            continue
+        if g0 is not None and not g0.is_empty and not g0.is_valid:
+            rep["invalid"] += 1
+        h = fill_holes(g, hole_m2)
+        if h is not g:
+            rep["holes"] += 1
+            g = h
+        if g.area < min_area_m2:
+            rep["tiny"] += 1
+            continue
+        items.append((g, float(g.area if s is None else s)))
+        src_idx.append(i)
+
+    if not items:
+        rep["kept"] = 0
+        rep["index"] = []
+        return [], [], rep
+
+    geos = [it[0] for it in items]
+    tree = STRtree(geos)
+    # How much double-counted area came in, so the fix can be quantified.
+    seen = set()
+    for i, g in enumerate(geos):
+        for j in (int(x) for x in tree.query(g)):
+            if j <= i or (i, j) in seen:
+                continue
+            seen.add((i, j))
+            try:
+                rep["overlap_m2_before"] += g.intersection(geos[j]).area
+            except Exception:
+                pass
+
+    order = sorted(range(len(items)), key=lambda k: -items[k][1])
+    cur = {}                      # accepted index -> its current geometry
+    out = []
+    for k in order:
+        g, s = items[k]
+        cutters, inter_tot, drop = [], 0.0, None
+        for j in (int(x) for x in tree.query(g)):
+            if j == k or j not in cur:
+                continue
+            h = cur[j]
+            try:
+                inter = g.intersection(h).area
+            except Exception:
+                continue
+            if inter <= 0:
+                continue
+            iou = inter / max(g.area + h.area - inter, 1e-9)
+            if iou >= dup_iou:
+                drop = "duplicate"
+                break
+            if inter / g.area >= contain_frac:
+                drop = "contained"
+                break
+            cutters.append(h)
+            inter_tot += inter
+        if drop:
+            rep[drop] += 1
+            continue
+        if cutters and inter_tot > max(cut_frac * g.area, cut_m2):
+            try:
+                g2 = as_polygon(g.difference(unary_union(cutters)))
+            except Exception:
+                g2 = None
+            if g2 is not None:
+                g2 = fill_holes(g2, hole_m2)
+            if g2 is None or g2.area < min_area_m2 or is_sliver(g2, min_fill):
+                rep["sliver"] += 1
+                continue
+            rep["cut"] += 1
+            g = g2
+        cur[k] = g
+        out.append((src_idx[k], g, s))
+
+    # Back into the order the caller gave, so a parallel list of attributes
+    # can be filtered with rep["index"] and still line up.
+    out.sort(key=lambda t: t[0])
+    rep["kept"] = len(out)
+    rep["index"] = [o[0] for o in out]
+    return [o[1] for o in out], [o[2] for o in out], rep
+
+
+def overlap_area(geoms):
+    """Total double-counted area, for checking that repair() actually worked."""
+    if not geoms:
+        return 0.0
+    tree = STRtree(geoms)
+    tot, seen = 0.0, set()
+    for i, g in enumerate(geoms):
+        for j in (int(x) for x in tree.query(g)):
+            if j <= i or (i, j) in seen:
+                continue
+            seen.add((i, j))
+            try:
+                tot += g.intersection(geoms[j]).area
+            except Exception:
+                pass
+    return tot
+
+
+# --- matching ----------------------------------------------------------------
+
+def pairs(a, b, *, iou_min=MATCH_IOU, cover_min=COVER_MATCH):
+    """One-to-one greedy matches between two epochs, best agreement first.
+
+    Greedy on IoU rather than a global optimum: with a 2 m lean the ambiguous
+    cases are neighbours in a terrace, and a Hungarian assignment there buys
+    nothing a human reviewer would agree with.
+    """
+    if not a or not b:
+        return []
+    tree = STRtree(b)
+    cand = []
+    for i, g in enumerate(a):
+        for j in (int(x) for x in tree.query(g)):
+            h = b[j]
+            try:
+                inter = g.intersection(h).area
+            except Exception:
+                continue
+            if inter <= 0:
+                continue
+            iou = inter / max(g.area + h.area - inter, 1e-9)
+            cover = inter / max(min(g.area, h.area), 1e-9)
+            if iou >= iou_min or cover >= cover_min:
+                cand.append((iou, cover, i, j))
+    cand.sort(key=lambda t: (-t[0], -t[1]))
+    ua, ub, out = set(), set(), []
+    for iou, cover, i, j in cand:
+        if i in ua or j in ub:
+            continue
+        ua.add(i)
+        ub.add(j)
+        out.append((i, j, iou, cover))
+    return out
+
+
+def align(a, b, *, max_shift_m=MAX_SHIFT_M, iou_min=0.5, min_pairs=8):
+    """The median translation from T1 footprints to their T2 partners.
+
+    Measured on confident pairs only, and on the polygons rather than the
+    pixels: the image correlation the old path used is flat across about four
+    pixels, so it reports a shift to a precision it does not have. A median
+    over tens of matched roofs is both more stable and in the units the
+    correction is applied in.
+
+    Returns (dx, dy, n_pairs). A shift beyond max_shift_m is treated as a
+    failed estimate and dropped rather than applied - at that size it is a
+    mismatch, not a co-registration error.
+    """
+    ps = pairs(a, b, iou_min=iou_min, cover_min=2.0)
+    if len(ps) < min_pairs:
+        return 0.0, 0.0, len(ps)
+    dx = float(np.median([b[j].centroid.x - a[i].centroid.x for i, j, _, _ in ps]))
+    dy = float(np.median([b[j].centroid.y - a[i].centroid.y for i, j, _, _ in ps]))
+    if math.hypot(dx, dy) > max_shift_m:
+        return 0.0, 0.0, len(ps)
+    return dx, dy, len(ps)
+
+
+def _cover_by(geoms, others):
+    """For each geometry, the largest fraction of it covered by any one of
+    `others`, and how many of them overlap it at all. This is the evidence a
+    "new" building is really new: nothing of the other epoch stands there."""
+    if not geoms:
+        return [], []
+    if not others:
+        return [0.0] * len(geoms), [0] * len(geoms)
+    tree = STRtree(others)
+    cov, cnt = [], []
+    for g in geoms:
+        best, n = 0.0, 0
+        for j in (int(x) for x in tree.query(g)):
+            try:
+                inter = g.intersection(others[j]).area
+            except Exception:
+                continue
+            if inter <= 0:
+                continue
+            f = inter / max(g.area, 1e-9)
+            if f >= 0.10:
+                n += 1
+            best = max(best, f)
+        cov.append(best)
+        cnt.append(n)
+    return cov, cnt
+
+
+def _link(a, b, link_frac=LINK_FRAC):
+    """Every pair of footprints across the two epochs that share ground.
+
+    Deliberately looser than a match: this is the question "is there anything
+    of the other epoch standing here", not "is this the same building".
+    """
+    if not a or not b:
+        return []
+    tree = STRtree(b)
+    out = []
+    for i, g in enumerate(a):
+        for j in (int(x) for x in tree.query(g)):
+            h = b[j]
+            try:
+                inter = g.intersection(h).area
+            except Exception:
+                continue
+            if inter <= 0:
+                continue
+            if inter / max(min(g.area, h.area), 1e-9) >= link_frac:
+                iou = inter / max(g.area + h.area - inter, 1e-9)
+                out.append((i, j, iou, inter))
+    return out
+
+
+def _components(n_a, n_b, links):
+    """Connected groups of the bipartite overlap graph, by union-find."""
+    parent = list(range(n_a + n_b))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, j, _, _ in links:
+        ri, rj = find(i), find(n_a + j)
+        if ri != rj:
+            parent[ri] = rj
+    groups = {}
+    for x in range(n_a + n_b):
+        groups.setdefault(find(x), ([], []))[0 if x < n_a else 1].append(
+            x if x < n_a else x - n_a)
+    return list(groups.values())
+
+
+def classify(a, b, *, link_frac=LINK_FRAC, grow_frac=GROW_FRAC,
+             grow_m2=GROW_M2, **_ignored):
+    """new / demolished / expanded / reduced / redeveloped / unchanged.
+
+    `a` is the earlier epoch, `b` the later one, both already repaired and
+    co-registered.
+
+    The classes come from connected groups of the two epochs' overlap graph,
+    not from a best-match pairing, and that is the whole point. At 30 cm a
+    terrace is delineated differently from one pass to the next: three roofs
+    in 2017 can come back as one in 2026, or the reverse. Pair them one to one
+    and the leftovers are reported as a demolition and three new builds on the
+    same ground - which is wrong twice over. It invents change where a plot
+    merely got re-drawn, and it stacks polygons from two epochs on one
+    building, which is what makes the downloaded layer overlap itself.
+
+    So a group with buildings from both epochs is one finding about one plot.
+    One-to-one is the ordinary case and keeps the familiar classes; anything
+    many-to-one or many-to-many is "redeveloped", with how many stood before
+    and after. Only a group that has nothing at all from the other epoch is a
+    genuine new build or demolition, and that is the claim the imagery and the
+    survey can be asked to confirm.
+
+    Geometry reported is the later epoch's wherever there is one; a demolition
+    can only be reported as the footprint that is gone.
+    """
+    links = _link(a, b, link_frac)
+    best = {}
+    for i, j, iou, inter in links:
+        if iou > best.get((i, j), (0.0,))[0]:
+            best[(i, j)] = (iou, inter)
+    recs = []
+    for ia, ib in _components(len(a), len(b), links):
+        ar1 = sum(a[i].area for i in ia)
+        ar2 = sum(b[j].area for j in ib)
+        if ia and not ib:
+            for i in ia:
+                recs.append({"geometry": a[i], "change": "demolished",
+                             "area_m2": a[i].area, "area_t1_m2": a[i].area,
+                             "area_t2_m2": 0.0, "delta_m2": -a[i].area,
+                             "added_m2": 0.0, "iou": 0.0, "cover": 0.0,
+                             "match_score": 0.0, "confidence": 1.0,
+                             "n_t1": 1, "n_t2": 0})
+            continue
+        if ib and not ia:
+            for j in ib:
+                recs.append({"geometry": b[j], "change": "new",
+                             "area_m2": b[j].area, "area_t1_m2": 0.0,
+                             "area_t2_m2": b[j].area, "delta_m2": b[j].area,
+                             "added_m2": b[j].area, "iou": 0.0, "cover": 0.0,
+                             "match_score": 0.0, "confidence": 1.0,
+                             "n_t1": 0, "n_t2": 1})
+            continue
+        if len(ia) == 1 and len(ib) == 1:
+            i, j = ia[0], ib[0]
+            iou = best.get((i, j), (0.0, 0.0))[0]
+            d = ar2 - ar1
+            if d >= grow_m2 and ar2 >= ar1 * (1.0 + grow_frac):
+                ch = "expanded"
+            elif -d >= grow_m2 and ar2 <= ar1 * (1.0 - grow_frac):
+                ch = "reduced"
+            else:
+                ch = "unchanged"
+            try:
+                added = b[j].difference(a[i]).area if ch == "expanded" else 0.0
+            except Exception:
+                added = max(d, 0.0)
+            recs.append({"geometry": b[j], "change": ch, "area_m2": ar2,
+                         "area_t1_m2": ar1, "area_t2_m2": ar2, "delta_m2": d,
+                         "added_m2": added, "iou": iou, "cover": 0.0,
+                         "match_score": iou, "confidence": iou,
+                         "n_t1": 1, "n_t2": 1})
+            continue
+        # Many to one, or many to many: one plot, re-drawn between the two
+        # dates. Reported per current building, so the layer still has one row
+        # per thing standing today, each carrying what the whole group was.
+        for j in ib:
+            iou = max([best.get((i, j), (0.0, 0.0))[0] for i in ia] or [0.0])
+            recs.append({"geometry": b[j], "change": "redeveloped",
+                         "area_m2": b[j].area, "area_t1_m2": ar1,
+                         "area_t2_m2": ar2, "delta_m2": ar2 - ar1,
+                         "added_m2": max(ar2 - ar1, 0.0), "iou": iou,
+                         "cover": 0.0, "match_score": iou, "confidence": iou,
+                         "n_t1": len(ia), "n_t2": len(ib)})
+    return recs
+
+
+# A candidate is vetoed when this much of it is covered by a building the
+# other epoch's recall pass found. Deliberately under half: the recall pass
+# over-segments, so one roof often comes back as two or three pieces, and
+# requiring a majority from any single piece would veto almost nothing.
+VETO_COVER = 0.40
+
+
+def veto(recs, present_a=None, present_b=None, cover=VETO_COVER):
+    """Hold back the findings the other epoch's recall pass contradicts.
+
+    A demolition says nothing stands here now; a new build says nothing stood
+    here then. Both are claims about absence, and absence is exactly what a
+    missed detection looks like. So each is put to a second, deliberately
+    over-eager pass of the *other* epoch, and a candidate that pass finds a
+    building under is not published as a finding - it is reclassified as
+    `unconfirmed`, which is an honest thing to hand an engineer and a wrong
+    thing to put in a demolition count.
+
+    `present_a` is the recall pass over the earlier epoch, which vetoes new
+    builds; `present_b` the later one, which vetoes demolitions.
+    """
+    trees = {}
+    if present_b:
+        trees["demolished"] = (STRtree(present_b), present_b)
+    if present_a:
+        trees["new"] = (STRtree(present_a), present_a)
+    if not trees:
+        return recs, {}
+    held = {}
+    for r in recs:
+        hit = trees.get(r["change"])
+        if hit is None:
+            continue
+        tree, geoms = hit
+        g = r["geometry"]
+        best = 0.0
+        for j in (int(x) for x in tree.query(g)):
+            try:
+                best = max(best, g.intersection(geoms[j]).area / max(g.area, 1e-9))
+            except Exception:
+                pass
+        r["recall_cover"] = round(best, 3)
+        if best >= cover:
+            held[r["change"]] = held.get(r["change"], 0) + 1
+            r["was"] = r["change"]
+            r["change"] = "unconfirmed"
+            r["confidence"] = round(1.0 - best, 3)
+    return recs, held
+
+
+def detect(geoms_a, geoms_b, *, scores_a=None, scores_b=None, clip=None,
+           present_a=None, present_b=None, repair_kw=None, match_kw=None,
+           do_align=True):
+    """The whole comparison, from two epochs of delineation to change records.
+
+    `clip`, if given, is a polygon in the same CRS: a footprint is kept whole
+    when its centroid falls inside, matching the delineation task's own rule,
+    so areas stay building areas rather than clipped areas.
+    """
+    rk = dict(repair_kw or {})
+    mk = dict(match_kw or {})
+    a, sa, rep_a = repair(geoms_a, scores_a, **rk)
+    b, sb, rep_b = repair(geoms_b, scores_b, **rk)
+
+    dx = dy = 0.0
+    npair = 0
+    if do_align and a and b:
+        dx, dy, npair = align(a, b)
+        if dx or dy:
+            a = [affinity.translate(g, dx, dy) for g in a]
+
+    recs = classify(a, b, **mk)
+    # The recall passes are shifted with their epoch, so a veto is tested on
+    # the same ground the finding sits on.
+    if present_a and (dx or dy):
+        present_a = [affinity.translate(g, dx, dy) for g in present_a]
+    recs, held = veto(recs, present_a=present_a, present_b=present_b)
+    if clip is not None and not clip.is_empty:
+        recs = [r for r in recs if clip.contains(r["geometry"].centroid)]
+
+    counts = {}
+    areas = {}
+    for r in recs:
+        counts[r["change"]] = counts.get(r["change"], 0) + 1
+        areas[r["change"]] = areas.get(r["change"], 0.0) + r["area_m2"]
+    stats = {
+        "t1": rep_a, "t2": rep_b,
+        "shift_m": [round(dx, 3), round(dy, 3)], "shift_pairs": npair,
+        "counts": counts, "areas_m2": {k: round(v, 1) for k, v in areas.items()},
+        "overlap_m2_after": {"t1": round(overlap_area(a), 2),
+                             "t2": round(overlap_area(b), 2)},
+    }
+    if present_a or present_b:
+        stats["held_back"] = dict(
+            held,
+            note=("Candidates the other epoch's recall pass found a building "
+                  "under. Reported as `unconfirmed` rather than counted: a "
+                  "demolition and a missed detection are the same absence, "
+                  "and only the imagery can tell them apart."),
+            recall_pass={"t1": len(present_a or []), "t2": len(present_b or [])})
+    return {"records": recs, "t1": a, "t2": b, "stats": stats}

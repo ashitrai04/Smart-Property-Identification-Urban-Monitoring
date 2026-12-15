@@ -81,11 +81,12 @@ NOTES = {
     "bareland":    "bare soil, sand, quarry",
     "rangeland":   "grass, scrub, open vegetation",
     "developed":   "built-up ground that is not a roof or a carriageway",
-    "road":        "carriageway and paved track",
+    "road":        "carriageway and paved track - from the road detector, "
+                   "not this model",
     "tree":        "tree canopy and plantation",
     "water":       "river, tank, pond",
     "agriculture": "cropland and paddy",
-    "building":    "roofs",
+    "building":    "roofs - from the building detector, not this model",
 }
 
 
@@ -220,8 +221,211 @@ def _norm(rgb):
     return np.ascontiguousarray(x.transpose(2, 0, 1))
 
 
-def probabilities(rgb):
+# ── specialist channels ──────────────────────────────────────────────────
+# Two of the nine classes have a model of their own that is better at them
+# than this one is, so those two channels are taken from those models and
+# the other seven are left alone. Both specialists share this model's
+# backbone family (DINOv3 ViT-L SAT-493M under a UPerNet head) but were
+# trained on Ongole for one job each, with labels this model never saw.
+#
+# Measured before being switched on, on the building team's own held-out
+# 2026 test cells - 0.68 km2, 1,629 labelled buildings, scored as pixels on
+# the 30 cm grid:
+#
+#     land cover's own building class   IoU 0.537  P 0.622  R 0.796  F1 0.699
+#     the building specialist           IoU 0.560  P 0.641  R 0.817  F1 0.718
+#     this composition                  IoU 0.570  P 0.636  R 0.845  F1 0.726
+#
+# The composition beating the specialist alone is the point. A specialist
+# that is unsure still leaves eight other classes competing on this model's
+# own evidence, which is strictly more information than thresholding the
+# specialist by itself.
+#
+# A SECOND label set does not reproduce that gain, and whoever changes this
+# next should know it before quoting the figures above. Against the 3,466
+# hand-drawn polygons over the densest 1 km2 of clip_7_building_aligned2026
+# - a different labelling campaign from the one the specialist was trained
+# under - the two are level:
+#
+#     base land cover      IoU 0.5866  P 0.6328  R 0.8894  F1 0.7395
+#     with the specialist  IoU 0.5862  P 0.6207  R 0.9134  F1 0.7391
+#
+# Same ground, same imagery, opposite verdict on whether the swap helps.
+# The most likely reading is that part of the held-out gain is agreement
+# with a labelling convention rather than better detection: the specialist
+# was trained to reproduce that campaign's idea of where a roof ends. What
+# both sets agree on is the direction - the specialist finds MORE building
+# (recall 0.796 -> 0.845 on one, 0.889 -> 0.913 on the other) and gives up
+# a little precision for it. Neither set shows it doing harm.
+#
+# So this is on by default because it is better on one reference and level
+# on the other, not because it is settled. It would take a label set drawn
+# by someone with no connection to either model to settle it.
+#
+# For road the evidence is the road team's held-out labels, 1 m tolerance:
+# drone 0.916 -> 0.931, satellite 2026 0.836 -> 0.880, satellite 2017
+# 0.569 -> 0.697 against the checkpoint this server shipped before. On the
+# department's recorded carriageways the new model's recall is 0.863 where
+# the old one reached 0.750. It also stops calling the railway a road,
+# which this model does and which no threshold could fix.
+#
+# Set LANDCOVER_SPECIALISTS to "" to turn the whole thing off, or to a
+# comma-separated subset ("building" alone, say) on a card that cannot hold
+# three ViT-Ls. Anything missing or failing degrades to this model's own
+# class with one line in the log - a land-cover job must not die because a
+# second checkpoint is absent.
+SPECIALISTS = tuple(
+    s.strip().lower() for s in os.environ.get(
+        "LANDCOVER_SPECIALISTS", "building,road").split(",") if s.strip())
+
+# Flip test-time augmentation inside the specialists. Off here, on in the
+# products those models own. The second forward pass costs as much as the
+# first. Measured on one 900 m tile at 0.20 m, against the held-out 2026
+# cells:
+#
+#     no specialists          41 s    1.29 GB    building IoU 0.5377
+#     specialists, TTA off   135 s    6.55 GB    building IoU 0.5689
+#     specialists, TTA on    230 s    6.58 GB    building IoU 0.5700
+#
+# TTA buys 0.0011 IoU for 95 seconds on a tile, so it is off by default
+# here. The whole composition buys 0.031 IoU for 94 seconds, which is the
+# trade actually worth making.
+SPECIALIST_TTA = os.environ.get("LANDCOVER_SPECIALIST_TTA", "0").strip().lower() in (
+    "1", "true", "yes")
+
+# Complained-about failures, so a broken specialist says so once per process
+# instead of once per tile on a job with four hundred of them.
+_warned = set()
+
+# A specialist that has failed once is not tried again. The causes are all
+# standing conditions - no checkpoint on this host, not enough VRAM beside
+# the other two models, a driver fault - none of which fix themselves
+# between tiles. Retrying would cost a failed allocation on every one of a
+# job's several hundred windows, and after a CUDA OOM that is not free: the
+# retry can push the land-cover model's own pass over the edge too.
+# /landcover/reload clears it, so a host that gains the file or the memory
+# does not need a restart.
+_disabled = set()
+
+
+def _warn_once(key, msg):
+    if key not in _warned:
+        _warned.add(key)
+        print("[landcover] " + msg, flush=True)
+
+
+def _road_prob(rgb, gsd):
+    """P(road) on the grid `rgb` was handed, from the road model.
+
+    The road model sizes its own tiles from the pixel size it is told, so this
+    hands the tile over as it is and says what its pixels are. It used to
+    resample the tile to 15 cm first, because the road model was assumed to
+    want 15 cm input - it wants 30 cm, and resampled up only to be halved
+    again inside, which cost four times the pixels for the same answer.
+    """
+    import roadnet
+
+    return roadnet.probability(np.ascontiguousarray(rgb), tta=SPECIALIST_TTA,
+                               gsd=float(gsd))
+
+
+def _building_prob(rgb, gsd):
+    """P(building) on the grid `rgb` was handed, from the building model."""
+    import buildings_dino
+
+    if not buildings_dino.available():
+        raise FileNotFoundError(
+            "no checkpoint at %s" % buildings_dino.WEIGHTS)
+    return buildings_dino.building_prob(rgb, gsd, tta=SPECIALIST_TTA)
+
+
+_SPECIALIST_FN = {"building": _building_prob, "road": _road_prob}
+
+
+def _compose(p, rgb, gsd=None):
+    """Replace the specialist classes in a 9-way softmax, then renormalise.
+
+    Substituting into a softmax and dividing by the new sum, rather than
+    blending or taking a maximum, keeps one property that matters: a pixel
+    the specialist is sure about wins outright, and a pixel it has no
+    opinion on is decided by the other eight classes exactly as before. No
+    threshold and no mixing weight is introduced, so there is nothing new
+    to tune and nothing to drift.
+    """
+    if not SPECIALISTS:
+        return p
+    g = float(gsd or WORK_GSD)
+    used = []
+    for name in SPECIALISTS:
+        fn = _SPECIALIST_FN.get(name)
+        if fn is None or name not in CLASSES:
+            _warn_once("unknown:" + name,
+                       "LANDCOVER_SPECIALISTS names %r, which is not a class "
+                       "with a specialist model; ignoring it" % name)
+            continue
+        if name in _disabled:
+            continue
+        try:
+            q = fn(rgb, g)
+        except Exception as e:                       # noqa: BLE001 - see below
+            # Deliberately broad. A specialist is an improvement on one
+            # class out of nine; losing it must cost that improvement and
+            # nothing else. A missing file, a CUDA OOM beside two other
+            # ViT-Ls, a driver fault - all of them end here, in this
+            # model's own answer, with a line in the log.
+            _disabled.add(name)
+            _warn_once("fail:" + name,
+                       "the %s specialist is unavailable (%s: %s); using this "
+                       "model's own %s class for the rest of this process"
+                       % (name, type(e).__name__, str(e)[:160], name))
+            # An OOM leaves the allocator holding blocks the land-cover
+            # model still needs for its own windows.
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            continue
+        if q.shape != p.shape[1:]:
+            q = cv2.resize(np.asarray(q, np.float32), (p.shape[2], p.shape[1]),
+                           interpolation=cv2.INTER_LINEAR)
+        p[CLASSES.index(name)] = np.clip(q, 0.0, 1.0)
+        used.append(name)
+    if used:
+        p /= np.maximum(p.sum(0, keepdims=True), 1e-6)
+        _warn_once("on:" + ",".join(used),
+                   "building and road classes from their own models (%s)"
+                   % ", ".join(used))
+    return p
+
+
+def specialist_status():
+    """What /health and the clients should say about the two channels."""
+    import buildings_dino
+
+    out = {}
+    if "building" in SPECIALISTS:
+        out["building"] = {"model": "buildings_dino",
+                           "present": buildings_dino.available(),
+                           "weights": os.path.basename(buildings_dino.WEIGHTS)}
+    if "road" in SPECIALISTS:
+        import roadnet
+        out["road"] = {"model": "roadnet " + roadnet.DEFAULT_VERSION,
+                       "present": os.path.exists(roadnet.WEIGHTS),
+                       "weights": os.path.basename(roadnet.WEIGHTS)}
+    return {"enabled": list(SPECIALISTS), "channels": out,
+            "failed": sorted(_disabled)}
+
+
+def probabilities(rgb, gsd=None):
     """Per-class softmax for an RGB array, averaged over overlapping windows.
+
+    `gsd` is the metres per pixel of `rgb`. It does not change how this
+    model is run - the caller has already resampled to the working
+    resolution - but the two specialist models in `_compose` are trained at
+    their own scales and have to be told what they are being handed. It
+    defaults to WORK_GSD, which is what every caller used before the
+    specialists existed.
 
     Returns float32 [9, H, W]. Accumulated in float32 rather than float16: a
     1 km^2 AOI is ~5000x5000, and summing four fp16 softmaxes per pixel over
@@ -285,12 +489,12 @@ def probabilities(rgb):
                 acc[:, yy:yy + win, xx:xx + win] += o * wgt
                 cnt[:, yy:yy + win, xx:xx + win] += wgt
     acc /= np.maximum(cnt, 1e-6)
-    return acc[:, :h, :w]
+    return _compose(acc[:, :h, :w], rgb[:h, :w], gsd)
 
 
-def classify(rgb):
+def classify(rgb, gsd=None):
     """Argmax class map, uint8 [H, W], values indexing CLASSES."""
-    return probabilities(rgb).argmax(0).astype(np.uint8)
+    return probabilities(rgb, gsd).argmax(0).astype(np.uint8)
 
 
 def overlay(rgb, lab, alpha=0.45):
@@ -373,12 +577,20 @@ def legend_only():
 
 @router.post("/reload")
 def reload_weights():
-    """Drop the loaded model so the next request picks up a new file."""
+    """Drop the loaded model so the next request picks up a new file.
+
+    Also clears the specialist disable-list and the once-only warnings, so a
+    host that has just been given the building checkpoint, or has had the
+    card freed up, starts using it again without a restart.
+    """
     global _model
     with _lock:
         _model = None
         LOAD_INFO.update(loaded=False)
-    return {"reloaded": True, "weights": WEIGHTS, "present": os.path.exists(WEIGHTS)}
+        _disabled.clear()
+        _warned.clear()
+    return {"reloaded": True, "weights": WEIGHTS, "present": os.path.exists(WEIGHTS),
+            "specialists": specialist_status()}
 
 
 @router.post("/predict")

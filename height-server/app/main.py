@@ -8,8 +8,15 @@ noticing beyond a failed request.
     POST /height     footprints in  ->  height, floors, ground elevation out
     POST /extract    no footprints to hand: find them in the DSM instead
     GET  /health     is it up, and what does it have
+    GET  /epochs     which surveys it can measure against
     GET  /tiles      every indexed clip, with bounds and resolution
     POST /reindex    pick up files added to the folders since startup
+
+Ongole has three elevation epochs - the 2022 drone DSM/DTM pair and the 2017
+and 2026 satellite nDSMs - and they are not interchangeable. Every endpoint
+that reads elevation takes `?epoch=`, and an unrecognised key is refused
+rather than defaulted, because a 2022 height returned under a 2026 label is
+worse than no height at all.
 """
 import logging
 import socket
@@ -22,7 +29,7 @@ from fastapi.responses import HTMLResponse
 from shapely.geometry import box, shape
 
 from . import config, heights
-from .tiles import INDEX
+from .tiles import INDEX, INDEXES, build_all, close_all_epochs, index_for
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -66,16 +73,36 @@ def lan_ip():
         return "127.0.0.1"
 
 
+def _epoch_or_400(epoch):
+    """Resolve an epoch key, or 400 naming the ones that exist.
+
+    Not a fallback to the default: see the module docstring. The error lists
+    the valid keys so the caller can fix the request without reading /epochs.
+    """
+    try:
+        return index_for(epoch)
+    except KeyError:
+        raise HTTPException(
+            400, "unknown epoch %r. This server holds: %s"
+                 % (epoch, ", ".join(sorted(INDEXES))))
+
+
 @app.on_event("startup")
 def startup():
     t0 = time.time()
-    s = INDEX.build()
+    all_s = build_all()
+    s = all_s[INDEX.key]
     ip = lan_ip()
-    log.info("DSM clips: %s   DTM clips: %s   (%.1fs)",
-             s["dsm"].get("count", 0), s["dtm"].get("count", 0), time.time() - t0)
-    if s["errors"]:
-        for e in s["errors"]:
-            log.error("INDEX: %s", e)
+    for e in config.EPOCH_PROBLEMS:
+        log.error("EPOCHS: %s", e)
+    for key, st in all_s.items():
+        log.info("epoch %-10s %-9s %4s rasters, %4s DTM   %s",
+                 key, st.get("kind"), st["dsm"].get("count", 0),
+                 st["dtm"].get("count", 0),
+                 "(default)" if key == INDEX.key else "")
+        for e in st["errors"]:
+            log.error("  [%s] %s", key, e)
+    log.info("indexed %d epoch(s) in %.1fs", len(all_s), time.time() - t0)
     log.info("=" * 62)
     log.info("  Point the HiSup machine at:  http://%s:%d", ip, config.PORT)
     log.info("  On that machine:   set HEIGHT_SERVER=http://%s:%d", ip, config.PORT)
@@ -84,7 +111,7 @@ def startup():
 
 @app.on_event("shutdown")
 def shutdown():
-    INDEX.close_all()
+    close_all_epochs()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -97,12 +124,19 @@ def home(full: bool = Depends(trusted)):
                 "<p>Running. This endpoint needs an API key.</p>")
     s = INDEX.summary()
     rows = "".join(
-        f"<tr><td>{k}</td><td>{v}</td></tr>"
-        for k, v in [("DSM folder", s["dsm_dir"]), ("DTM folder", s["dtm_dir"]),
-                     ("DSM clips", s["dsm"].get("count", 0)),
-                     ("DTM clips", s["dtm"].get("count", 0)),
-                     ("DTM covers", f"{s['dtm_covers_pct_of_dsm']}% of DSM")])
-    err = "".join(f"<li>{e}</li>" for e in s["errors"])
+        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+            k + (" (default)" if k == INDEX.key else ""),
+            ix.epoch.get("label") or "",
+            ix.kind,
+            ix.summary()["dsm"].get("count", 0),
+            (ix.summary()["dsm"].get("gsd_m") or {}).get("median", "-"))
+        for k, ix in sorted(INDEXES.items()))
+    rows = ("<tr><th>epoch</th><th>survey</th><th>kind</th>"
+            "<th>rasters</th><th>GSD m</th></tr>" + rows)
+    err = "".join(f"<li>{e}</li>" for e in
+                  (list(config.EPOCH_PROBLEMS)
+                   + [f"[{k}] {e}" for k, ix in INDEXES.items()
+                      for e in ix.summary()["errors"]]))
     return (
         "<!doctype html><meta charset=utf-8>"
         "<title>Building Height Server</title>"
@@ -110,10 +144,13 @@ def home(full: bool = Depends(trusted)):
         "color:#0f172a}td{padding:.3rem .8rem .3rem 0}code{background:#eef2ff;"
         "padding:.1rem .3rem;border-radius:3px}</style>"
         "<h1>Building Height Server</h1><p>Running. It serves height and storey "
-        "counts for footprints posted to <code>/height</code>.</p>"
+        "counts for footprints posted to <code>/height</code>. Add "
+        "<code>?epoch=</code> to choose which survey they are measured "
+        "against.</p>"
         f"<table>{rows}</table>"
         + (f"<h3>Problems</h3><ul>{err}</ul>" if err else "")
-        + "<p><a href='/health'>/health</a> &middot; <a href='/tiles'>/tiles</a> "
+        + "<p><a href='/health'>/health</a> &middot; "
+          "<a href='/epochs'>/epochs</a> &middot; <a href='/tiles'>/tiles</a> "
           "&middot; <a href='/docs'>/docs</a></p>"
     )
 
@@ -121,16 +158,24 @@ def home(full: bool = Depends(trusted)):
 @app.get("/health")
 def health(full: bool = Depends(trusted)):
     s = INDEX.summary()
-    out = {"status": "ok" if s["dsm"].get("count") else "no_dsm_data",
+    any_data = any(ix.summary()["dsm"].get("count") for ix in INDEXES.values())
+    out = {"status": "ok" if any_data else "no_dsm_data",
            "service": "building-height"}
     if not full:
         # Enough to see it is alive and has data, with no paths and no bounds.
+        # The epoch KEYS are listed even unauthenticated: a caller cannot form
+        # a valid request without them, and they name a year, not a folder.
         out["authenticated"] = False
-        out["has_dsm"] = bool(s["dsm"].get("count"))
+        out["has_dsm"] = any_data
+        out["epochs"] = sorted(INDEXES)
+        out["default_epoch"] = INDEX.key
         return out
     out.update({
         "lan_url": f"http://{lan_ip()}:{config.PORT}",
         "index": s,
+        "default_epoch": INDEX.key,
+        "epochs": {k: ix.summary() for k, ix in INDEXES.items()},
+        "epoch_problems": config.EPOCH_PROBLEMS,
         "thresholds": {
             "floor_height_m": config.FLOOR_HEIGHT,
             "min_height_m": config.MIN_HEIGHT,
@@ -142,29 +187,76 @@ def health(full: bool = Depends(trusted)):
     return out
 
 
+@app.get("/epochs")
+def epochs(full: bool = Depends(trusted)):
+    """Which surveys this server can measure against, and what each one is.
+
+    The webapp and the HiSup machine both pick an epoch from this rather than
+    from a list written down somewhere, so adding a fourth survey to
+    epochs.json needs no change on either of them.
+    """
+    out = []
+    for key, ix in INDEXES.items():
+        st = ix.summary()
+        row = {
+            "key": key,
+            "label": ix.epoch.get("label"),
+            "year": ix.epoch.get("year"),
+            "platform": ix.epoch.get("platform"),
+            "kind": ix.kind,
+            "note": ix.epoch.get("note"),
+            "quantised_step_m": ix.epoch.get("quantised_step_m"),
+            "rasters": st["dsm"].get("count", 0),
+            "gsd_m": st["dsm"].get("gsd_m", {}).get("median"),
+            "has_dtm": bool(st["dtm"].get("count")),
+            "ground": st["ground"],
+            "default": key == INDEX.key,
+            "ready": bool(st["dsm"].get("count")),
+        }
+        if full:
+            row["bounds_wgs84"] = st["bounds_wgs84"]
+            row["errors"] = st["errors"]
+        out.append(row)
+    out.sort(key=lambda r: (r["year"] or 0, r["key"]))
+    return {"default": INDEX.key, "epochs": out}
+
+
 @app.get("/tiles", dependencies=[Depends(require_key)])
-def tiles():
+def tiles(epoch: str = Query(None, description="which survey; default from "
+                                               "epochs.json")):
+    ix = _epoch_or_400(epoch)
     keep = ("name", "kind", "crs", "bounds_wgs84", "res", "width", "height", "dtype")
     return {
-        "dsm": [{k: t[k] for k in keep if k in t} for t in INDEX.dsm],
-        "dtm": [{k: t[k] for k in keep if k in t} for t in INDEX.dtm],
+        "epoch": ix.key,
+        "dsm": [{k: t[k] for k in keep if k in t} for t in ix.dsm],
+        "dtm": [{k: t[k] for k in keep if k in t} for t in ix.dtm],
     }
 
 
 @app.post("/reindex")
-def reindex(_=Depends(require_key)):
-    INDEX.close_all()
-    return INDEX.build(force=True)
+def reindex(epoch: str = Query(None, description="one epoch, or all of them"),
+            _=Depends(require_key)):
+    if epoch:
+        ix = _epoch_or_400(epoch)
+        ix.close_all()
+        return ix.build(force=True)
+    close_all_epochs()
+    return build_all(force=True)
 
 
 @app.post("/height")
 def height(
     payload: dict = Body(..., description="GeoJSON FeatureCollection, Feature, "
                                          "geometry, or {'geometries': [...]}"),
+    epoch: str = Query(None, description="which elevation survey to measure "
+                                         "against; see /epochs. Omitted means "
+                                         "the default epoch, not 'any'."),
     edge_buffer_m: float = Query(None, description="shrink before sampling; "
                                                    "default from HS_EDGE_BUFFER_M"),
     ring: bool = Query(True, description="also estimate ground outside the "
-                                         "footprint, as fallback and cross-check"),
+                                         "footprint, as fallback and cross-check. "
+                                         "Ignored on an nDSM epoch, which has no "
+                                         "ground to estimate."),
     _=Depends(require_key),
 ):
     """Attach height, storeys and ground elevation to footprints.
@@ -173,6 +265,7 @@ def height(
     the input order and echoes the original properties, so the caller can merge
     by index without carrying an id scheme across machines.
     """
+    ix = _epoch_or_400(epoch)
     feats = _features(payload)
     if not feats:
         raise HTTPException(400, "no usable geometry in the request")
@@ -186,7 +279,8 @@ def height(
         props.append(f[1])
 
     t0 = time.time()
-    rows = heights.measure_many(geoms, edge_buffer=edge_buffer_m, want_ring=ring)
+    rows = heights.measure_many(geoms, edge_buffer=edge_buffer_m,
+                                want_ring=ring, epoch=ix.key)
     dt = time.time() - t0
 
     out = []
@@ -198,6 +292,9 @@ def height(
     return {
         "type": "FeatureCollection",
         "features": out,
+        "epoch": ix.key,
+        "epoch_label": ix.epoch.get("label"),
+        "epoch_year": ix.epoch.get("year"),
         "summary": heights.summarise(rows),
         "seconds": round(dt, 2),
         "rate_per_s": round(len(rows) / dt, 1) if dt > 0 else None,
@@ -209,6 +306,7 @@ def extract(
     bounds: list = Body(..., embed=True,
                         description="[west, south, east, north] in EPSG:4326"),
     workers: int = Query(4),
+    epoch: str = Query(None, description="which survey to find buildings in"),
     _=Depends(require_key),
 ):
     """Find buildings in the DSM itself, for ground with no imagery detection.
@@ -218,6 +316,14 @@ def extract(
     prefer posting HiSup footprints to /height.
     """
     from .extract import extract_bbox
+    ix = _epoch_or_400(epoch)
+    if ix.key != INDEX.key:
+        # extract.py reads the module-level INDEX directly - the nDSM
+        # threshold and watershed were written against one survey. Refused
+        # rather than silently run on the default epoch.
+        raise HTTPException(
+            501, "/extract runs only on the default epoch (%s). Post footprints "
+                 "to /height?epoch=%s instead." % (INDEX.key, ix.key))
     if len(bounds) != 4:
         raise HTTPException(400, "bounds must be [west, south, east, north]")
     g = box(*bounds)

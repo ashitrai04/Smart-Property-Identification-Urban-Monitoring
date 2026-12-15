@@ -38,6 +38,82 @@ start.bat "D:\survey\DSM Data" "D:\survey\DTM Data"
 Clip-wise folders are expected. Subfolders are fine: it searches recursively
 for `.tif`, `.tiff`, `.vrt`, `.img` and `.jp2`.
 
+---
+
+## More than one survey: epochs
+
+A city has elevation from more than one date, and the dates are not
+interchangeable. Measuring a 2026 footprint against a 2022 flight returns a
+four-year-old number that reads as measured — the one failure mode that looks
+like a result. So every survey this server holds is named, and every request
+says which one it wants.
+
+Put a file called `epochs.json` next to `start.bat`:
+
+```json
+{
+  "default": "drone22",
+  "epochs": [
+    { "key": "sat17",   "label": "2017 satellite nDSM", "year": 2017,
+      "platform": "satellite", "kind": "ndsm",
+      "ndsm": "D:/elevation/ongole_2017_ndsm_03m.tif",
+      "quantised_step_m": 3.4 },
+
+    { "key": "drone22", "label": "2022 drone survey",   "year": 2022,
+      "platform": "drone", "kind": "dsm_dtm",
+      "dsm": "D:/elevation/ongole_dsm_3m.tif",
+      "dtm": "D:/elevation/ongole_dtm_3m.tif" },
+
+    { "key": "sat26",   "label": "2026 satellite nDSM", "year": 2026,
+      "platform": "satellite", "kind": "ndsm",
+      "ndsm": "D:/elevation/ongole_2026_ndsm_03m.tif" }
+  ]
+}
+```
+
+`epochs.json` is untracked, because the paths are particular to one machine.
+Without one, the server runs exactly as it always did: a single epoch built
+from `HS_DSM_DIR` and `HS_DTM_DIR`.
+
+**`kind`** is the one field worth getting right:
+
+| kind | what the raster holds | how a height is produced |
+|---|---|---|
+| `dsm_dtm` | elevation above datum | DSM minus ground, where ground is the DTM, or a ring of DSM just outside the footprint where no DTM reaches |
+| `ndsm` | height above ground already | read directly; nothing is subtracted, and no DTM is needed |
+
+Feeding an absolute DSM in as an `ndsm` is silent and ruinous — every building
+comes out as tall as the town is above sea level. `selfcheck.py` catches it:
+a normalised surface is mostly zero, because most ground is ground.
+
+**`dsm`, `dtm` and `ndsm` may each be a folder or a single file.** A survey
+flown as 34 overlapping clips is a folder; a mosaicked nDSM is one raster that
+has to be named directly, so its neighbours in the same folder are not dragged
+in with it.
+
+**`quantised_step_m`** is for a surface that is not a measurement. Ongole's
+2017 layer holds twelve distinct values across 2.6 gigapixels — zero and
+multiples of 3.4 m — because it was synthesised from a storey count rather
+than derived from stereo. Recording the step is what lets the machine asking
+for the heights know that a "3.4 m difference" is one quantisation step and
+not growth. `selfcheck.py` reports the step it finds on every start-up.
+
+### Asking for one
+
+```
+GET  /epochs                      what this server holds
+POST /height?epoch=sat26          measure against the 2026 surface
+GET  /tiles?epoch=sat26
+POST /reindex                     all epochs;  ?epoch=sat26 for one
+```
+
+Omitting `?epoch=` measures against the default. An unrecognised key is
+**refused with a 400**, never quietly defaulted — a wrong height returned
+under the right label is worse than no height.
+
+Every measured feature comes back carrying `height_epoch`, so a height and the
+survey it came from never get separated by a join.
+
 On startup it prints the address to use:
 
 ```
@@ -301,7 +377,16 @@ All optional; override in the environment before `start.bat`.
 
 On the HiSup laptop: `HEIGHT_SERVER` (a URL, or `auto` to discover it),
 `HEIGHT_API_KEY`, `HEIGHT_CHUNK` (default 2000 footprints per request),
-`HEIGHT_TIMEOUT` (default 180 s), `HEIGHT_DISCOVER_TTL` (default 120 s).
+`HEIGHT_TIMEOUT` (default 180 s), `HEIGHT_DISCOVER_TTL` (default 120 s),
+`HEIGHT_PORT` (default 8900) and `HEIGHT_SNIFF_TTL` (default 120 s).
+
+`HEIGHT_SERVER` is optional. With nothing set, the model server looks for a
+height server on this machine and then across the tailnet, and uses the first
+address that answers `/health` naming itself `building-height`. That fallback
+exists because the variable only arrives when whatever started the model
+server remembered to pass it: a server restarted any other way reported "not
+configured" while the DSM laptop sat there answering normally. An explicit
+`HEIGHT_SERVER` still wins, so pinning one machine is still possible.
 
 For global mode, in `config.env` on this laptop: the four `R2_*` values,
 plus `CF_TUNNEL_TOKEN` and `HS_PUBLIC_URL` for a named tunnel.

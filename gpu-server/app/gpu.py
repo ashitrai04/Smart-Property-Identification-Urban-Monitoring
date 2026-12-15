@@ -27,5 +27,34 @@ def is_oom(e):
 
 
 def release():
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    """Give cached blocks back to the driver. Never raises.
+
+    This is called from a `finally`, and an exception here is the worst kind
+    there is: a CUDA out-of-memory can leave the context in a state where
+    `empty_cache()` itself throws, and that exception then propagates out of
+    run_job, out of the worker loop, and kills the worker thread. The symptom
+    is not a failed job - it is a server that accepts work for ever and never
+    runs any of it, with the queue filling up behind a thread that no longer
+    exists. One job dying is a job; the queue dying is the service.
+    """
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception as e:                                   # noqa: BLE001
+        print("[gpu] empty_cache failed after a CUDA fault: %s" % e, flush=True)
+
+
+def healthy():
+    """Is the CUDA context still usable? Never raises.
+
+    After an unrecoverable fault every CUDA call fails, so the honest answer
+    for the next job is "this process needs restarting", not a stack trace
+    per window.
+    """
+    try:
+        if not torch.cuda.is_available():
+            return True            # CPU-only is a working state, not a fault
+        torch.cuda.mem_get_info(torch.cuda.current_device())
+        return True
+    except Exception:                                        # noqa: BLE001
+        return False

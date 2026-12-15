@@ -57,6 +57,15 @@ router = APIRouter(prefix="/hisup", tags=["hisup"])
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEIGHTS = os.environ.get("HISUP_WEIGHTS", os.path.join(HERE, "weights", "hisup_ongole.pth"))
+# The satellite checkpoint is the one the change-detection suite was
+# fine-tuned with, on Ongole 2017 and 2026 at 30 cm. It lives in the suite's
+# own weight folder and is shared with the building-change task rather than
+# copied, because it is the same 298 MB file and two copies drift.
+WEIGHTS_SAT = os.environ.get(
+    "HISUP_WEIGHTS_SAT",
+    os.path.join(os.environ.get("BLDGCHANGE_WEIGHTS")
+                 or os.path.join(HERE, "weights", "bldgchange"),
+                 "hisup_finetuned.pth"))
 DEVICE = os.environ.get("SEG_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
 
 # The tuned operating point. These were swept per-checkpoint; a new checkpoint
@@ -76,36 +85,109 @@ TILE = 512
 OVERLAP = 64
 SCORE = 0.50
 
-# ImageNet statistics: the checkpoint was fine-tuned with these, not with the
-# 128/50 its shipped config advertises. Swapping them measurably lowers F1.
+# ImageNet statistics: the drone checkpoint was fine-tuned with these, not
+# with the 128/50 its shipped config advertises. Swapping them measurably
+# lowers F1.
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1) * 255.0
 STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1) * 255.0
+# The satellite checkpoint is the opposite case: the change-detection suite
+# feeds it through hisup's own build_transform(cfg), which is
+# Normalize(PIXEL_MEAN, PIXEL_STD) = 128/50 from its config. Feeding that
+# checkpoint ImageNet statistics is the kind of mistake that does not raise
+# anything - it just quietly finds fewer buildings - so the normalisation is
+# carried with the weights, not with the module.
+MEAN_SAT = torch.tensor([128.0, 128.0, 128.0]).view(3, 1, 1)
+STD_SAT = torch.tensor([50.0, 50.0, 50.0]).view(3, 1, 1)
 
-_model = None
+# ── the two checkpoints ──────────────────────────────────────────
+#
+# Drone imagery keeps the model that was fine-tuned on the drone ortho.
+# Satellite imagery uses the 2017/2026 fine-tune from the change-detection
+# suite, which is the same architecture trained on 30 cm satellite of the same
+# town - which is what a satellite building run is actually looking at.
+#
+# Each entry carries its own normalisation and its own size floor, because the
+# two files are 1191 MB and 298 MB and a single floor would either wave a
+# truncated drone checkpoint through or reject a complete satellite one.
+VARIANTS = {
+    "drone": {
+        "weights": WEIGHTS, "mean": MEAN, "std": STD,
+        "min_bytes": 900_000_000, "about_mb": 1191,
+        "config": "hisup_config.yaml",
+        # None = the module's own SCALES. The four-resolution vote was swept
+        # against this checkpoint.
+        "scales": None, "work": 0.125,
+        # The chip the model is actually run on, and the smallest core a
+        # footprint may have. Both were swept against THIS checkpoint at
+        # 12.5 cm and are not transferable to the other one.
+        "tile": TILE, "overlap": OVERLAP, "core_m2": CORE_M2,
+        "note": "fine-tuned on the Ongole drone ortho",
+    },
+    "satellite": {
+        "weights": WEIGHTS_SAT, "mean": MEAN_SAT, "std": STD_SAT,
+        "min_bytes": 250_000_000, "about_mb": 298,
+        "config": "bldgchange_hisup.yaml",
+        # One pass at 30 cm, which is what this checkpoint was trained on and
+        # what the change-detection suite runs it at - 512 px chips off the
+        # native raster, no multi-scale vote. The drone preset would have
+        # resampled a 30 cm image UP to 8 cm, which is both 14 times the
+        # pixels and a scale this checkpoint has never seen.
+        "scales": [0.30], "work": 0.30,
+        # The suite's own chip for this checkpoint: 384 px with 96 overlap,
+        # not the drone preset's 512/64. It also keeps 35 px2 of core, which
+        # at 30 cm is 3.15 m2 - the drone's 18.6 m2 floor is six times
+        # stricter and, on a dense low-rise settlement at 30 cm, throws away
+        # most of the houses before they are ever polygonised.
+        "tile": 384, "overlap": 96, "core_m2": 35 * 0.30 * 0.30,
+        "note": "fine-tuned on Ongole 2017 + 2026 satellite at 30 cm",
+    },
+}
+DEFAULT_VARIANT = "drone"
+
+
+def variant_for(kind):
+    """Which checkpoint a piece of imagery should be read with."""
+    k = str(kind or "").strip().lower()
+    return "satellite" if k.startswith("sat") else "drone"
+
+
+_models = {}
 _lock = threading.Lock()
 LOAD_INFO = {"loaded": False, "weights": WEIGHTS, "device": DEVICE}
+LOADS = {name: {"loaded": False, "weights": v["weights"]}
+         for name, v in VARIANTS.items()}
 
 
-def _load():
-    global _model
-    if _model is not None:
-        return _model
+def _load(variant=None):
+    """The HiSup checkpoint for this kind of imagery, loaded once and kept.
+
+    One entry per variant, not one model: a drone run and a satellite run in
+    the same session must not evict each other's weights, and free_vram drops
+    the whole registry between jobs anyway.
+    """
+    variant = variant if variant in VARIANTS else DEFAULT_VARIANT
+    spec = VARIANTS[variant]
+    weights = spec["weights"]
+    m = _models.get(variant)
+    if m is not None:
+        return m
     with _lock:
-        if _model is not None:
-            return _model
-        if not os.path.exists(WEIGHTS):
-            raise HTTPException(503, f"HiSup weights not found at {WEIGHTS}")
-        size = os.path.getsize(WEIGHTS)
-        # The checkpoint is 1.19 GB and reaches the second laptop over the
-        # peer sync. A truncated or still-downloading file is the likeliest
-        # way this goes wrong, and torch then raises something unreadable
-        # about a corrupted zip, so name the real problem first.
-        if size < 900_000_000:
+        m = _models.get(variant)
+        if m is not None:
+            return m
+        if not os.path.exists(weights):
             raise HTTPException(503,
-                f"HiSup weights at {WEIGHTS} are {size / 1e6:.0f} MB; the "
-                f"checkpoint is about 1191 MB, so this copy is incomplete. "
-                f"Delete it and let the sync pull it again.")
-        print(f"[hisup] loading {WEIGHTS} on {DEVICE}…", flush=True)
+                f"HiSup {variant} weights not found at {weights}")
+        size = os.path.getsize(weights)
+        # A truncated or still-downloading file is the likeliest way this goes
+        # wrong, and torch then raises something unreadable about a corrupted
+        # zip, so name the real problem first.
+        if size < spec["min_bytes"]:
+            raise HTTPException(503,
+                f"HiSup {variant} weights at {weights} are {size / 1e6:.0f} MB; "
+                f"the checkpoint is about {spec['about_mb']} MB, so this copy "
+                f"is incomplete. Delete it and let the sync pull it again.")
+        print(f"[hisup] loading {variant} {weights} on {DEVICE}…", flush=True)
         t0 = time.time()
         # Named here rather than left to bubble up: every vendored HiSup config
         # module begins with `from yacs.config import CfgNode`, so a machine
@@ -122,14 +204,14 @@ def _load():
                 f"installed in the environment this server is running under "
                 f"({sys.executable}). Run SETUP SERVER.bat once on this machine, "
                 f"or: pip install {e.name}") from e
-        cfg.merge_from_file(os.path.join(HERE, "app", "hisup_config.yaml"))
+        cfg.merge_from_file(os.path.join(HERE, "app", spec["config"]))
         cfg.MODEL.DEVICE = DEVICE
         m = BuildingDetector(cfg, test=True)
         try:
-            sd = torch.load(WEIGHTS, map_location="cpu", weights_only=False)
+            sd = torch.load(weights, map_location="cpu", weights_only=False)
         except Exception as e:
             raise HTTPException(503,
-                f"HiSup weights at {WEIGHTS} could not be read ({size / 1e6:.0f} "
+                f"HiSup weights at {weights} could not be read ({size / 1e6:.0f} "
                 f"MB): {type(e).__name__}: {str(e)[:200]}. If this says the "
                 f"archive is corrupt the file arrived damaged - delete it and "
                 f"let the sync pull it again.") from e
@@ -143,19 +225,22 @@ def _load():
         # that does not, because a half-initialised model returns plausible
         # polygons in the wrong places, which is worse than an error.
         if len(miss) > 0.02 * tot:
-            _model = None
             raise HTTPException(503,
-                f"HiSup checkpoint does not match this architecture: only "
-                f"{tot - len(miss)} of {tot} tensors matched. The weights and "
-                f"the vendored HiSup are different versions - do not trust "
+                f"HiSup {variant} checkpoint does not match this architecture: "
+                f"only {tot - len(miss)} of {tot} tensors matched. The weights "
+                f"and the vendored HiSup are different versions - do not trust "
                 f"predictions from this pair.")
-        _model = m.to(DEVICE).eval()
-        LOAD_INFO.update(loaded=True, matched=f"{tot - len(miss)}/{tot}",
-                         seconds=round(time.time() - t0, 1),
-                         mtime=os.path.getmtime(WEIGHTS))
-        print(f"[hisup] ready — matched {tot - len(miss)}/{tot} in "
-              f"{LOAD_INFO['seconds']}s", flush=True)
-        return _model
+        m = m.to(DEVICE).eval()
+        _models[variant] = m
+        info = dict(loaded=True, weights=weights,
+                    matched=f"{tot - len(miss)}/{tot}",
+                    seconds=round(time.time() - t0, 1),
+                    mtime=os.path.getmtime(weights))
+        LOADS[variant] = info
+        LOAD_INFO.update(info, variant=variant)
+        print(f"[hisup] {variant} ready — matched {tot - len(miss)}/{tot} in "
+              f"{info['seconds']}s", flush=True)
+        return m
 
 
 def _split(mask, lo, core, min_px):
@@ -168,58 +253,70 @@ def _split(mask, lo, core, min_px):
     settles on the dip.
     """
     from scipy import ndimage as ndi
-    from skimage.measure import regionprops
     from skimage.segmentation import watershed
 
+    import fastmorph as fm
+
+    # Every call below is the same operation it has always been - see
+    # fastmorph.py, and test_fastmorph.py for the equality proof. This is
+    # the hottest CPU path on the server: it runs once per tile per scale,
+    # so four times over every pixel of a building run.
     fg = mask > lo
     if not fg.any():
         return np.zeros(fg.shape, np.int32)
-    fg = ndi.binary_fill_holes(fg)
-    seeds = ndi.binary_opening(mask > core, np.ones((3, 3)))
+    fg = fm.fill_holes(fg)
+    seeds = fm.binary_opening3(mask > core)
     lbl, k = ndi.label(seeds)
     if k:
-        sz = ndi.sum(np.ones(lbl.shape, np.uint8), lbl, range(1, k + 1))
-        drop = {i + 1 for i, v in enumerate(sz) if v < min_px}
-        if drop:
-            lbl, k = ndi.label(seeds & ~np.isin(lbl, list(drop)))
+        sz = fm.label_sizes(lbl, k)
+        if (sz[1:] < min_px).any():
+            keep = np.zeros(k + 1, bool)
+            keep[1:] = sz[1:] >= min_px
+            lbl, k = ndi.label(seeds & keep[lbl])
     if k == 0:
         lbl, k = ndi.label(fg)
     lab = watershed(-mask, lbl, mask=fg)
-    out = np.zeros(lab.shape, np.int32)
-    j = 0
-    for r in regionprops(lab):
-        if r.area >= min_px:
-            j += 1
-            out[lab == r.label] = j
-    return out
+    return fm.relabel_large(lab, min_px)
 
 
 @torch.no_grad()
-def _detect_one(img_rgb, gsd, core, lo, core_m2):
-    """Run one resolution over a whole image, returning pixel-space polygons."""
+def _detect_one(img_rgb, gsd, core, lo, core_m2, variant=None,
+                tile_px=None, overlap_px=None):
+    """Run one resolution over a whole image, returning pixel-space polygons.
+
+    `variant` picks the checkpoint, and with it the normalisation: the two
+    checkpoints were trained with different input statistics.
+    """
     from hisup.utils.polygon import generate_polygon
     from skimage.measure import regionprops
 
-    model = _load()
+    variant = variant if variant in VARIANTS else DEFAULT_VARIANT
+    spec = VARIANTS[variant]
+    model = _load(variant)
+    mean, std = spec["mean"], spec["std"]
+    tile_px = int(tile_px or spec.get("tile") or TILE)
+    overlap_px = int(overlap_px if overlap_px is not None
+                     else spec.get("overlap", OVERLAP))
     H, W = img_rgb.shape[:2]
-    step = TILE - OVERLAP
+    step = max(32, tile_px - overlap_px)
     min_px = max(16, int(core_m2 / (gsd * gsd)))
     polys = []
     for r in range(0, H, step):
         for c in range(0, W, step):
-            h, w = min(TILE, H - r), min(TILE, W - c)
+            h, w = min(tile_px, H - r), min(tile_px, W - c)
             if h < 64 or w < 64:
                 continue
             tile = img_rgb[r:r + h, c:c + w]
             if (tile.max(axis=2) > 6).mean() < 0.05:
                 continue
-            if (h, w) != (TILE, TILE):
-                tile = cv2.copyMakeBorder(tile, 0, TILE - h, 0, TILE - w,
+            if (h, w) != (tile_px, tile_px):
+                tile = cv2.copyMakeBorder(tile, 0, tile_px - h, 0, tile_px - w,
                                           cv2.BORDER_CONSTANT, value=0)
             t = torch.from_numpy(np.ascontiguousarray(tile.transpose(2, 0, 1))).float()
-            t = ((t - MEAN) / STD).unsqueeze(0).to(DEVICE)
+            t = ((t - mean) / std).unsqueeze(0).to(DEVICE)
             try:
-                out, _ = model(t, [{"height": TILE, "width": TILE, "filename": "x.png"}])
+                out, _ = model(t, [{"height": tile_px, "width": tile_px,
+                                    "filename": "x.png"}])
             except Exception:
                 continue
             mask = out["mask_pred"][0]
@@ -353,6 +450,14 @@ def health():
         "task": "building footprint delineation (instances, not semantics)",
         "weights": os.path.basename(WEIGHTS),
         "weights_present": os.path.exists(WEIGHTS),
+        # Two checkpoints, chosen by what the imagery is: drone keeps the
+        # drone fine-tune, satellite uses the 2017/2026 satellite fine-tune
+        # that the change-detection task also runs on.
+        "variants": {name: {"weights": os.path.basename(v["weights"]),
+                            "present": os.path.exists(v["weights"]),
+                            "loaded": bool(_models.get(name)),
+                            "note": v["note"]}
+                     for name, v in VARIANTS.items()},
         "device": DEVICE,
         "load": LOAD_INFO,
         "defaults": {"scales": SCALES, "min_votes": MIN_VOTES,
@@ -370,14 +475,18 @@ def reload_weights():
     Training produces a better model every few days. Copying the file over
     weights/hisup_ongole.pth and calling this is the whole update procedure.
     """
-    global _model
     with _lock:
-        _model = None
+        _models.clear()
         LOAD_INFO.update(loaded=False)
-    present = os.path.exists(WEIGHTS)
-    return {"reloaded": True, "weights": WEIGHTS, "present": present,
-            "mtime": os.path.getmtime(WEIGHTS) if present else None,
-            "note": "the next request loads it"}
+        for name, v in VARIANTS.items():
+            LOADS[name] = {"loaded": False, "weights": v["weights"]}
+    return {"reloaded": True,
+            "variants": {name: {"weights": v["weights"],
+                                "present": os.path.exists(v["weights"]),
+                                "mtime": (os.path.getmtime(v["weights"])
+                                          if os.path.exists(v["weights"]) else None)}
+                         for name, v in VARIANTS.items()},
+            "note": "the next request loads them"}
 
 
 # The resize factor search. The network represents buildings 30-100 px across
@@ -646,34 +755,92 @@ def _pick_imagery(aoi_geojson, imagery_id=None):
 
 
 # Models that can run over a drawn area, and what the map should call them.
+# What the platform offers, and the only wording the user ever sees.
+#
+# Two rules this list exists to hold:
+#
+#   1. No architecture or checkpoint names. A note says what the task is for
+#      and what it returns, never what it is built from. Which network does
+#      the work is ours, and naming it tells a reader nothing they can act on.
+#
+#   2. Nothing here is served by the retired five-class segmentation network.
+#      Building change and vegetation change are differenced from the
+#      land-cover classes instead, on the same grid as everything else, so
+#      the three change products and the land-cover map agree.
 AREA_TASKS = {
     "hisup":   {"label": "Building delineation", "kind": "vector",
-                "note": "individual footprints - our Ongole model"},
+                "note": "individual building footprints as separate polygons, "
+                        "not one merged mask - trained on our own city survey"},
     "roadnet": {"label": "Road extraction", "kind": "vector",
-                "note": "carriageway surface and centrelines - DINOv3 ViT-L + "
-                        "sharp decoder, trained on PARAM Rudra (F1 0.837)"},
-    "landcover": {"label": "Land cover (9 class)", "kind": "raster",
+                "note": "carriageway surface and centrelines. The detector was "
+                        "retrained on this city's own 2017 and 2026 satellite "
+                        "imagery as well as the drone survey, so it reads the "
+                        "hazier older imagery far better than before and no "
+                        "longer mistakes railway track for road."},
+    "openplot": {"label": "Open plot detection", "kind": "vector",
+                 "note": "vacant and undeveloped plots as separate polygons, each "
+                         "with its own boundary and a confidence score"},
+    "landcover": {"label": "Land-use classification", "kind": "raster",
                   "note": "bareland / rangeland / developed / road / tree / water / "
-                          "agriculture / building - DINOv3 ViT-L + UPerNet. A raster "
-                          "product: every pixel is classified and drawn as a coloured "
-                          "overlay, downloadable as a GeoTIFF with its own colour "
-                          "table. No vectors - pass vectorize:[...] to get a "
-                          "GeoPackage as well."},
-    "waterchange": {"label": "Water change (2 epochs)", "kind": "raster",
+                          "agriculture / building. A raster product: every pixel is "
+                          "classified and drawn as a coloured overlay, downloadable "
+                          "as a GeoTIFF with its own colour table. No vectors - pass "
+                          "vectorize:[...] to get a GeoPackage as well. The building "
+                          "and road classes come from two detectors trained on this "
+                          "city for those two things alone; the other six classes "
+                          "come from the general land-cover model."},
+    "waterchange": {"label": "Water change & encroachment (2 epochs)", "kind": "raster",
                     "needs": ["imagery_id", "imagery_id_b"],
                     "note": "Water gained, lost, encroached or receded between two "
-                            "dates. Both epochs go through the same land-cover model "
-                            "on one shared grid, and what REPLACED the water decides "
-                            "the verdict: built over is encroachment, bare or "
-                            "vegetated is recession. Draws as a coloured overlay; "
-                            "each finding also comes out as a polygon."},
-    "segment": {"label": "Land-use segmentation", "kind": "vector",
-                "note": "buildings / roads / water / open ground"},
-    "fusion":  {"label": "Segmentation + SAM", "kind": "vector",
-                "note": "crisper per-building outlines, slower"},
+                            "dates. Both epochs are classified on one shared grid, "
+                            "and what REPLACED the water decides the verdict: built "
+                            "over is encroachment, bare or vegetated is recession. "
+                            "Draws as a coloured overlay; each finding also comes "
+                            "out as a polygon."},
+    "buildingchange": {"label": "Building change (2 epochs)", "kind": "raster",
+                       "needs": ["imagery_id", "imagery_id_b"],
+                       "note": "New, demolished and enlarged buildings between two "
+                               "dates. Individual footprints are drawn on each date "
+                               "and matched as whole buildings, with a two-metre "
+                               "tolerance so a roof leaning a different way on the "
+                               "two passes is not read as a demolition beside a new "
+                               "build. Overlay plus a polygon for every finding."},
+    "floorchange": {
+        "label": "Building floor change (2017 → 2022)",
+        "kind": "vector",
+        "epochs": [
+            {"id": "survey_2017", "label": "2017 municipal survey",
+             "note": "floors counted on the ground by the ULB"},
+            {"id": "dsm_2022", "label": "2022 drone DSM",
+             "note": "height measured from the surface model"},
+        ],
+        "note": "Floors recorded in the 2017 municipal survey against height "
+                "measured from the 2022 drone DSM, per building, with the "
+                "survey's land use, ward and locality carried through. Reads "
+                "no imagery and takes no epoch pick: those two are the only "
+                "floor records that exist. A building is only called grown "
+                "where its 2022 height is an outlier for its own recorded "
+                "floor class - 2017 floors were counted and 2022 floors are "
+                "estimated, and with no 2017 DSM a small per-building "
+                "disagreement cannot be told apart from measurement error. "
+                "The ward table is the reliable reading; the pins are prompts "
+                "to check."},
+    "vegchange": {"label": "Vegetation change (2 epochs)", "kind": "raster",
+                  "needs": ["imagery_id", "imagery_id_b"],
+                  "note": "Green cover gained and lost between two dates - tree, "
+                          "scrub and crop counted together, so a field turning to "
+                          "scrub is not reported as a loss. Green that was built "
+                          "over is separated from green that became bare ground."},
 }
 
 area_router = APIRouter(prefix="/area", tags=["area"])
+
+# Below this, report elapsed only and no estimate. Above the largest opening
+# "started" marker any task sets (0.04, building change), and below the first
+# real reading of every task that counts windows (done/n, so 1/n on a job
+# worth estimating). Deliberately not imported from jobs.py: the rule is
+# "too early to extrapolate", not "equal to that one marker".
+ETA_MIN_PROGRESS = 0.06
 
 
 @area_router.get("/tasks")
@@ -735,7 +902,50 @@ async def area_start(payload: dict = Body(...)):
     # Both are carried on the same job row, and each task reads what it knows.
     for k in ("scales", "min_votes", "core", "lo", "work_gsd_m", "window",
               "reg_mode", "threshold", "vectorize", "min_area_m2",
-              "imagery_id_b", "min_water_m2", "min_change_m2"):
+              "imagery_id_b", "min_water_m2", "min_change_m2",
+              # building change: SAM confidence, roof-lean match tolerance,
+              # and the two tile sizes. All optional - left out, the run uses
+              # the values the model was validated with.
+              "conf", "lean_tol_m", "tile_size", "chunk_px",
+              # An explicit co-registration (dx, dy) in metres instead
+              # of the measured one, for reproducing a published run
+              # exactly. Left out, the shift is measured, which is
+              # what any real pair of scenes needs.
+              "shift_m",
+              # Buildings: cut a footprint on the boundary of the
+              # drawn area to that boundary, instead of keeping the
+              # whole building whose centre is inside it.
+              "clip_aoi",
+              # Building delineation internals, for sweeps: the
+              # smallest confident core and the model chip.
+              "core_m2", "tile_px", "overlap_px", "hisup_only",
+              # Building delineation: which checkpoint, and the resolutions to
+              # run it at. Both are for deliberate comparisons - the task
+              # picks them from the imagery on its own - but they have to
+              # survive this filter to be worth having. They did not, so a
+              # run that asked for the other checkpoint silently got the
+              # default one and looked identical, which is how a comparison
+              # quietly becomes a tautology.
+              "hisup_variant", "hisup_scales",
+              # The recall pass a change run needs: the two SAM acceptance
+              # scores and the HiSup prior threshold, plus the switches for
+              # the overlap repair and the height lookup. Every one of these
+              # was read by the task and dropped here, so a job that asked
+              # for them got the defaults and looked identical - the same
+              # way `hisup_variant` once did.
+              "bldg_thresh", "score_hi", "score_lo", "repair", "height",
+              # Roads, "neat" mode (roadneat.py): road ends, bend rounding,
+              # width snapping and how close two junction points have to be
+              # to become one. Defaults are the road package's own, so these
+              # are only for deliberate comparisons - but an option the
+              # server reads and this filter drops is the trap described
+              # above, and it is cheaper to list them than to find out.
+              "caps", "smooth_bends", "snap_widths", "junction_m",
+              # Building change: measure height on both dates, and reject
+              # detections that are not buildings. Both default ON, so these
+              # exist to turn them OFF - which is exactly the case that would
+              # fail silently if they were not listed.
+              "heights", "filter_changes"):
         if payload.get(k) not in (None, "", []):
             params[k] = payload[k]
 
@@ -755,8 +965,14 @@ async def area_start(payload: dict = Body(...)):
 def area_status(jid: str):
     """Progress for the map's progress bar, with an estimate of what is left.
 
-    The estimate is elapsed/progress, which is honest here because every
-    window costs about the same - same pixel count, same four passes.
+    The estimate is elapsed/progress, which is honest once progress reflects
+    finished work: every window costs about the same - same pixel count, same
+    four passes. It is NOT honest before then. A task may set a small opening
+    value to mean "started", and dividing elapsed by that marker produces a
+    number with no measurement in it: building change on a one-chunk AOI sat
+    at 0.04 and told the map "~41m left" for a run that took 135 s. So no
+    estimate below ETA_MIN_PROGRESS - an estimate needs two readings, and a
+    start marker is one. Elapsed still shows, which is the honest part.
     """
     import db
     row = db.get_job(jid)
@@ -767,7 +983,7 @@ def area_status(jid: str):
     started = j.get("started") or 0
     elapsed = (time.time() - started) if started else 0
     eta = None
-    if j.get("status") == "running" and 0.02 < p < 1:
+    if j.get("status") == "running" and ETA_MIN_PROGRESS <= p < 1:
         eta = max(0, round(elapsed / p - elapsed))
     stats = j.get("stats")
     if isinstance(stats, str):
@@ -775,11 +991,30 @@ def area_status(jid: str):
             stats = json.loads(stats)
         except ValueError:
             stats = None
+    # Whether a footprint from this job may be measured against the DSM.
+    #
+    # The DSM and DTM are the Ongole 2022 DRONE survey - one flight, one
+    # epoch, the flight's own footprint. The webapp measures each detection
+    # window as it arrives, and it was doing that for satellite runs too, so a
+    # 2017 or 2026 satellite footprint came back with a height read off a 2022
+    # drone surface: a different epoch, and outside the flight nothing at all.
+    # It looks measured, which is worse than being blank.
+    #
+    # The job knows its imagery even when the caller let the server choose it,
+    # so the answer is settled here rather than guessed in the browser.
+    img = db.get_imagery(j.get("imagery_id"))
+    kind = (dict(img).get("kind") if img else "") or ""
+    apply_h = variant_for(kind) != "satellite"
     return {"id": jid, "status": j.get("status"), "progress": round(p, 4),
             "percent": round(p * 100, 1), "elapsed_s": round(elapsed),
             "eta_s": eta, "message": j.get("message"),
             "buildings": ((stats or {}).get("features") or {}).get("buildings"),
-            "windows": (stats or {}).get("windows"), "stats": stats}
+            "windows": (stats or {}).get("windows"), "stats": stats,
+            "imagery_kind": kind,
+            "heights": {"apply": apply_h,
+                        "why": "" if apply_h else
+                        "Heights come from the 2022 drone survey's DSM and DTM, "
+                        "so they are only measured on drone imagery"}}
 
 
 @area_router.post("/{jid}/cancel")
@@ -852,8 +1087,22 @@ def area_result(jid: str):
     import geopandas as gpd
     import pyogrio
     feats = []
+    import shapely.ops
     for layer in pyogrio.list_layers(path)[:, 0]:
         g = gpd.read_file(path, layer=layer).to_crs(4326)
+        # Wound as GeoJSON requires before it leaves the server: exterior
+        # ring counter-clockwise, holes clockwise. Mapbox reads holes off the
+        # winding, so a polygon stored the other way round is drawn solid -
+        # a road network loses its blocks and gains wedges across them. Done
+        # here as well as on write so results already on disk draw correctly
+        # without being re-run.
+        try:
+            g["geometry"] = [
+                shapely.ops.orient(x, 1.0)
+                if x is not None and x.geom_type in ("Polygon", "MultiPolygon")
+                else x for x in g.geometry]
+        except Exception as e:                                   # noqa: BLE001
+            print("[area] ring orientation skipped: %s" % e, flush=True)
         for f in json.loads(g.to_json())["features"]:
             f["properties"] = {**(f.get("properties") or {}), "layer": str(layer)}
             feats.append(f)

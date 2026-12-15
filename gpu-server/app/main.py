@@ -42,6 +42,7 @@ import gpu
 import imagery
 import inference as seg
 import jobs
+import perf
 
 WEIGHTS = os.environ.get("WEIGHTS_PATH", str(config.WEIGHTS / "best_model.pth"))
 os.environ.setdefault("POTHOLE_WEIGHTS", str(config.WEIGHTS / "final_best.pt"))
@@ -50,6 +51,7 @@ import pothole  # noqa: E402  (reads POTHOLE_WEIGHTS at import)
 import buildings  # noqa: E402  (HiSup delineation; loads weights lazily)
 import roadnet  # noqa: E402  (DINOv3 road extraction; loads weights lazily)
 import landcover  # noqa: E402  (DINOv3 + UPerNet 9-class land cover; loads weights lazily)
+import buildings_dino  # noqa: E402  (supplies land cover's building class; loads lazily)
 import waterchange  # noqa: E402  (two-epoch water change; reuses the land-cover model)
 import height  # noqa: E402  (thin client for the DSM laptop; no local data)
 
@@ -57,6 +59,7 @@ pothole._lock = gpu.GPU_LOCK      # one GPU queue for every model
 buildings._lock = gpu.GPU_LOCK
 roadnet._lock = gpu.GPU_LOCK
 landcover._lock = gpu.GPU_LOCK
+buildings_dino._lock = gpu.GPU_LOCK
 
 
 def _road_mask_for_pothole(rgb):
@@ -77,7 +80,16 @@ app.include_router(buildings.router)
 app.include_router(buildings.area_router)
 app.include_router(roadnet.router)
 app.include_router(landcover.router)
+app.include_router(buildings_dino.router)
 app.include_router(waterchange.router)
+# Building and vegetation change, differenced from the same land-cover
+# classes. Imported here rather than at the top so a failure in it cannot
+# stop the rest of the server coming up.
+try:
+    import classchange
+    app.include_router(classchange.router)
+except Exception as _e:                                  # pragma: no cover
+    print("[startup] classchange unavailable:", _e, flush=True)
 app.include_router(height.router)
 
 print(f"[startup] device={seg.DEVICE} batch={seg.SEG_BATCH} fp16={seg.SEG_FP16} max_dim={seg.MAX_DIM} "
@@ -143,6 +155,10 @@ def r2():
 # ── lifecycle ────────────────────────────────────────────────────
 @app.on_event("startup")
 def _startup():
+    # Before the worker, so the first job of the process already has the
+    # cuDNN autotuner and the TF32 matmul path switched on rather than
+    # picking them up on whatever job happens to run second.
+    perf.tune()
     db.init()
     jobs.start_worker()
 
@@ -153,6 +169,7 @@ def _startup():
 def health():
     return {
         "status": "ok", "server": "gpu", "device": seg.DEVICE, "gpu": gpu.device_info(),
+        "perf": perf.describe(),
         "classes": seg.CLASS_NAMES, "weights": seg.LOAD_INFO, "r2": bool(R2_ACCOUNT and R2_KEY),
         "max_dim": seg.MAX_DIM,
         "capabilities": ["predict", "predict-fusion", "change-detection", "pothole",
@@ -160,7 +177,16 @@ def health():
         "landcover": {"present": os.path.exists(landcover.WEIGHTS),
                       "weights": os.path.basename(landcover.WEIGHTS),
                       "loaded": landcover.LOAD_INFO.get("loaded", False),
-                      "classes": landcover.CLASSES},
+                      "classes": landcover.CLASSES,
+                      # Two of the nine classes come from their own models.
+                      # Reported here so an operator can see at a glance
+                      # whether this host is running the full composition or
+                      # has fallen back to the base model for one of them.
+                      "specialists": landcover.specialist_status()},
+        "buildings_dino": {"present": buildings_dino.available(),
+                           "weights": os.path.basename(buildings_dino.WEIGHTS),
+                           "loaded": buildings_dino.LOAD_INFO.get("loaded", False),
+                           "classes": buildings_dino.CLASSES},
         "hisup": {"present": os.path.exists(buildings.WEIGHTS),
                   "weights": os.path.basename(buildings.WEIGHTS),
                   "loaded": buildings.LOAD_INFO.get("loaded", False)},
@@ -516,6 +542,190 @@ def result_download(jid: str):
     return FileResponse(p, filename=f"{jid}.gpkg", media_type="application/geopackage+sqlite3")
 
 
+#: Which feature class a result layer belongs to, and how to recognise it.
+#: The key column is the identifier that only that feature class carries, and
+#: the geometry test is the issued model's own: BUILDING FOOTPRINT is Polygon
+#: and ROAD NETWORK is Polyline, so the corridor polygons a road job also
+#: produces stay in the full result and out of the strict handover - a
+#: shapefile holds one geometry type, and theirs is the line.
+_DM_CLASSES = (
+    # (feature class, key column, geometry types, prepend the layer name)
+    ("Buildings", "bld_id", ("Polygon", "MultiPolygon"), True),
+    ("Road_Network", "rd_id", ("LineString", "MultiLineString"), False),
+)
+
+
+def _datamodel_frames(jid, crs=32644):
+    """A job's results sorted into the department's feature classes.
+
+    A job writes a layer per class - the four floor-change verdicts, new and
+    demolished, plain buildings, road surfaces, centrelines - because that is
+    how they are drawn. The department's model has one feature class per kind
+    of thing, so handover merges the layers that belong together and keeps the
+    class as REMARKS, which is the only free text field the model offers and
+    is where a reader will look for it. A road layer already carries a REMARKS
+    saying what it is, so nothing is prepended there.
+
+    Returns (job, {feature class: GeoDataFrame}) for whatever the job
+    produced; raises 404 when it produced nothing the model describes.
+    """
+    import geopandas as gpd
+    import pandas as pd
+    import pyogrio
+
+    import datamodel as DM
+
+    j = _done_job(jid)
+    p = os.path.join(j["result_dir"], "results.gpkg")
+    if not os.path.isfile(p):
+        raise HTTPException(404, "no vector results yet")
+
+    parts = {}
+    for info in pyogrio.list_layers(p):
+        name = info[0]
+        g = gpd.read_file(p, layer=name)
+        if not len(g):
+            continue
+        cols = {str(c).lower() for c in g.columns}
+        kinds = set(g.geom_type.dropna().unique())
+        for klass, key, geoms, label in _DM_CLASSES:
+            if key not in cols or not (kinds & set(geoms)):
+                continue
+            h = g[g.geom_type.isin(geoms)]
+            if not len(h):
+                continue
+            if h.crs is not None and crs and h.crs.to_epsg() != int(crs):
+                h = h.to_crs(int(crs))
+            c = DM.conform(h, klass)
+            if label:
+                # The class the feature was drawn under is a fact about it,
+                # and REMARKS is the model's only home for one.
+                #
+                # Appended, not prepended. REMARKS has no description in
+                # DATAMODEL.xlsx, but the delivered data says what it is for:
+                # 31,200 of the 31,207 non-empty values are ten digits
+                # beginning 1035, the ULB code - it is the property
+                # assessment number. So the number keeps the front of the
+                # field, where a reader and a parser both look for it, and
+                # our class goes after it.
+                c["REMARKS"] = [
+                    (name if not r else "%s; %s" % (r, name))[:254]
+                    for r in c["REMARKS"].fillna("")
+                ]
+            parts.setdefault(klass, []).append(c)
+            break
+    if not parts:
+        raise HTTPException(404, "this job produced nothing the data model describes")
+    out = {}
+    for klass, frames in parts.items():
+        out[klass] = gpd.GeoDataFrame(pd.concat(frames, ignore_index=True),
+                                      crs=frames[0].crs)
+    return j, out
+
+
+def _dm_readme(fh, jid, epsg, frames):
+    """What is in the handover, and what is missing from it."""
+    import datamodel as DM
+
+    fh.write("Handover for job %s, EPSG:%d\n" % (jid, epsg))
+    fh.write("Schema: GIS-DATAMODEL/DATAMODEL.xlsx\n\n")
+    for klass, out in frames.items():
+        spec = DM.SCHEMA[klass]
+        fh.write("%s.shp - %s, %s, %d features\n"
+                 % (klass, spec["feature_name"], spec["geometry"], len(out)))
+        fh.write("  source in the model: %s\n" % spec["source"])
+        fh.write("  Fields, in the issued order:\n")
+        for name, kind, size, desc in spec["fields"]:
+            fh.write("    %-11s %-7s %-6s %s\n" % (name, kind, size, desc))
+        notes = DM.validate(out, klass)
+        fh.write("  Completeness of this extract:\n")
+        fh.write("    conformant on every field\n" if not notes
+                 else "".join("    %s\n" % n for n in notes))
+        fh.write("\n")
+    if DM.BUILDINGS in frames:
+        fh.write("BLD_ID beginning 2%d or above is an identifier minted by\n"
+                 "the platform for a footprint with no matching 2017 survey\n"
+                 "record. REMARKS carries the class the feature was detected\n"
+                 "under.\n\n" % DM.MINT_BASE)
+    if DM.ROADS in frames:
+        fh.write("Road fields are taken from the nearest recorded segment of\n"
+                 "the delivered Road_Network, within %.0f m. The road surface\n"
+                 "polygons a road job also produces are in the job's own\n"
+                 "GeoPackage: the issued ROAD NETWORK geometry is Polyline, so\n"
+                 "only the centrelines are here.\n" % DM.SEG_SNAP_M)
+
+
+@app.get("/results/{jid}/datamodel.gpkg")
+def result_datamodel_gpkg(jid: str, epsg: int = Query(32644)):
+    """The job's results in the department's issued schema, nothing else."""
+    import tempfile
+
+    j, frames = _datamodel_frames(jid, epsg)
+    tmp = os.path.join(tempfile.gettempdir(), f"dm_{jid}.gpkg")
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    for klass, out in frames.items():
+        out.to_file(tmp, layer=klass, driver="GPKG")
+    return FileResponse(tmp, filename=f"{jid}_datamodel.gpkg",
+                        media_type="application/geopackage+sqlite3")
+
+
+@app.get("/results/{jid}/datamodel.zip")
+def result_datamodel_shp(jid: str, epsg: int = Query(32644)):
+    """The same, as the shapefile set the department works in.
+
+    Shapefile because that is what they sent us and what their desktop GIS
+    opens without ceremony. Every issued field name is ten characters or
+    fewer, so none of them is truncated on the way out - which is the usual
+    reason not to hand over a shapefile.
+    """
+    import shutil
+    import tempfile
+    import zipfile
+
+    j, frames = _datamodel_frames(jid, epsg)
+    work = tempfile.mkdtemp(prefix=f"dm_{jid}_")
+    try:
+        for klass, out in frames.items():
+            out.to_file(os.path.join(work, f"{klass}.shp"),
+                        driver="ESRI Shapefile", engine="pyogrio")
+        with open(os.path.join(work, "README.txt"), "w", encoding="utf-8") as fh:
+            _dm_readme(fh, jid, epsg, frames)
+        zp = os.path.join(tempfile.gettempdir(), f"dm_{jid}.zip")
+        with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
+            for f in sorted(os.listdir(work)):
+                z.write(os.path.join(work, f), f)
+        return FileResponse(zp, filename=f"{jid}_datamodel_shp.zip",
+                            media_type="application/zip")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+@app.get("/results/{jid}/datamodel/report")
+def result_datamodel_report(jid: str):
+    """How far this job's results conform, field by field. No download."""
+    import datamodel as DM
+
+    j, frames = _datamodel_frames(jid)
+    layers, ok = [], True
+    for klass, out in frames.items():
+        notes = DM.validate(out, klass)
+        ok = ok and not notes
+        layers.append({
+            "feature_class": klass,
+            "feature_name": DM.SCHEMA[klass]["feature_name"],
+            "geometry": DM.SCHEMA[klass]["geometry"],
+            "features": len(out),
+            "fields": [{"name": n, "type": t, "size": s, "description": d,
+                        "populated": int(out[n].notna().sum())}
+                       for n, t, s, d in DM.SCHEMA[klass]["fields"]],
+            "notes": notes,
+            "conformant": not notes,
+        })
+    return {"job": jid, "model": "GIS-DATAMODEL/DATAMODEL.xlsx",
+            "layers": layers, "conformant": ok}
+
+
 @app.get("/results/{jid}/{layer}.geojson")
 def result_layer(jid: str, layer: str, bbox: str = Query(None), limit: int = Query(20000), zoom: float = Query(None),
                  on_road: int = Query(None)):
@@ -539,6 +749,18 @@ def result_layer(jid: str, layer: str, bbox: str = Query(None), limit: int = Que
         geoms = shapely.simplify(geoms, 360.0 / (512 * 2 ** float(zoom)) / 2, preserve_topology=False)
     geoms = shapely.transform(geoms, lambda c: np.round(c, 7))
     gj = shapely.to_geojson(geoms)
+    # The GeoPackage stores WARD_NO and TFLOR as INTEGER, but a column with a
+    # gap in it reads back as float64, so the map and the GeoJSON download
+    # showed ward 36.0 while the handover said 36. Put them back before the
+    # JSON is written, so one value is one value everywhere.
+    import pandas as _pd
+    for _c in ("WARD_NO", "TFLOR"):
+        if _c in df.columns:
+            try:
+                df[_c] = _pd.array([None if v is None or v != v else int(v)
+                                    for v in df[_c]], dtype="Int64")
+            except (TypeError, ValueError):
+                pass
     props = df.drop(columns=df.geometry.name).to_json(orient="records", lines=True).splitlines() if len(df.columns) > 1 else ["{}"] * len(df)
     feats = ",".join('{"type":"Feature","properties":%s,"geometry":%s}' % (pr, g) for pr, g in zip(props, gj) if g)
     return Response('{"type":"FeatureCollection","features":[' + feats + ']}', media_type="application/json")
@@ -551,8 +773,28 @@ CLASS_COLORMAP = {0: (0, 0, 0, 0), 1: (239, 68, 68, 190), 2: (234, 179, 8, 210),
 # things. Colouring one with the other's table is silent — the tiles render,
 # they are simply wrong — so the table is chosen by the job's task rather than
 # being a single global.
+def _change_colormaps():
+    """Built lazily so a problem here cannot stop the server importing."""
+    out = {}
+    try:
+        import classchange as cc
+        out["vegchange"] = cc.colormap("vegetation")
+    except Exception:
+        pass
+    try:
+        # Building change has its own five classes and its own table; it no
+        # longer shares the land-cover change legend, because its classes are
+        # matched building instances rather than differenced pixel classes.
+        import bldgchange
+        out["buildingchange"] = bldgchange.COLORMAP
+    except Exception:
+        pass
+    return out
+
+
 TASK_COLORMAPS = {"landcover": landcover.COLORMAP,
-                  "waterchange": waterchange.COLORMAP}
+                  "waterchange": waterchange.COLORMAP,
+                  **_change_colormaps()}
 
 
 def _colormap_for(job):
@@ -565,10 +807,33 @@ def result_class_tile(jid: str, z: int, x: int, y: int):
     p = os.path.join(j["result_dir"], "classes.tif")
     if not os.path.isfile(p):
         raise HTTPException(404, "no class map for this job")
+
+    # Render once, then serve the bytes. A finished job's classes.tif never
+    # changes, so this is always safe, and it matters: the overlay is reached
+    # through a Cloudflare quick tunnel that Mapbox can saturate on its own,
+    # and every re-render was competing with the job polling for it. Panning
+    # back over ground already seen now costs a file read.
+    key = os.path.join(j["result_dir"], "tiles", str(z), str(x), f"{y}.png")
+    try:
+        if os.path.getmtime(key) >= os.path.getmtime(p):
+            with open(key, "rb") as fh:
+                return Response(fh.read(), media_type="image/png",
+                                headers={"Cache-Control": "public, max-age=86400"})
+    except OSError:
+        pass
+
     data = imagery.tile(p, z, x, y, colormap=_colormap_for(j))
     if data is None:
         return Response(status_code=204)
-    return Response(data, media_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
+    try:
+        os.makedirs(os.path.dirname(key), exist_ok=True)
+        tmp = key + ".part"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, key)
+    except OSError:
+        pass        # a cache that cannot be written is not a reason to fail
+    return Response(data, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/results/{jid}/classes.tif")
@@ -595,7 +860,7 @@ def result_legend(jid: str):
     """
     j = _done_job(jid)
     task = j.get("task")
-    if task == "waterchange":
+    if task in ("waterchange", "buildingchange", "vegchange"):
         import json as _json
         st = j.get("stats")
         if isinstance(st, str):
@@ -603,7 +868,13 @@ def result_legend(jid: str):
                 st = _json.loads(st)
             except ValueError:
                 st = None
-        return {"task": task, "classes": waterchange.legend(st)}
+        if task == "waterchange":
+            return {"task": task, "classes": waterchange.legend(st)}
+        if task == "buildingchange":
+            import bldgchange
+            return {"task": task, "classes": bldgchange.legend(st)}
+        import classchange as cc
+        return {"task": task, "classes": cc.legend("vegetation", st)}
     if task == "landcover":
         import json as _json
         stats = j.get("stats")
@@ -619,3 +890,66 @@ def result_legend(jid: str):
             "classes": [{"id": i, "name": n, "color": "#%02x%02x%02x" % CLASS_COLORMAP[i][:3],
                          "alpha": CLASS_COLORMAP[i][3]}
                         for i, n in sorted(seg.CLASS_NAMES.items()) if i in CLASS_COLORMAP]}
+
+
+# ── ask the survey ───────────────────────────────────────────────
+#
+# The question box in the webapp calls /ask on whichever server the app has
+# discovered, and that is this one — the model server is what the tunnel
+# publishes. The answering logic itself lives in local-server/ask.py, which
+# turns the sentence into a fixed query plan with a local Qwen model and then
+# computes every figure from the survey knowledge base, so the model cannot
+# invent a pothole count.
+#
+# It is imported from there rather than copied: two divergent copies of the
+# answering rules would be worse than a path import. If local-server is not
+# alongside this one — the GPU bundle can be deployed on its own — the route
+# says so plainly instead of pretending the survey had no answer.
+_ASK = {"mod": None, "why": "not loaded yet"}
+
+ASK_KB_DIR = os.environ.get("ASK_KB_DIR", r"D:/GEO_SERVE")
+
+
+def _ask_module():
+    if _ASK["mod"] is not None:
+        return _ASK["mod"], None
+    here = os.path.dirname(os.path.abspath(__file__))
+    cand = os.path.normpath(os.path.join(here, "..", "..", "local-server"))
+    if not os.path.isdir(cand):
+        _ASK["why"] = "local-server is not installed next to this server"
+        return None, _ASK["why"]
+    if cand not in sys.path:
+        sys.path.insert(0, cand)
+    try:
+        import ask as _m
+        _ASK["mod"] = _m
+        return _m, None
+    except Exception as e:                     # a missing dependency, usually
+        _ASK["why"] = f"{type(e).__name__}: {e}"
+        return None, _ASK["why"]
+
+
+@app.get("/ask")
+def ask_get(q: str = Query(..., min_length=2, max_length=400)):
+    """A question in English, answered from the survey's own numbers."""
+    mod, why = _ask_module()
+    if mod is None:
+        return JSONResponse({"ok": False, "answer": None, "roads": [],
+                             "error": f"the question service is unavailable — {why}"},
+                            status_code=503)
+    try:
+        return mod.run(q, ASK_KB_DIR)
+    except Exception as e:
+        print("[ask]", repr(e)[:200], flush=True)
+        return JSONResponse({"ok": False, "answer": None, "roads": [],
+                             "error": str(e)[:200]}, status_code=200)
+
+
+@app.get("/ask/health")
+def ask_health():
+    mod, why = _ask_module()
+    if mod is None:
+        return {"ok": False, "error": why, "kb_dir": ASK_KB_DIR}
+    data = mod.kb(ASK_KB_DIR)
+    return {"ok": bool(data), "model": mod.MODEL, "ollama": mod.ollama_up(),
+            "kb_dir": ASK_KB_DIR, "roads": (data or {}).get("totals", {})}

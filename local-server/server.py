@@ -26,6 +26,7 @@ import numpy as np
 import pyogrio
 import rasterio
 import shapely
+import shapely.ops
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -43,6 +44,18 @@ DATA_DIR = Path(os.environ.get("GEO_DATA_DIR", r"D:\GEO_SERVE"))
 # back "Not Found". One public address that serves both removes the race
 # instead of ordering around it.
 GPU_SERVER = os.environ.get("GPU_SERVER_URL", "http://127.0.0.1:8800").rstrip("/")
+
+# The 3D digital twin, served from this machine at /twin.
+#
+# It is 2.3 GB of baked tiles, meshes and textures, so it can never ship in
+# the Vercel bundle - the webapp embeds it from whichever serving host won
+# the registry, which is this one. Pointed at the folder by environment so
+# the other laptop can hold its copy anywhere; unset or missing, /twin
+# answers 404 and the webapp's Digital Twin page says the twin is not
+# mounted on this host rather than showing a blank frame.
+TWIN_DIR = Path(os.environ.get(
+    "TWIN_DIR",
+    r"D:\DSM\Ongole_Drone_3D_Digital_Twin-20261213T125845Z-1-001\Ongole_Drone_3D_Digital_Twin"))
 # Prefixes the model server owns outright. Deliberately not /imagery or /jobs:
 # both servers answer those from their own stores, and this one's answer is the
 # correct one for the map.
@@ -344,10 +357,28 @@ def _scan():
             # Two layers can normalise to the same name (road_centerlines and
             # road_polygons both -> "roads"). The webapp draws a fill, so the
             # polygon layer wins; otherwise the richer one does.
+            #
+            # "Richer" is a proxy for "better" and it is the wrong proxy when
+            # the two layers are a raw model dump and a checked version of the
+            # same thing. The 2026 water segmentation draws 475 polygons over
+            # 1,059 ha of Ongole; the near-infrared check confirms 112 of them
+            # over 185 ha and throws out the rest as dry ground - mostly pale
+            # rooftops and building shadow. Counting features, the wrong layer
+            # wins by 4 to 1, and the map shows water over the middle of the
+            # city.
+            #
+            # So an explicit marker in the layer name outranks the count. A
+            # file an operator published as *_confirmed or *_verified is a
+            # statement that someone checked it, and that beats volume.
             if norm in j["_sources"]:
+                checked = r"confirm|verified|validated"
+                new_chk = bool(re.search(checked, ln, re.I))
+                old_chk = bool(re.search(checked, j["_sources"][norm]["layer"], re.I))
                 new_poly = "polygon" in gtype.lower()
                 old_poly = "polygon" in j["_sources"][norm]["gtype"].lower()
-                if new_poly != old_poly:
+                if new_chk != old_chk:
+                    keep_new = new_chk
+                elif new_poly != old_poly:
                     keep_new = new_poly
                 else:
                     keep_new = nfeat > j["layers"][norm]
@@ -461,6 +492,25 @@ async def private_network(request, call_next):
     return resp
 
 
+# ── the 3D digital twin ──────────────────────────────────────────
+# Mounted rather than proxied: it is ordinary static files, and StaticFiles
+# answers range requests, which is what lets the browser stream one 0.12 m
+# LOD tile at a time out of a 2.1 GB directory instead of pulling the lot.
+#
+# Mounted only if the folder is actually here. A machine without the twin
+# should say so through /api/health, not raise at import and take the whole
+# data server down with it - the imagery and the models have nothing to do
+# with the twin.
+TWIN_OK = TWIN_DIR.is_dir() and (TWIN_DIR / "index.html").exists()
+if TWIN_OK:
+    from fastapi.staticfiles import StaticFiles
+
+    app.mount("/twin", StaticFiles(directory=str(TWIN_DIR), html=True), name="twin")
+    print("[twin] serving %s at /twin" % TWIN_DIR, flush=True)
+else:
+    print("[twin] not mounted - no index.html under %s (set TWIN_DIR)" % TWIN_DIR, flush=True)
+
+
 def _public(d):
     return {k: v for k, v in d.items() if not k.startswith("_")}
 
@@ -549,6 +599,7 @@ def health():
         "layers": sum(len(j["layers"]) for j in c["jobs"]),
         "unmapped": c["unmapped"],
         "capabilities": caps,
+        "twin": TWIN_OK,
         "gpu": (g or {}).get("gpu"),
         "models": {"url": GPU_SERVER, "online": g is not None,
                    "hisup": (g or {}).get("hisup")},
@@ -633,6 +684,10 @@ async def _proxy(request, path):
 # /waterchange/predict is the two-upload comparison on the Analysis page. Same
 # route needed for the same reason - see the two comments above.
 @app.api_route("/waterchange/{rest:path}", methods=["GET", "POST", "OPTIONS"])
+# Building and vegetation change. Same story as every prefix above: without a
+# route here the call 404s inside this process and never reaches the model
+# server, which the webapp reads as "the model does not exist".
+@app.api_route("/classchange/{rest:path}", methods=["GET", "POST", "OPTIONS"])
 async def _proxy_prefixed(request: Request, rest: str = ""):
     return await _proxy(request, request.url.path)
 
@@ -761,6 +816,22 @@ def result_layer(jid: str, layer: str, bbox: str = Query(None), limit: int = Que
     if zoom is not None and float(zoom) < 16:
         geoms = shapely.simplify(geoms, 360.0 / (512 * 2 ** float(zoom)) / 2, preserve_topology=False)
     geoms = shapely.transform(geoms, lambda c: np.round(c, 7))
+    # Wound as GeoJSON requires - exterior ring counter-clockwise, holes
+    # clockwise - before it leaves this process.
+    #
+    # Mapbox decides what is a hole from the winding, not from ring order, so
+    # a polygon stored the other way round is drawn SOLID: a road network
+    # loses its city blocks and grows filled wedges across them. The model
+    # server already orients on both its write and its serve paths; this
+    # endpoint serves saved layers straight out of their GeoPackage and did
+    # not, which is why the layer rail still showed the wedges after that fix.
+    # It has to be here rather than at write time too, because the files it
+    # reads were written by QGIS, by older runs, and by the sync from the
+    # other host.
+    try:
+        geoms = _orient(geoms)
+    except Exception as e:                                       # noqa: BLE001
+        print("[features] ring orientation skipped: %s" % e, flush=True)
     gj = shapely.to_geojson(geoms)
     if len(df.columns) > 1:
         props = df.drop(columns=df.geometry.name).to_json(orient="records", lines=True).splitlines()
@@ -770,6 +841,28 @@ def result_layer(jid: str, layer: str, bbox: str = Query(None), limit: int = Que
                      for pr, g in zip(props, gj) if g)
     return Response('{"type":"FeatureCollection","features":[' + feats + ']}',
                     media_type="application/json")
+
+
+def _orient(geoms):
+    """Counter-clockwise exteriors, clockwise holes, for an array of geometry.
+
+    shapely 2.1 does this in one vectorised call; on 2.0 there is only the
+    per-geometry version in shapely.ops, so both are handled. Non-polygons
+    pass through untouched - a centreline has no winding.
+
+    shapely.ops is imported at the top of this module on purpose. Importing
+    it here instead makes `shapely` a local name for the whole function, so
+    the getattr on the next line raises UnboundLocalError before the import
+    is ever reached - and the caller, which treats any failure as "serve it
+    unoriented", swallowed that silently.
+    """
+    fn = getattr(shapely, "orient_polygons", None)
+    if fn is not None:
+        return fn(geoms)
+    return np.array(
+        [shapely.ops.orient(g, 1.0)
+         if g is not None and g.geom_type in ("Polygon", "MultiPolygon") else g
+         for g in geoms], dtype=object)
 
 
 @app.get("/results/{jid}/download")
