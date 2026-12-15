@@ -2047,6 +2047,17 @@ def _heightchange(job, gdf, t1, t2, year_t1, year_t2):
                                     "survey, so there is no height change to "
                                     "measure" % ep1}
 
+    # Both surveys have to be able to see a storey before a storey is
+    # reported. The drone mosaic on this host is 3 m and cannot, so a pair
+    # that lands on it is refused with a pointer to the machine that holds
+    # the survey-grade pair, rather than answered from a surface that would
+    # turn its own sampling noise into floor counts.
+    by_key = {e.get("key"): e for e in H.epochs()}
+    for ep in (ep1, ep2):
+        ok, why = HC.epoch_usable(by_key.get(ep))
+        if not ok:
+            return {}, None, {"state": "epoch_unusable", "detail": why}
+
     # Which rows to measure. The three findings are always measured in full;
     # persistent buildings are what calibration needs, and are sampled when
     # measuring all of them would cost more than the finding is worth.

@@ -78,6 +78,17 @@ def check_projection(key, ix):
         ok(f"{key}: projected - {', '.join(sorted({x['crs'] for x in ix.dsm})[:3])}")
 
 
+# Storey steps to test a surface against when asking whether part of it was
+# synthesised rather than measured. 3.4 m is what the Ongole layers used; the
+# others are the usual floor heights, so a layer built elsewhere is caught too.
+STOREY_STEPS = (3.4, 3.0, 2.8)
+
+# Share of non-zero pixels landing exactly on a storey grid that marks a layer
+# as blended. A genuinely measured surface hits a grid only by coincidence and
+# scores low single digits; the 2026 Ongole nDSM scores 20.8%.
+MIXED_QUANT_SHARE = 0.10
+
+
 def check_ndsm_normalised(key, ix, np):
     """An nDSM holds height above ground. Catch one that holds elevation.
 
@@ -169,7 +180,45 @@ def check_ndsm_normalised(key, ix, np):
                  "continuous surface partly reflects the difference between "
                  "the two constructions.")
         else:
-            ok(f"{key}: continuous - values step by about {gap * 100:.1f} cm")
+            # Continuous BY THE GAP is not the same as continuous throughout.
+            #
+            # The gap test asks how finely the distinct values are spaced, and
+            # a layer that is mostly real stereo passes it easily - the 2026
+            # Ongole nDSM steps by 3 cm and reports 9,000 distinct values. It
+            # still turned out to carry the 2017 layer's synthesised storey
+            # heights across about a fifth of its built-up pixels, and the gap
+            # test cannot see that: a few thousand continuous values sit
+            # between the quantised ones and keep the median gap tiny.
+            #
+            # That blind spot had a real cost. A roof whose pixels are mostly
+            # on the storey grid reports the identical multiple on both dates,
+            # so differencing the two surfaces tied 73 of 131 unchanged
+            # buildings at exactly 0.00 m - which collapsed the calibration's
+            # noise floor to zero and made a degenerate pair look immaculate.
+            #
+            # So ask the other question too: what SHARE OF PIXELS lands
+            # exactly on a storey grid. A measured surface scores a few
+            # percent by chance; a blended one scores far more.
+            share = None
+            for step in (STOREY_STEPS or ()):
+                k = np.abs(f / step - np.round(f / step)) < 1e-4
+                hit = float(np.count_nonzero(k & (f > 0.01))
+                            / max(int(np.count_nonzero(f > 0.01)), 1))
+                if share is None or hit > share[1]:
+                    share = (step, hit)
+            if share and share[1] >= MIXED_QUANT_SHARE:
+                warn(f"{key}: continuous by step ({gap * 100:.1f} cm), but "
+                     f"{share[1] * 100:.0f}% of its non-zero pixels sit exactly "
+                     f"on a {share[0]:.1f} m grid. This layer is a BLEND of "
+                     "measured stereo and synthesised storey heights. Where the "
+                     "synthesised part covers a roof, that roof reports the same "
+                     "value on every date built the same way, so a height change "
+                     "against another such layer ties at exactly zero and the "
+                     "unchanged population can no longer measure the noise.")
+            else:
+                ok(f"{key}: continuous - values step by about {gap * 100:.1f} cm"
+                   + (f", {share[1] * 100:.0f}% on the {share[0]:.1f} m grid"
+                      if share else ""))
     else:
         warn(f"{key}: too few non-zero readings in the sample to say whether "
              "the surface is measured or quantised")

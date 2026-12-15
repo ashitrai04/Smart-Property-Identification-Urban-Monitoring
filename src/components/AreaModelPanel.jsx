@@ -274,6 +274,113 @@ function legendTitle(tasks, id) {
     return label.replace(/\s*\(2 epochs\)\s*$/, "");
 }
 
+/*
+ * The area-level height-change finding, for the two-epoch building pass.
+ *
+ * Until this existed the whole block was computed and then thrown away: the
+ * server put it in the job stats and nothing in the webapp or the report ever
+ * read it, so a run that refused to measure looked identical to a run that
+ * measured and found nothing. Both showed no height rows and said nothing.
+ *
+ * The counts are deliberately NOT shown on their own. "70 buildings grew" is
+ * not a finding without the spread of the pair that produced it - a run whose
+ * unchanged buildings scatter by 3 m supports a far weaker claim than one that
+ * scatters by 0.3 m, and the difference is invisible in the headline. So the
+ * calibration line sits directly under the counts, not behind a disclosure.
+ */
+function HeightChangeBlock({ hc }) {
+    if (!hc || hc.state === "off") return null;
+
+    // Anything that is not a measured result is a reason, and the reason is
+    // the useful thing: "the drone surface is 3 m" tells you what to do next,
+    // an empty panel does not.
+    if (hc.state !== "ok") {
+        return (
+            <p className="text-[10px]" style={{ color: "var(--text-dim)" }}>
+                <Ruler size={10} className="mr-1 inline" />
+                No height change: {hc.detail || hc.state}
+            </p>
+        );
+    }
+
+    const v = hc.verdicts || {};
+    const cal = hc.calibration || {};
+    const grew = v["vertical-growth"] || 0;
+    const shrank = v["vertical-reduction"] || 0;
+    const same = v["height-consistent"] || 0;
+    const empty = v["earlier-surface-empty"] || 0;
+
+    return (
+        <div className="space-y-1 border-t pt-2" style={{ borderColor: "var(--line)" }}>
+            <div className="flex items-center justify-between text-[11px]">
+                <span style={{ color: "var(--text-primary)" }}>
+                    <Ruler size={10} className="mr-1 inline" />
+                    Height change
+                </span>
+                {hc.growth_rate_pct != null && (
+                    <span className="mono" style={{ color: "var(--text-primary)" }}>
+                        {hc.growth_rate_pct}% grew
+                    </span>
+                )}
+            </div>
+
+            <div className="text-[10px]" style={{ color: "var(--text-dim)" }}>
+                <span className="mono">{grew}</span> taller
+                {" · "}<span className="mono">{same}</span> unchanged
+                {shrank > 0 && <>{" · "}<span className="mono">{shrank}</span> shorter</>}
+                {" "}of <span className="mono">{hc.assessed ?? 0}</span> assessed
+            </div>
+
+            {(hc.median_growth_m != null || hc.floors_added_est) && (
+                <div className="text-[10px]" style={{ color: "var(--text-dim)" }}>
+                    {hc.median_growth_m != null && (
+                        <>median growth <span className="mono">
+                            {hc.median_growth_m > 0 ? "+" : ""}{hc.median_growth_m}</span> m</>
+                    )}
+                    {hc.floors_added_est ? (
+                        <>{hc.median_growth_m != null ? " · " : ""}
+                        about <span className="mono">{hc.floors_added_est}</span> floors added</>
+                    ) : null}
+                </div>
+            )}
+
+            {empty > 0 && (
+                <div className="text-[10px]" style={{ color: "var(--text-dim)" }}>
+                    <span className="mono">{empty}</span> had no earlier surface to compare
+                </div>
+            )}
+
+            {/* The number that says how much the counts above are worth. */}
+            {cal.state && (
+                <p className="text-[10px]" style={{ color: "var(--text-mute)" }}>
+                    {cal.state === "calibrated" ? (
+                        <>Offset <span className="mono">
+                            {cal.offset_m > 0 ? "+" : ""}{cal.offset_m}</span> m removed,
+                        spread <span className="mono">{cal.spread_m ?? "?"}</span> m,
+                        flagged past <span className="mono">{cal.bar_m}</span> m,
+                        from <span className="mono">{cal.n_persistent}</span> unchanged buildings.</>
+                    ) : cal.state === "degenerate" ? (
+                        /* Not "uncalibrated" - the run had plenty of unchanged
+                           buildings. They all tied, which is a different
+                           problem and a worse one, because it looks like
+                           agreement. */
+                        <>No noise floor: {cal.note}</>
+                    ) : (
+                        <>Uncalibrated: {cal.note}</>
+                    )}
+                </p>
+            )}
+
+            {hc.quantised_epochs && (
+                <p className="text-[10px]" style={{ color: "var(--warn, #F59E0B)" }}>
+                    Floor counts differenced, not heights — {Object.entries(hc.quantised_epochs)
+                        .map(([k, m]) => `${k} only takes values ${m} m apart`).join("; ")}.
+                </p>
+            )}
+        </div>
+    );
+}
+
 export default function AreaModelPanel({ map, aoiFeatures }) {
     const [tasks, setTasks] = useState([]);
     const [task, setTask] = useState("hisup");
@@ -1845,6 +1952,9 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                                onChange={(e) => setOpacity(Number(e.target.value))}
                                className="w-full accent-[var(--accent)]" />
                     </label>
+
+                    {/* ── height change, for the two-epoch building pass ── */}
+                    <HeightChangeBlock hc={job?.stats?.height_change} />
 
                     {/* ── heights, measured as the buildings arrive ── */}
                     {!heights && heightNote && (

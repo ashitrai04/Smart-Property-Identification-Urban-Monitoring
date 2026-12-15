@@ -104,6 +104,66 @@ EMPTY_MIN_PIXELS = int(os.environ.get("HC_EMPTY_MIN_PIXELS", "60"))
 # Reported as `implausible` rather than as a 12-storey addition.
 MAX_DELTA_M = float(os.environ.get("HC_MAX_DELTA_M", "20.0"))
 
+# WHICH SURVEYS MAY DRIVE A FLOOR VERDICT
+# ---------------------------------------
+# Satellite only on this host, and for a measured reason rather than a
+# preference. The drone mosaic registered here is a 3 m surface: an Ongole
+# house is about nine pixels across on it, and a 200-footprint trial measured
+# nine of them. Differencing that against anything produces a number, and the
+# number would be noise wearing a storey count.
+#
+# The survey-grade drone DTM/DSM does exist, at the resolution this needs, on
+# the other laptop. Until it is registered here, a drone epoch is refused with
+# a pointer to where the data lives - not answered badly. Set
+# HC_FLOOR_PLATFORMS to widen this once that pair is served locally.
+FLOOR_PLATFORMS = tuple(
+    p.strip().lower()
+    for p in os.environ.get("HC_FLOOR_PLATFORMS", "satellite").split(",")
+    if p.strip())
+
+# A storey is 3 m. A surface sampled coarser than this cannot resolve one,
+# whatever platform it was flown on, so the resolution rule is kept separate
+# from the platform rule: a fine drone pair registered here later passes on
+# its own merits, and a coarse satellite one would still be refused.
+FLOOR_MAX_GSD_M = float(os.environ.get("HC_FLOOR_MAX_GSD_M", "1.0"))
+
+
+def epoch_usable(ep):
+    """-> (ok, reason) for whether an epoch may drive a floor-change verdict.
+
+    `ep` is an epoch dict as /epochs returns it. The reason is written for
+    someone who has to decide what to do about it, so it names the survey,
+    the measurement that disqualified it, and where the usable data is.
+    """
+    if not isinstance(ep, dict):
+        return False, "no description of this elevation survey"
+    key = ep.get("key") or "?"
+    label = ep.get("label") or key
+    if not ep.get("ready"):
+        return False, "%s is not ready on the height server" % label
+    plat = str(ep.get("platform") or "").strip().lower()
+    gsd = ep.get("gsd_m")
+    try:
+        gsd = float(gsd) if gsd is not None else None
+    except (TypeError, ValueError):
+        gsd = None
+    if gsd is not None and gsd > FLOOR_MAX_GSD_M:
+        extra = ""
+        if plat == "drone":
+            extra = (" The survey-grade drone DTM/DSM is on the other laptop "
+                     "at the resolution this needs; register it here to use "
+                     "it.")
+        return False, ("%s is sampled at %.2f m, too coarse to resolve a "
+                       "%.1f m storey (limit %.2f m).%s"
+                       % (label, gsd, FLOOR_M, FLOOR_MAX_GSD_M, extra))
+    if FLOOR_PLATFORMS and plat not in FLOOR_PLATFORMS:
+        return False, ("floor change is measured from %s surveys only on this "
+                       "host; %s is a %s survey."
+                       % (" or ".join(FLOOR_PLATFORMS), label, plat or "unknown")
+                       + (" The survey-grade drone DTM/DSM is on the other "
+                          "laptop." if plat == "drone" else ""))
+    return True, ""
+
 VERDICTS = {
     "vertical-growth": "measured taller on the later date by more than the pair's own noise",
     "vertical-reduction": "measured shorter on the later date by more than the pair's own noise",
@@ -163,10 +223,55 @@ def calibrate(pairs):
         }
     offset = float(statistics.median(d))
     sigma = _spread(d)
+    # Ties AT THE MEDIAN, not at zero. What collapses the MAD is a majority of
+    # the population sharing one delta, and that shared delta is not always
+    # 0.00: on the Ongole satellite pair a sub-area tied at exactly +1.05 m,
+    # a constant offset between the two surfaces rather than no difference at
+    # all. Counting zeros there reported 48 ties when 61 buildings were
+    # actually locked together, and described them as "the same height" when
+    # they were a metre apart on every roof.
+    ties = sum(1 for v in d if abs(v - offset) < 1e-6)
+
+    # A spread of exactly zero is not two surfaces agreeing perfectly; it is a
+    # tied population. Both of these nDSMs were partly synthesised from a
+    # storey count at the same 3.4 m per floor - the 2017 layer entirely, the
+    # 2026 layer for about a fifth of its built-up pixels - so a roof whose
+    # pixels are mostly on that grid reports the identical multiple of 3.4 on
+    # both dates and differences to exactly 0.00. Measured on this scene, 73
+    # of 131 usable pairs tied that way, which puts the median AND the median
+    # absolute deviation at zero.
+    #
+    # Reported as "calibrated, spread 0.00 m" that reads as an immaculate pair
+    # and sets the tightest possible bar, when the truth is the opposite: the
+    # unchanged population cannot measure the noise here, because it shares a
+    # quantisation grid with the thing being measured. Say so, and fall back
+    # to the absolute floor rather than inventing a bar from a degenerate
+    # statistic.
+    if sigma is not None and sigma < 1e-6:
+        return {
+            "state": "degenerate",
+            "n_persistent": len(d),
+            "tied_pairs": ties,
+            "offset_m": round(offset, 2),
+            "spread_m": None,
+            "bar_m": round(MIN_DELTA_M, 2),
+            "note": ("%d of the %d unchanged buildings differ by exactly the "
+                     "same amount (%+.2f m) on the two dates, so the scatter "
+                     "of the unchanged population is zero and cannot set a "
+                     "noise floor. That is a property of the surfaces, not of "
+                     "the city: both were partly built from a storey count at "
+                     "the same step, so a roof lands on the identical value "
+                     "twice. The bar falls back to %.2f m, and anything "
+                     "flagged here should be read as a floor count differenced "
+                     "rather than a height measured."
+                     % (ties, len(d), offset, MIN_DELTA_M)),
+        }
+
     bar = max(MIN_DELTA_M, K_SIGMA * sigma) if sigma is not None else MIN_DELTA_M
     return {
         "state": "calibrated",
         "n_persistent": len(d),
+        "tied_pairs": ties,
         "offset_m": round(offset, 2),
         "spread_m": round(sigma, 2) if sigma is not None else None,
         "bar_m": round(bar, 2),
