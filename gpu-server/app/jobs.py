@@ -674,7 +674,8 @@ def _measure_heights(geoms, crs, want=True, epoch=None):
         return None
 
 
-def _run_hisup(job, img, out_dir):
+def _run_hisup(job, img, out_dir, *, params_override=None,
+               progress_span=None, collect=None):
     """Delineate buildings over an area of a registered orthomosaic.
 
     The same four-resolution pipeline as /hisup/predict, but reading windows
@@ -691,7 +692,17 @@ def _run_hisup(job, img, out_dir):
     import datamodel as DM
     import floorchange as FC
 
-    params = job.get("params") or {}
+    # Building change calls this once per epoch, so the layer it differences
+    # is the same layer the map draws rather than a second extractor that
+    # drifts from it. `params_override` carries that epoch's parameters,
+    # `progress_span` maps this run's 0..1 onto a slice of the parent job's
+    # bar, and `collect` receives the finished footprints.
+    params = (job.get("params") or {}) if params_override is None else params_override
+    _plo, _phi = progress_span or (0.0, 1.0)
+
+    def _prog(v):
+        v = max(0.0, min(1.0, float(v)))
+        _progress(job["id"], _plo + v * (_phi - _plo))
     # Which checkpoint reads this imagery. The drone fine-tune for drone, the
     # 2017/2026 satellite fine-tune for satellite - the one the change
     # detection runs on, which is the only one of the two that has ever seen
@@ -812,6 +823,7 @@ def _run_hisup(job, img, out_dir):
         T = src.transform * Affine.scale(scale)
         gsd = abs(T.a)
 
+        out_crs = src.crs
         aoi = _aoi_in_crs(params.get("aoi"), src.crs)
         if aoi is not None and aoi.is_empty:
             raise ValueError("the drawn area is empty")
@@ -834,7 +846,9 @@ def _run_hisup(job, img, out_dir):
         unrecorded = 0      # footprints with no surveyed record under them
         measured = 0        # footprints the DSM machine returned a height for
         n, done = len(cells), 0
-        db.update_job(job["id"], stats={"windows": n, "gsd": gsd, "scales": scales})
+        if progress_span is None:
+            db.update_job(job["id"],
+                          stats={"windows": n, "gsd": gsd, "scales": scales})
 
         for (x, y, w, h) in cells:
             if _cancelled(job["id"]):
@@ -843,7 +857,7 @@ def _run_hisup(job, img, out_dir):
             rgb, valid = _read_rgb(src, src_win, w, h)
             done += 1
             if valid.mean() < 0.02:
-                _progress(job["id"], done / n)
+                _prog(done / n)
                 continue
 
             def _one():
@@ -910,7 +924,7 @@ def _run_hisup(job, img, out_dir):
 
             raw = _on_gpu(job["id"], _one)
             if not raw:
-                _progress(job["id"], done / n)
+                _prog(done / n)
                 continue
 
             # Keep the detector's own outline as well as the regularized one.
@@ -1069,9 +1083,11 @@ def _run_hisup(job, img, out_dir):
                     if pr.get("record_match") == DM.UNRECORDED:
                         unrecorded += 1
                 sink.add("buildings", geoms, props)
+                if collect is not None:
+                    collect.extend(geoms)
                 _emit_live(out_dir, geoms, raws, src.crs, done, props)
                 total += len(geoms)
-            _progress(job["id"], done / n)
+            _prog(done / n)
 
     stats = {"features": {"buildings": total}, "windows": n, "gsd": gsd,
              "scales": scales, "min_votes": min_votes, "regularized": want_reg,
@@ -1146,7 +1162,7 @@ def _run_hisup(job, img, out_dir):
                      "against a survey of another date deliberately."
                      % (img.get("kind") or "this", _epoch_year(img) or "this date")),
         }
-    return {"layers": sink.counts, "stats": stats}
+    return {"layers": sink.counts, "stats": stats, "crs": out_crs}
 
 
 # ── task: roadnet (DINOv3 road extraction over an area) ──────────
@@ -2260,6 +2276,207 @@ def _heightchange(job, gdf, t1, t2, year_t1, year_t2):
     return per_row, calib, meta
 
 
+# ── building change, differenced from the delineation itself ───────
+#
+# The raster path (bldgchange.detect_change) warps the earlier epoch onto the
+# later one's pixel grid, CLAHE-stretches it, shifts it by a correlation peak
+# that is flat to about two pixels, and only then shows it to the model. It
+# then merges the two polygon sets with a single duplicate test at IoU 0.35
+# and skips the regulariser entirely. That is why the same weights that
+# delineate cleanly produce ragged outlines and open plots here: by the time
+# the model sees 2017 it is looking at a resampled, contrast-stretched copy of
+# 2017 on 2026's grid, which is not the picture the delineation pass reads.
+#
+# This path does the comparison where the good result already lives. Each
+# epoch is delineated by _run_hisup - its own raster, its own grid, its own
+# regulariser, its own seam repair and size floor - and the two finished
+# layers are differenced as geometry. Nothing is resampled across epochs, and
+# a co-registration error is corrected once, on the footprints, as a median
+# translation in metres.
+# The recall pass's settings.
+#
+# `conf` - SAM 3.1's own confidence - is the one that matters, and that is not
+# obvious from the code around it. The acceptance scores and the HiSup prior
+# only choose among the masks SAM proposes, so dropping them alone changes
+# nothing: measured on a 2017 tile, 0.28/0.20/0.25 and 0.18/0.10/0.12 both
+# returned exactly 5 footprints. Lowering `conf` is what makes SAM propose
+# more at all - the same tile gives 5 at the default 0.18, 10 at 0.08 and 15
+# at 0.03. So all four come down together, and both size floors come off.
+#
+# This output is never published. It exists only to answer "was anything
+# standing here", so over-detection is the point: the fragments and shadows
+# it returns are exactly what stops a footprint the ordinary pass missed from
+# being reported as a building that appeared.
+RECALL_PARAMS = {
+    "conf": 0.05,
+    "score_hi": 0.12, "score_lo": 0.06, "bldg_thresh": 0.08,
+    "min_area_m2": 0, "min_width_m": 0,
+    # No heights and no survey attribution on a pass whose output is thrown
+    # away after the veto: both cost a lookup per footprint.
+    "height": False,
+}
+
+LABEL_TO_TYPE = {
+    "new": "NEW_CONSTRUCTION", "demolished": "DEMOLISHED",
+    "expanded": "EXPANDED", "reduced": "REDUCED",
+    "redeveloped": "REDEVELOPED", "unchanged": "PERSISTENT",
+}
+
+
+def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
+    """Delineate both epochs the way the map does, then difference them."""
+    import geopandas as gpd
+    import changehisup as CH
+    from shapely.ops import transform as _shp_transform
+
+    started = time.time()
+    # The delineation parameters, minus everything that belongs to the change
+    # job rather than to a single epoch. Each epoch then resolves its own
+    # checkpoint, its own working resolution and its own height survey from
+    # its own imagery, which is the entire point of not resampling.
+    base = {k: v for k, v in (params or {}).items()
+            if k not in ("imagery_id_b", "method", "heights", "filter_changes",
+                         "vectorize", "conf", "lean_tol_m", "tile_size",
+                         "chunk_px", "shift_m", "gpkg_t2", "min_area_m2")}
+
+    geoms_a, geoms_b = [], []
+    d1, d2 = out_dir / "epoch_t1", out_dir / "epoch_t2"
+    d1.mkdir(parents=True, exist_ok=True)
+    d2.mkdir(parents=True, exist_ok=True)
+
+    print("[bldgchange] delineating T1 (%s)" % t1["name"], flush=True)
+    r1 = _run_hisup(job, t1, d1, params_override=dict(base),
+                    progress_span=(0.05, 0.48), collect=geoms_a)
+    if r1 is None:
+        return None
+    print("[bldgchange] delineating T2 (%s)" % t2["name"], flush=True)
+    r2 = _run_hisup(job, t2, d2, params_override=dict(base),
+                    progress_span=(0.48, 0.90), collect=geoms_b)
+    if r2 is None:
+        return None
+
+    crs_a, crs_b = r1.get("crs"), r2.get("crs")
+    if crs_a is not None and crs_b is not None and crs_a != crs_b:
+        # Both epochs are Ongole UTM 44N in practice, so this is a guard
+        # rather than a routine step - but a reprojected comparison that
+        # silently compared two different frames would read as change
+        # everywhere, which is the worst way for it to fail.
+        import pyproj
+        tf = pyproj.Transformer.from_crs(crs_a, crs_b, always_xy=True).transform
+        geoms_a = [_shp_transform(tf, g) for g in geoms_a]
+        print("[bldgchange] reprojected T1 %s -> %s" % (crs_a, crs_b), flush=True)
+
+    # The recall pass, and why a change run needs one.
+    #
+    # Differencing two delineations inherits the recall of the weaker one.
+    # Measured on this AOI: the 2017 pass returns 81 footprints and the 2026
+    # pass 157, and every 2017 building the earlier pass missed is reported
+    # as a building that appeared - 50 "new" against a raster run's 38, with
+    # the gap being roughly the 13 the earlier pass did not find.
+    #
+    # So each epoch is read a second time, deliberately over-eager: the
+    # thresholds are dropped and the size floor removed, which returns
+    # fragments and shadows as well as buildings. That output is far too
+    # noisy to publish, but it answers the only question being asked of it -
+    # "is there anything at all standing here" - and `veto` uses it to hold
+    # back a finding the other epoch contradicts. A demolition and a missed
+    # detection are the same absence; this is what tells them apart.
+    recall = params.get("recall", "t1")
+    recall = "t1" if recall is True else ("" if recall in (False, None) else str(recall))
+    present_a = present_b = None
+    if recall in ("t1", "both") and geoms_b:
+        pa = []
+        rc = dict(base)
+        rc.update(RECALL_PARAMS)
+        rt1 = out_dir / "recall_t1"
+        rt1.mkdir(parents=True, exist_ok=True)
+        print("[bldgchange] recall pass over T1", flush=True)
+        if _run_hisup(job, t1, rt1, params_override=rc,
+                      progress_span=(0.90, 0.95), collect=pa) is None:
+            return None
+        if crs_a is not None and crs_b is not None and crs_a != crs_b:
+            pa = [_shp_transform(tf, g) for g in pa]
+        present_a = pa
+        print("[bldgchange] recall T1 found %d" % len(pa), flush=True)
+    if recall == "both" and geoms_a:
+        pb = []
+        rc = dict(base)
+        rc.update(RECALL_PARAMS)
+        rt2 = out_dir / "recall_t2"
+        rt2.mkdir(parents=True, exist_ok=True)
+        print("[bldgchange] recall pass over T2", flush=True)
+        if _run_hisup(job, t2, rt2, params_override=rc,
+                      progress_span=(0.95, 0.97), collect=pb) is None:
+            return None
+        present_b = pb
+        print("[bldgchange] recall T2 found %d" % len(pb), flush=True)
+
+    print("[bldgchange] differencing %d footprints (T1) against %d (T2)"
+          % (len(geoms_a), len(geoms_b)), flush=True)
+    aoi_b = _aoi_in_crs(params.get("aoi"), crs_b)
+    out = CH.detect(geoms_a, geoms_b, clip=aoi_b,
+                    present_a=present_a, present_b=present_b)
+    _progress(job["id"], 0.98)
+
+    epoch = "%s → %s" % (_epoch_year(t1) or t1["name"],
+                              _epoch_year(t2) or t2["name"])
+    rows = []
+    for r in out["records"]:
+        rows.append({
+            "geometry": r["geometry"],
+            "change_type": LABEL_TO_TYPE.get(r["change"], "PERSISTENT"),
+            "area_sqm": float(r.get("area_m2") or 0.0),
+            "match_score": float(r.get("match_score") or 0.0),
+            # The vegetation check belongs to the raster path, which reads the
+            # later scene's near-infrared band. Left absent rather than zero:
+            # a zero NDVI is a claim about the ground, and this path makes no
+            # such claim.
+            "ndvi_t2": None,
+            "epoch": epoch,
+            "source": "delineation",
+            "area_t1_m2": round(float(r.get("area_t1_m2") or 0.0), 2),
+            "area_t2_m2": round(float(r.get("area_t2_m2") or 0.0), 2),
+            "delta_m2": round(float(r.get("delta_m2") or 0.0), 2),
+            "n_t1": int(r.get("n_t1") or 0),
+            "n_t2": int(r.get("n_t2") or 0),
+        })
+    gdf = gpd.GeoDataFrame(rows, geometry="geometry", crs=crs_b) if rows else \
+        gpd.GeoDataFrame({"geometry": [], "change_type": [], "area_sqm": [],
+                          "match_score": [], "ndvi_t2": [], "epoch": [],
+                          "source": []}, geometry="geometry", crs=crs_b)
+
+    if post_filter is not None and len(gdf):
+        gdf = post_filter(gdf)
+    gdf = gdf.reset_index(drop=True)
+
+    counts = {k: 0 for k in ("PERSISTENT", "EXPANDED", "DEMOLISHED",
+                             "NEW_CONSTRUCTION", "REDUCED", "REDEVELOPED")}
+    for t in (gdf["change_type"] if len(gdf) else []):
+        counts[str(t)] = counts.get(str(t), 0) + 1
+
+    st = out["stats"]
+    dx, dy = st.get("shift_m", [0.0, 0.0])
+    return {
+        "changes": gdf, "crs": crs_b,
+        "px_m": float((r2.get("stats") or {}).get("gsd") or 0.0),
+        "chunks": int((r2.get("stats") or {}).get("windows") or 0),
+        "t1": geoms_a, "t2": geoms_b,
+        "shift_dx_m": dx, "shift_dy_m": dy,
+        "has_nir_t2": False,
+        "counts": counts,
+        "elapsed_s": round(time.time() - started, 1),
+        "date_t2": t2.get("captured"),
+        "applied": "delineation_vector",
+        "vector_stats": st,
+        "epoch_delineation": {
+            "t1": {"buildings": len(geoms_a),
+                   "stats": (r1.get("stats") or {})},
+            "t2": {"buildings": len(geoms_b),
+                   "stats": (r2.get("stats") or {})},
+        },
+    }
+
+
 def _run_buildingchange(job, img, out_dir):
     """Instance-matched building change across two epochs.
 
@@ -2374,17 +2591,29 @@ def _run_buildingchange(job, img, out_dir):
             hc["stats"] = meta
         return kept
 
-    res = BC.detect_change(
-        t1["cog_path"], t2["cog_path"], out_dir,
-        aoi_bounds=aoi.bounds, clip_geom=aoi,
-        conf=params.get("conf"), lean_tol_m=params.get("lean_tol_m"),
-        tile_size=params.get("tile_size"), chunk_px=params.get("chunk_px"),
-        gpkg_t2=params.get("gpkg_t2"), shift_m=params.get("shift_m"),
-        post_filter=_post,
-        progress=lambda p: _progress(job["id"], p),
-        cancelled=lambda: _cancelled(job["id"]))
-    if res is None:
-        return None                      # cancelled mid-run
+    # Which comparison. "vector" differences the delineation each epoch gets
+    # on its own and is the default, because it is the same pass - same
+    # regulariser, same seam repair, same size floor - that produces the
+    # footprints the map draws. "raster" is the original suite path, kept so
+    # a published run can be reproduced exactly.
+    method = str(params.get("method") or "vector").strip().lower()
+    if method in ("vector", "delineation"):
+        res = _change_vector(job, t1, t2, params, out_dir, post_filter=_post)
+        if res is None:
+            return None
+    else:
+        res = BC.detect_change(
+            t1["cog_path"], t2["cog_path"], out_dir,
+            aoi_bounds=aoi.bounds, clip_geom=aoi,
+            conf=params.get("conf"), lean_tol_m=params.get("lean_tol_m"),
+            tile_size=params.get("tile_size"),
+            chunk_px=params.get("chunk_px"),
+            gpkg_t2=params.get("gpkg_t2"), shift_m=params.get("shift_m"),
+            post_filter=_post,
+            progress=lambda p: _progress(job["id"], p),
+            cancelled=lambda: _cancelled(job["id"]))
+        if res is None:
+            return None                  # cancelled mid-run
 
     import datamodel as DM
 
@@ -2407,11 +2636,14 @@ def _run_buildingchange(job, img, out_dir):
     # it is also by far the largest layer, and it is what makes a download
     # of a whole block slow.
     want = params.get("vectorize")
-    names = (["new", "demolished", "expanded"] if want is None
+    names = (["new", "demolished", "expanded", "reduced", "redeveloped"]
+             if want is None
              else [] if want in (False, 0, "none", []) else [str(n) for n in want])
     for name in names:
         ctype = {"new": "NEW_CONSTRUCTION", "demolished": "DEMOLISHED",
-                 "expanded": "EXPANDED", "persistent": "PERSISTENT"}.get(name)
+                 "expanded": "EXPANDED", "persistent": "PERSISTENT",
+                 "reduced": "REDUCED",
+                 "redeveloped": "REDEVELOPED"}.get(name)
         if ctype is None or not len(gdf):
             continue
         sub = gdf[gdf["change_type"] == ctype]
@@ -2483,6 +2715,8 @@ def _run_buildingchange(job, img, out_dir):
         "buildings_t2": int(len(res["t2"])),
         "new": c["NEW_CONSTRUCTION"], "demolished": c["DEMOLISHED"],
         "expanded": c["EXPANDED"], "persistent": c["PERSISTENT"],
+        "reduced": c.get("REDUCED", 0),
+        "redeveloped": c.get("REDEVELOPED", 0),
         "area_new_m2": round(float(gdf[gdf.change_type == "NEW_CONSTRUCTION"].area_sqm.sum()) if len(gdf) else 0.0, 1),
         "area_demolished_m2": round(float(gdf[gdf.change_type == "DEMOLISHED"].area_sqm.sum()) if len(gdf) else 0.0, 1),
         "coreg_shift_m": [res["shift_dx_m"], res["shift_dy_m"]],
@@ -2490,9 +2724,24 @@ def _run_buildingchange(job, img, out_dir):
         "height_change": hc_stats,
         "rejected": hc["filter"],
         "min_area_m2": min_area,
-        "applied": "change_detection_suite",
+        "applied": res.get("applied", "change_detection_suite"),
+        "method": method,
         "elapsed_s": res["elapsed_s"],
     }
+    if res.get("epoch_delineation"):
+        stats["epoch_delineation"] = res["epoch_delineation"]
+        stats["method_note"] = (
+            "Each date was delineated on its own raster, at its own "
+            "resolution, by the same pass that produces the footprints on "
+            "the map - then the two finished layers were differenced as "
+            "geometry. Nothing was resampled from one date onto the other's "
+            "pixel grid, and the only cross-epoch correction is a median "
+            "translation of %s m applied to the earlier footprints."
+            % res.get("vector_stats", {}).get("shift_m"))
+    if res.get("vector_stats"):
+        stats["vector"] = res["vector_stats"]
+        if res["vector_stats"].get("held_back"):
+            stats["held_back"] = res["vector_stats"]["held_back"]
     return {"layers": sink.counts, "stats": stats}
 
 

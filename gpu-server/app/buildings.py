@@ -1029,7 +1029,17 @@ async def area_start(payload: dict = Body(...)):
               # detections that are not buildings. Both default ON, so these
               # exist to turn them OFF - which is exactly the case that would
               # fail silently if they were not listed.
-              "heights", "filter_changes"):
+              "heights", "filter_changes",
+              # Building change: which comparison to run. "vector" (the
+              # default) differences the delineation each epoch gets on its
+              # own; "raster" is the original suite path, kept so a published
+              # run can be reproduced exactly.
+              "method",
+              # Building change, vector mode: the over-eager second read that
+              # tells a missed detection from a real absence. "t1" (default)
+              # guards new builds, "both" also guards demolitions at the cost
+              # of another pass, false turns it off.
+              "recall"):
         if payload.get(k) not in (None, "", []):
             params[k] = payload[k]
 

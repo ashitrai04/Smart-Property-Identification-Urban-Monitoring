@@ -51,12 +51,20 @@ CLASSES = {
     2: ("expanded", "Footprint grew", "the building stood on both dates and grew by more than a third", "#FF9100", 210),
     3: ("demolished", "Demolished", "a building stood on the earlier date and has gone", "#FF1744", 220),
     4: ("new", "New building", "no building on the earlier date, a building now", "#00E676", 220),
+    # The two classes the vector comparison can tell apart and a per-pixel
+    # one cannot. A plot that was re-drawn between the dates - three roofs in
+    # 2017 coming back as one in 2026 - is one finding about one plot, not a
+    # demolition next to a new build.
+    5: ("reduced", "Footprint shrank", "the building stood on both dates and lost more than a third", "#FFD600", 210),
+    6: ("redeveloped", "Plot redeveloped", "buildings stood on both dates but the plot was re-divided", "#D500F9", 215),
 }
 # Alpha matches export_raster_mask's embedded table, so the map overlay and a
 # QGIS open of the same file look the same.
 COLORMAP = {0: (0, 0, 0, 0), 1: (41, 121, 255, 160), 2: (255, 145, 0, 210),
-            3: (255, 23, 68, 220), 4: (0, 230, 118, 220)}
-TYPE_TO_ID = {"PERSISTENT": 1, "EXPANDED": 2, "DEMOLISHED": 3, "NEW_CONSTRUCTION": 4}
+            3: (255, 23, 68, 220), 4: (0, 230, 118, 220),
+            5: (255, 214, 0, 210), 6: (213, 0, 249, 215)}
+TYPE_TO_ID = {"PERSISTENT": 1, "EXPANDED": 2, "DEMOLISHED": 3,
+              "NEW_CONSTRUCTION": 4, "REDUCED": 5, "REDEVELOPED": 6}
 ID_TO_TYPE = {v: k for k, v in TYPE_TO_ID.items()}
 
 
