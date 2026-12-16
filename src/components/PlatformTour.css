@@ -41,6 +41,13 @@
 /* ── Running overlay ── */
 .tour-overlay { position: fixed; inset: 0; z-index: 9998; pointer-events: none; }
 .tour-backdrop { position: absolute; inset: 0; background: rgba(4, 8, 15, 0.3); transition: background .5s ease; }
+/* Focus without dimming: the map keeps full brightness while the edge still
+   says where to look. Used on the model steps, where the thing being shown
+   IS the map and dropping 42% of its light over the result defeats the
+   point of having run the model. */
+.tour-spotlight--nodim {
+  box-shadow: 0 0 0 1.5px var(--signal), 0 0 22px 2px var(--signal-glow) !important;
+}
 .tour-spotlight {
   position: absolute; border-radius: var(--r-md); pointer-events: none;
   box-shadow: 0 0 0 9999px rgba(4, 8, 15, 0.42), 0 0 0 1.5px var(--signal), 0 0 22px 2px var(--signal-glow);
@@ -60,8 +67,11 @@
   animation: tour-ripple .6s ease-out forwards; }
 
 /* ── Caption ── */
+/* 410px was wider than the left rail it now parks over on the Mapping page,
+   so the card spilled across the map it is meant to leave visible. 340px sits
+   inside the rail on a 1280px screen and still holds four stat chips. */
 .tour-tooltip {
-  position: absolute; width: 410px; max-width: calc(100vw - 32px); pointer-events: auto;
+  position: absolute; width: 340px; max-width: calc(100vw - 32px); pointer-events: auto;
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg);
   padding: 14px 16px 12px; overflow: hidden; box-shadow: var(--sh-lg); color: var(--text);
 }
@@ -105,7 +115,24 @@
 @keyframes tour-spin { to { transform: rotate(360deg); } }
 
 /* ── "AI for Roads" walkthrough: cinematic cards, stat chips, story markers ── */
-.rh-backdrop { background: radial-gradient(ellipse at 50% 30%, rgba(13, 148, 136, 0.18), rgba(4, 8, 15, 0.92) 60%) !important; backdrop-filter: blur(6px); }
+/* The hero sits over the running drone feed, and the point of putting it
+   there is that the footage shows through. At 0.92 the feed was a dark
+   rumour behind the text; 0.62 at the edge keeps the headline readable while
+   the video stays visibly alive underneath. The blur comes down with it -
+   6px smeared the frame into a texture. */
+/* Darkest behind the words, clearest at the edges — the opposite way round
+   from before, where the veil was lightest exactly where the headline sits
+   and the gradient type washed out over a bright map tile. The margins stay
+   open enough that the drone feed is visibly running underneath. */
+.rh-backdrop { background: radial-gradient(ellipse 70% 55% at 50% 42%, rgba(4, 8, 15, 0.88) 0%, rgba(4, 8, 15, 0.74) 45%, rgba(4, 8, 15, 0.42) 100%) !important; backdrop-filter: blur(2px); }
+/* A readable shadow behind the words, so lowering the veil does not cost
+   legibility over a bright frame. */
+/* Contrast from the type, not from more veil — so the footage stays visible.
+   A tight shadow plus a wide halo keeps the gradient headline legible over a
+   bright map tile without darkening the frame behind it. */
+.rh-stage h1, .rh-stage h2, .rh-stage p, .rh-stage .rh-kicker {
+  text-shadow: 0 1px 3px rgba(4, 8, 15, 0.95), 0 2px 10px rgba(4, 8, 15, 0.9), 0 4px 34px rgba(4, 8, 15, 0.8);
+}
 .rh-stage { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
   padding: 40px 32px 90px; pointer-events: auto; color: var(--text); }
 .rh-controls { position: absolute; bottom: 26px; left: 50%; transform: translateX(-50%); width: min(560px, calc(100vw - 32px));
@@ -113,7 +140,7 @@
   background: rgba(19, 28, 43, 0.85); border: 1px solid var(--line); border-radius: var(--r-lg); }
 .rh-kicker { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; letter-spacing: .22em; text-transform: uppercase; color: var(--signal); margin-bottom: 14px; text-align: center; }
 .rh-title { font-size: clamp(34px, 5.4vw, 64px); line-height: 1.04; font-weight: 700; text-align: center; letter-spacing: -0.02em; margin: 0; }
-.rh-title span { background: linear-gradient(90deg, #2DD4BF, #F5A524); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.rh-title span { color: #4FE3CE; }
 .rh-h2 { font-size: clamp(24px, 3.2vw, 38px); font-weight: 700; text-align: center; margin: 0 0 26px; letter-spacing: -0.01em; }
 .rh-sub { max-width: 760px; margin: 18px auto 0; text-align: center; font-size: 17px; line-height: 1.55; color: var(--text-dim, #A8B3C4); }
 .rh-intro { display: flex; flex-direction: column; align-items: center; }
@@ -158,7 +185,7 @@
 .rh-nums { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
 .rh-num { padding: 20px 16px; border-radius: 14px; text-align: center; background: rgba(19, 28, 43, .88); border: 1px solid var(--line); }
 .rh-num-v { font-size: clamp(30px, 3.6vw, 46px); font-weight: 750; font-variant-numeric: tabular-nums;
-  background: linear-gradient(180deg, #FFFFFF, #2DD4BF); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  color: #E6FFFA; }
 .rh-num-l { font-size: 12.5px; color: var(--text-dim, #A8B3C4); margin-top: 4px; }
 .rh-out { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
 .rh-out-item { display: flex; flex-direction: column; gap: 3px; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line);
@@ -166,7 +193,9 @@
 .rh-out-item b { font-size: 14px; }
 .rh-out-item span { font-size: 12.5px; color: var(--text-dim, #A8B3C4); }
 
-.rh-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; margin: 2px 0 10px; }
+/* auto-fit, not a fixed four: in a 340px card four chips of "4.09 ha" fit,
+   but a longer label wraps to two rows instead of overflowing. */
+.rh-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(70px, 1fr)); gap: 5px; margin: 2px 0 10px; }
 .rh-stat { display: flex; flex-direction: column; padding: 6px 7px; border-radius: 7px; background: var(--surface-2, #1A2436); border: 1px solid var(--line); min-width: 0; }
 .rh-stat b { font-size: 15px; font-weight: 700; color: var(--signal); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .rh-stat span { font-size: 9.5px; line-height: 1.25; color: var(--text-mute, #8391A7); }

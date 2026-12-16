@@ -5,7 +5,23 @@ import { gpuOnlyFetch, useGpuStatus } from "../lib/modelApi";
 import { Button, Card, Pill, SectionHeader, Spinner } from "./ui";
 
 /*
- * Land-use / land-cover classification — DINOv3 ViT-L/16 + UPerNet, 9 classes.
+ * Land-use / land-cover classification — nine classes over the whole frame.
+ *
+ * Seven of the nine come from the general land-cover model. Building and
+ * road come from two detectors trained on this city for those two things
+ * alone, substituted into the same nine-way answer before the argmax, so
+ * the map is still one classification and every class still sums with the
+ * rest. The server does the substituting; this panel never sees it, and
+ * the legend notes say which class came from where.
+ *
+ * The "building IoU 0.77" badge still refers to the land-cover model's own
+ * number against hand-drawn polygons, and is left alone deliberately:
+ * re-measured on that kind of label set the substitution came out level
+ * (0.5866 against 0.5862 on the densest 1 km² of the 2026 hand-drawn set),
+ * trading a little precision for recall. It gains on the building team's
+ * held-out cells and is level here, so the badge is not overstating
+ * anything — but do not raise it without a label set drawn by someone with
+ * no connection to either model.
  *
  * A different question from the other two models on this page. Building
  * Delineation answers "where does each building end"; AI Segmentation answers
@@ -236,7 +252,7 @@ export default function LandCoverPanel() {
         <Card>
             <SectionHeader
                 title="Land-use classification"
-                sub="Nine land-cover classes over the whole frame — DINOv3 ViT-L/16 + UPerNet"
+                sub="Nine land-cover classes over the whole frame, with the area of each"
                 right={
                     <div className="flex items-center gap-1.5">
                         <Pill tone={gpu.ok ? "ok" : "warn"}>{gpu.ok ? "GPU online" : "GPU offline"}</Pill>

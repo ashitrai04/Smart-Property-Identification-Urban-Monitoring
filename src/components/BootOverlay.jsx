@@ -5,8 +5,8 @@ import { motion } from "framer-motion";
 const BOOT_LINES = [
     ["Mapbox GL renderer", "OK"],
     ["District vector store · 5 districts", "OK"],
-    ["SegFormer-B5 land-use segmentation", "ARMED"],
-    ["SAM2 building-footprint refinement", "ARMED"],
+    ["Land-use classification", "ARMED"],
+    ["Building-footprint delineation", "ARMED"],
     ["Change detection · building / vegetation", "READY"],
     ["AOI analytics engine", "READY"],
     ["Activity log · Supabase", "LINKED"],

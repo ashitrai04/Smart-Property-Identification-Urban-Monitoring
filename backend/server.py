@@ -455,7 +455,14 @@ def gpu_server():
                           aws_access_key_id=os.environ.get("R2_ACCESS_KEY_ID"),
                           aws_secret_access_key=os.environ.get("R2_SECRET_ACCESS_KEY"), region_name="auto")
         body = s3.get_object(Bucket=os.environ.get("R2_BUCKET_NAME"), Key="runtime/gpu_server.json")["Body"].read()
-        out.update(json.loads(body))
+        doc = json.loads(body)
+        # The key is a registry now: one entry per serving machine, with a
+        # priority and a heartbeat, and `url` is whichever of them should be
+        # serving. Only the address and the priority-ordered alternates are
+        # forwarded — `servers` also carries the machines' own names and their
+        # heartbeats, which this endpoint is public and has no reason to show.
+        out.update({k: doc.get(k) for k in ("url", "online", "updated")})
+        out["fallbacks"] = [u for u in (doc.get("fallbacks") or []) if u]
     except Exception:
         pass   # no GPU server published yet → webapp uses Hugging Face
     _gpu_url_cache.update(t=now, v=out)

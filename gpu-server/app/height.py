@@ -472,6 +472,49 @@ def epochs_route():
             "discovery": _epochs["why"]}
 
 
+@router.get("/epoch-for")
+def epoch_for_route(year: int = Query(None), platform: str = Query(None),
+                    imagery_id: str = Query(None)):
+    """Which elevation survey matches a picture.
+
+    Exists so the webapp and the job runner give the same answer. Before it,
+    each had its own rule, and the webapp's was a hardcoded "drone imagery
+    only" that stayed behind when the host gained a 2017 and a 2026 satellite
+    surface - so a satellite run reported "no heights" while the server held
+    a surface of exactly that vintage. One rule, asked over HTTP, cannot
+    drift like that.
+    """
+    if imagery_id:
+        try:
+            import db
+            import jobs
+            img = db.get_imagery(imagery_id)
+            if img:
+                if year is None:
+                    year = jobs._epoch_year(img)
+                if not platform:
+                    platform = img.get("kind")
+        except Exception as e:                                   # noqa: BLE001
+            return {"epoch": None, "reason": "could not read that imagery: %s" % e}
+    got = [e for e in epochs(force=True) if e.get("ready")]
+    if not got:
+        return {"epoch": None, "epochs": [],
+                "reason": "no elevation survey is being served (%s)" % _epochs["why"]}
+    key = epoch_for(year=year, platform=platform)
+    if not key:
+        return {"epoch": None, "epochs": got,
+                "reason": ("this host serves no elevation survey within %d years "
+                           "of %s %s imagery; it holds %s"
+                           % (EPOCH_YEAR_TOLERANCE, year or "that",
+                              platform or "", ", ".join(
+                                  "%s (%s)" % (e["key"], e.get("year")) for e in got)))}
+    hit = next((e for e in got if e.get("key") == key), {})
+    return {"epoch": key, "label": hit.get("label") or key,
+            "year": hit.get("year"), "platform": hit.get("platform"),
+            "gsd_m": hit.get("gsd_m"), "note": hit.get("note"),
+            "epochs": got, "reason": ""}
+
+
 @router.post("/enrich")
 def enrich_route(
     payload: dict = Body(..., description="GeoJSON FeatureCollection of footprints"),

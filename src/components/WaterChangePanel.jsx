@@ -25,16 +25,16 @@ import { Button, Card, Pill, SectionHeader, Spinner } from "./ui";
 const ACCEPT = /\.(jpe?g|png|webp|bmp|tiff?|jp2)$/i;
 const MAX_MB = 200;
 
-async function compare(past, present, signal) {
+async function compare(past, present, signal, api = "/waterchange", subject = "water") {
     const fd = new FormData();
     fd.append("past", past, past.name);
     fd.append("present", present, present.name);
     fd.append("want_overlay", "true");
-    const r = await gpuOnlyFetch("/waterchange/predict", { method: "POST", body: fd, signal });
+    const r = await gpuOnlyFetch(`${api}/predict`, { method: "POST", body: fd, signal });
     if (!r.ok) {
         let detail = `HTTP ${r.status}`;
         try { detail = (await r.json()).detail || detail; } catch { /* not JSON */ }
-        if (r.status === 404) detail = "This GPU server has no water-change model installed.";
+        if (r.status === 404) detail = `This server cannot compare ${subject} between two dates.`;
         if (r.status === 400) detail += " — a plain JPG/PNG carries no ground resolution; upload GeoTIFFs.";
         throw new Error(detail);
     }
@@ -62,7 +62,19 @@ function Drop({ id, file, onPick, label, hint }) {
     );
 }
 
-export default function WaterChangePanel() {
+/*
+ * One panel, three products. Building, vegetation and water change return
+ * the same shape from the server because they are the same operation on a
+ * different class, so giving this component an endpoint and some wording is
+ * the whole difference — far less to go wrong than three near-identical panels.
+ */
+export default function WaterChangePanel({
+    api = "/waterchange",
+    title = "Water change",
+    sub = "Gained, lost, encroached or receded between two dates, on one shared grid",
+    subject = "water",
+    logLabel = "Water change — 2 epochs compared",
+} = {}) {
     const gpu = useGpuStatus();
     const [past, setPast] = useState(null);
     const [present, setPresent] = useState(null);
@@ -78,7 +90,7 @@ export default function WaterChangePanel() {
     // The key comes from the server, so it cannot disagree with the pixels.
     useEffect(() => {
         let gone = false;
-        gpuOnlyFetch("/waterchange/legend")
+        gpuOnlyFetch(`${api}/legend`)
             .then((r) => (r.ok ? r.json() : null))
             .then((d) => { if (!gone && d?.classes) setLegend(d.classes); })
             .catch(() => { /* panel still works */ });
@@ -100,9 +112,9 @@ export default function WaterChangePanel() {
         setBusy(true); setErr(""); setRes(null);
         abortRef.current = new AbortController();
         try {
-            const out = await compare(past, present, abortRef.current.signal);
+            const out = await compare(past, present, abortRef.current.signal, api, subject);
             setRes(out);
-            logActivity?.({ kind: "model", label: "Water change — 2 epochs compared" });
+            logActivity?.({ kind: "model", label: logLabel });
         } catch (e) {
             if (e.name !== "AbortError") {
                 setErr(e.message === "GPU_OFFLINE"
@@ -119,8 +131,8 @@ export default function WaterChangePanel() {
     return (
         <Card>
             <SectionHeader
-                title="Water change"
-                sub="Gained, lost, encroached or receded between two dates — DINOv3 land cover, differenced"
+                title={title}
+                sub={sub}
                 right={
                     <div className="flex items-center gap-1.5">
                         <Pill tone={gpu.ok ? "ok" : "warn"}>{gpu.ok ? "GPU online" : "GPU offline"}</Pill>
@@ -218,7 +230,7 @@ export default function WaterChangePanel() {
             {res?.overlay_png && showOverlay && (
                 <div className="mt-3 overflow-hidden rounded-md border border-[var(--border-subtle)]">
                     <img src={`data:image/png;base64,${res.overlay_png}`}
-                         alt="Water change" className="block w-full" />
+                         alt={title} className="block w-full" />
                 </div>
             )}
         </Card>

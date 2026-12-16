@@ -53,3 +53,10 @@ error.txt
 # NOTE: don't blanket-ignore *.tif — the guided-tour sample chips live in
 # public/tour/ and must ship. The large dataset .tif files are already
 # excluded via backend/ and datasets/.
+
+# ── local credentials: the project's own Environment Variables supply the
+# build, and a var already in the environment beats an .env file in Vite, so
+# these only risk shipping R2 and Supabase keys into an upload. Keep them out.
+.env
+.env.local
+.env.local.bak

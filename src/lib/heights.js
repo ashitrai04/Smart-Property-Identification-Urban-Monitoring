@@ -20,6 +20,10 @@ export const HEIGHT_FIELDS = [
     "floors", "floor_label", "ground_elev_m", "roof_elev_m",
     "height_source", "dtm_minus_ring_m", "n_pixels", "gsd_m",
     "roughness_m", "quality",
+    // Which elevation survey answered. Carried through because the host
+    // serves three of them, years apart, and a height means nothing without
+    // knowing which surface produced it.
+    "height_epoch",
 ];
 
 // Footprints per request. Small enough that a batch comes back while the next
@@ -99,22 +103,57 @@ export function lastHeightProbe() {
 }
 
 /**
+ * Which elevation survey matches a given registered image.
+ *
+ * Asked of the server rather than decided here. The webapp used to carry its
+ * own copy of the rule - "heights are drone-only" - which was true when one
+ * survey existed and quietly wrong once the host gained a 2017 and a 2026
+ * satellite nDSM: a satellite run said "no heights" while a surface of
+ * exactly that vintage sat on disk unused. A rule in two places drifts; this
+ * one now lives only on the server.
+ *
+ * Returns { epoch, label, reason }. `epoch` null means no survey matches,
+ * and `reason` says why in words worth showing someone.
+ */
+export async function heightEpochFor(imageryId) {
+    if (!imageryId) return { epoch: null, reason: "no imagery chosen yet" };
+    try {
+        const r = await heightFetch(
+            `/height/epoch-for?imagery_id=${encodeURIComponent(imageryId)}`);
+        if (!r.ok) {
+            return { epoch: null,
+                     reason: r.status === 404
+                         ? "the model server has no height route — restart it"
+                         : `the height service answered HTTP ${r.status}` };
+        }
+        return await r.json();
+    } catch (e) {
+        return { epoch: null, reason: readable(e) };
+    }
+}
+
+/**
  * Measure a list of EPSG:4326 GeoJSON features.
  *
  * Returns an array the same length and order as the input, each entry the
  * height properties for that feature or null if it could not be measured.
  * Returns null for the whole call when there is no height server.
  */
-export async function measureFeatures(features, { signal } = {}) {
+export async function measureFeatures(features, { signal, epoch } = {}) {
     if (!features?.length) return null;
     const out = new Array(features.length).fill(null);
     let got = 0;
+    // Name the survey. Omitted, the server measures against whichever one it
+    // defaults to - on this host the 2022 drone flight - so a 2026 satellite
+    // footprint came back with a four-year-old height under this year's
+    // label, and nothing at all outside the flight's footprint.
+    const q = epoch ? `?epoch=${encodeURIComponent(epoch)}` : "";
 
     for (let i = 0; i < features.length; i += CHUNK) {
         const slice = features.slice(i, i + CHUNK);
         let d;
         try {
-            const r = await heightFetch("/height/enrich", {
+            const r = await heightFetch(`/height/enrich${q}`, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify({

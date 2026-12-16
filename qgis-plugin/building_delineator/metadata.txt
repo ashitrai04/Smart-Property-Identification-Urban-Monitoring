@@ -3,7 +3,7 @@ name=Building Delineator
 qgisMinimumVersion=3.22
 description=Individual building footprints from drone or satellite imagery, delineated by a model trained on Indian low-rise urban fabric.
 about=Sends imagery or a drawn area to an Urbanly model server and returns one polygon per building - not a semantic mask. Built for dense terraced housing, where neighbours share walls and a mask merges a whole block into one shape. Footprints are returned already regularized to rectilinear outlines. The plugin itself contains no model: inference runs on the server you point it at, so QGIS needs no PyTorch and no GPU.
-version=0.9.1
+version=0.9.2
 author=Urbanly
 email=tarunsurya890@gmail.com
 tracker=https://github.com/ashitrai04/Smart-Property-Identification-Urban-Monitoring/issues
@@ -11,6 +11,15 @@ repository=https://github.com/ashitrai04/Smart-Property-Identification-Urban-Mon
 homepage=https://github.com/ashitrai04/Smart-Property-Identification-Urban-Monitoring
 category=Analysis
 changelog=
+  0.9.2  Land-use classification now takes its building and road classes
+         from two detectors trained on this city for those two things
+         alone, and road extraction uses a detector retrained on the 2017
+         and 2026 satellite imagery as well as the drone survey. Buildings
+         separate better and the older imagery reads far better than it
+         did. Nothing in the plugin changes to use this - the server does
+         the work - but the area task list was also corrected: it offered
+         a retired land-use model and named an architecture in the combo
+         box, and it now lists what the server actually runs.
   0.9.1  Water change shows a legend and obeys the opacity slider. The
          slider only ever drove the vector layer, so raster results sat
          opaque with no way to see through them, and the class key was

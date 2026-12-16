@@ -411,7 +411,7 @@ export default function BuildingsPanel() {
         <Card>
             <SectionHeader
                 title="Building delineation"
-                sub="Individual footprints, not a mask — HiSup trained on our Ongole survey"
+                sub="Individual footprints, not a mask — trained on our own city survey"
                 right={
                     <div className="flex items-center gap-1.5">
                         <Pill tone={gpu.ok ? "ok" : "warn"}>{gpu.ok ? "GPU online" : "GPU offline"}</Pill>

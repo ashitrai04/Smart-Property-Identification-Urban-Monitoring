@@ -38,7 +38,21 @@ function writeLocal(rows) {
  *   status   "Completed" | "Failed"
  *   metrics  small object of REAL result numbers (counts / percentages)
  */
-export function logActivity({ type, district = null, area = null, status = "Completed", metrics = null, meta = null }) {
+export function logActivity({ type, kind = null, label = null, district = null, area = null,
+                              status = "Completed", metrics = null, meta = null }) {
+    // Two call shapes reach this function. Most callers pass the documented
+    // {type, district, area, ...}. Four - the map's area runner and the
+    // buildings / land-cover / water panels - pass {kind, label} instead, an
+    // older convention that was never reconciled. Those arrived with `type`
+    // undefined, which Postgres rejected: "null value in column type violates
+    // not-null constraint", a 400 and a console error on every model run from
+    // the map, with the row silently lost. Accept both rather than leave two
+    // conventions and one of them broken.
+    if (!type && kind) type = kind === "model" ? "Model Run" : String(kind);
+    if (!area && label) area = label;
+    // Last resort: a row with no type cannot be stored at all, and dropping
+    // the label too would make the log entry useless. Keep it, named honestly.
+    if (!type) type = "Activity";
     const row = {
         id: (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`),
         created_at: new Date().toISOString(),

@@ -5,9 +5,10 @@ import { Crosshair, Image as ImageIcon, RefreshCw, ScanSearch } from "lucide-rea
 import { gpuBase, probeGpu, useGpuStatus } from "../lib/modelApi";
 import { Empty, Pill, SectionHeader, Spinner, ToggleRow } from "./ui";
 import { GRID_BEFORE, clipNumber } from "./DroneGrid";
+import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
 
 // Overlays sit under the Ongole drone grid so its boundary stays on top.
-const below = (map) => (map.getLayer(GRID_BEFORE) ? GRID_BEFORE : undefined);
+const below = (map) => (hasLayer(map, GRID_BEFORE) ? GRID_BEFORE : undefined);
 
 /*
  * Imagery and results held on the GPU server: compressed COG orthomosaics served
@@ -66,7 +67,7 @@ export default function ServerImagery({ getMap }) {
         await Promise.all([...vectorKeys.current.entries()].map(async ([key, { jobId, layer }]) => {
             try {
                 const gj = await (await fetch(`${gpuBase()}/results/${jobId}/${layer}.geojson?bbox=${bbox}&zoom=${zoom}`)).json();
-                map.getSource(key)?.setData(gj);
+                getSourceSafe(map, key)?.setData(gj);
             } catch { /* keep the last data */ }
         }));
     }, [getMap]);
@@ -85,8 +86,8 @@ export default function ServerImagery({ getMap }) {
     }, [getMap, reloadVectors]);
 
     const removeKey = (map, key) => {
-        for (const id of [`${key}-fill`, `${key}-line`, key]) if (map.getLayer(id)) map.removeLayer(id);
-        if (map.getSource(key)) map.removeSource(key);
+        for (const id of [`${key}-fill`, `${key}-line`, key]) if (hasLayer(map, id)) map.removeLayer(id);
+        if (hasSource(map, key)) map.removeSource(key);
         vectorKeys.current.delete(key);
     };
 

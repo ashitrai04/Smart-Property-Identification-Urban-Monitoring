@@ -110,9 +110,11 @@ const ptInBbox = (pt, bb) => pt[0] >= bb[0] && pt[0] <= bb[2] && pt[1] >= bb[1] 
  * @param {string} districtKey   e.g. "vijayawada"
  * @param {Array}  features      array of single-Polygon AOI features
  * @param {AbortSignal} [signal] cancels stale work when the AOI changes
+ * @param {{vectorLayers?: boolean}} [opts] vectorLayers false for a district
+ *        whose features are not in the districts database at all
  * @returns {Promise<{perPolygon: Array, totals: object, fetched: object}>}
  */
-export async function computeAOIStats(districtKey, features, signal) {
+export async function computeAOIStats(districtKey, features, signal, opts = {}) {
     if (!districtKey || !features?.length) {
         return { perPolygon: [], totals: { areaKm2: 0, buildings: 0, waterbodies: 0, roadKm: 0 }, fetched: {} };
     }
@@ -129,11 +131,24 @@ export async function computeAOIStats(districtKey, features, signal) {
     });
     const bbox = `${minLng},${minLat},${maxLng},${maxLat}`;
 
-    const [buildings, roads, waters] = await Promise.all([
-        fetchLayer(districtKey, 'buildings', bbox, signal),
-        fetchLayer(districtKey, 'roads', bbox, signal),
-        fetchLayer(districtKey, 'waterbodies', bbox, signal),
-    ]);
+    /*
+     * Ongole is not in the districts database - it is the drone-surveyed city,
+     * and its buildings and roads come from the survey itself. Asking that
+     * database for them returns 404 three times per AOI, which the panel then
+     * renders as a dash anyway. So do not ask.
+     *
+     * The dash is the right answer either way; what this removes is a stream
+     * of console errors that look like a broken backend and hide the real
+     * ones underneath them.
+     */
+    const empty = { type: 'FeatureCollection', features: [] };
+    const [buildings, roads, waters] = opts.vectorLayers === false
+        ? [empty, empty, empty]
+        : await Promise.all([
+            fetchLayer(districtKey, 'buildings', bbox, signal),
+            fetchLayer(districtKey, 'roads', bbox, signal),
+            fetchLayer(districtKey, 'waterbodies', bbox, signal),
+        ]);
     if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
 
     // ── Reclassify by `fclass` ──

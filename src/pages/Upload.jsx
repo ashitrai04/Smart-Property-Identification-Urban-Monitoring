@@ -8,6 +8,7 @@ import PotholePanel from "../components/PotholePanel";
 import BuildingsPanel from "../components/BuildingsPanel";
 import LandCoverPanel from "../components/LandCoverPanel";
 import WaterChangePanel from "../components/WaterChangePanel";
+import FloorChangePanel from "../components/FloorChangePanel";
 import { decodeClassMap, exportCSV, classMapToGeoJSON, exportGeoJSON, exportSHP, exportGeoTIFF } from "../utils/exporters";
 import { registerTour, unregisterTour, fetchFile as tourFetchFile } from "../tour/tourBus";
 
@@ -54,25 +55,43 @@ async function deleteTempKeys(keys) {
     } catch (_) { /* best effort */ }
 }
 
+/*
+ * What Analysis offers.
+ *
+ * Two standing rules:
+ *
+ *  1. No architecture or checkpoint names anywhere a user can read them. The
+ *     description says what the task is for and what comes back. Which
+ *     network does the work is ours, and the name tells a reader nothing
+ *     they can act on.
+ *
+ *  2. Nothing here runs on the retired five-class segmentation network. The
+ *     two entries that did — the generic segmentation task and the older
+ *     water-change one — are gone, and building and vegetation change are
+ *     now differenced from the land-cover classes on one shared grid, which
+ *     is what lets them agree with the land-cover map and with each other.
+ */
 const ANALYSIS_TYPES = [
-    { id: "segment", label: "AI Segmentation", desc: "SegFormer-B5 + SAM2 fusion — buildings / roads / water on satellite or drone imagery" },
-    // Second, not last: it is the only model trained on our own survey, and at the
-    // bottom of the list it sat below the fold and went unnoticed.
-    { id: "buildings", label: "Building Delineation", desc: "HiSup trained on our Ongole survey — individual footprints, not a mask · several images at once, nothing to configure" },
-    // Third, beside the other two own-model entries: it answers the question
-    // that comes before theirs — what the ground is being used for at all.
-    { id: "landcover", label: "Land-Use Classification", desc: "DINOv3 ViT-L/16 + UPerNet — nine land-cover classes (building / road / tree / water / agriculture / rangeland / bareland / developed) with per-class area" },
-    { id: "change", label: "Building Change", desc: "New & demolished buildings between two dates (instance-matched)" },
-    { id: "vegetation", label: "Vegetation Change", desc: "Green-cover gain & loss between two dates" },
-    { id: "water", label: "Water Change", desc: "Water-body change & encroachment between two dates · SegFormer masks" },
-    // Same question as the entry above, answered from the land-cover model:
-    // it knows what replaced the water, so encroachment and recession separate.
-    { id: "waterchange", label: "Water Change & Encroachment", desc: "DINOv3 land cover differenced across two dates — built-over water separated from water that simply receded" },
-    { id: "pothole", label: "Pothole Detection", desc: "YOLO road-damage detector — potholes & cracks on drone imagery" },
+    { id: "buildings", label: "Building Delineation", desc: "Individual building footprints as separate polygons, not one merged mask — trained on our own city survey · several images at once, nothing to configure" },
+    { id: "landcover", label: "Land-Use Classification", desc: "Nine land-cover classes (building / road / tree / water / agriculture / rangeland / bareland / developed) with the area of each" },
+    { id: "change", label: "Building Change", desc: "New and demolished buildings between two dates — a footprint replaced by road or hard standing is separated from one cleared to open ground" },
+    /*
+     * The one entry here that takes a boundary rather than a picture. It
+     * compares the city's own 2017 floor counts against height measured from
+     * the 2022 surface model, so there is no image to upload - only a where.
+     */
+    { id: "floorchange", label: "Building Floor Change (2017 → 2022)", desc: "Floors recorded in the 2017 municipal survey against height measured from the 2022 drone DSM — per ward, with the survey's land use carried through · upload a boundary, not an image" },
+    { id: "vegetation", label: "Vegetation Change", desc: "Green cover gained and lost between two dates — tree, scrub and crop counted together, and green that was built over separated from green that became bare" },
+    { id: "waterchange", label: "Water Change & Encroachment", desc: "Water bodies compared across two dates — built-over water separated from water that simply receded" },
+    { id: "pothole", label: "Pothole Detection", desc: "Potholes and cracks on drone imagery, each with its class and confidence" },
 ];
 
-// change-detection analysis types share the two-image flow; each maps to a backend mode
-const CD_MODE = { change: "building", vegetation: "vegetation", water: "water" };
+/*
+ * The two-image flow. Building and vegetation change now go to the
+ * land-cover-based comparison rather than the old change-detection endpoint,
+ * so `kind` is the path segment rather than a legacy mode name.
+ */
+const CD_MODE = { change: "building", vegetation: "vegetation" };
 const isCdType = (t) => t in CD_MODE;
 
 const MASK_LEGEND = [
@@ -274,7 +293,7 @@ export default function Upload() {
         return () => window.removeEventListener("beforeunload", handler);
     }, []);
     const [files, setFiles] = useState([]);
-    const [analysisType, setAnalysisType] = useState("segment");
+    const [analysisType, setAnalysisType] = useState("buildings");
     // segmentation engine: "semantic" (SegFormer only) | "fusion" (SegFormer + SAM, crisp per-building)
     const [segMode, setSegMode] = useState("semantic");
     const [processing, setProcessing] = useState(false);
@@ -648,12 +667,9 @@ export default function Upload() {
     // ── Check if submit button should be enabled ──
     // These three run inside their own panel, which has its own Run button and
     // its own file list. The page-level submit would have nothing to submit.
-    const canSubmit = (analysisType === "pothole" || analysisType === "buildings"
-                       || analysisType === "landcover" || analysisType === "waterchange")
-        ? false
-        : isCdType(analysisType)
-            ? (cdPastFile && cdPresentFile && !processing)
-            : (files.length > 0 && !processing);
+    // Every task now runs inside its own panel, each with its own Run button
+    // and its own file list, so the page-level submit has nothing to submit.
+    const canSubmit = false;
 
     return (
         <div className="space-y-4">
@@ -661,13 +677,10 @@ export default function Upload() {
                 <div>
                     <div className="page-eyebrow">Analysis</div>
                     <h1 className="page-title">Upload &amp; analysis</h1>
-                    <p className="page-sub">Run the segmentation and change-detection models on your own satellite or drone imagery.</p>
+                    <p className="page-sub">Run our models on your own satellite or drone imagery.</p>
                 </div>
                 <div className="flex items-center gap-1.5">
-                    <span className="mono rounded-[4px] border border-[var(--line)] bg-[var(--surface-2)] px-1.5 py-[2px] text-[10px] text-[var(--text-dim)]">SegFormer-B5</span>
-                    <span className="mono rounded-[4px] border border-[var(--line)] bg-[var(--surface-2)] px-1.5 py-[2px] text-[10px] text-[var(--text-dim)]">SAM2</span>
-                    <span className="mono rounded-[4px] border border-[var(--line)] bg-[var(--surface-2)] px-1.5 py-[2px] text-[10px] text-[var(--text-dim)]">HiSup</span>
-                    <span className="mono rounded-[4px] border border-[var(--line)] bg-[var(--surface-2)] px-1.5 py-[2px] text-[10px] text-[var(--text-dim)]">DINOv3</span>
+                    <span className="mono rounded-[4px] border border-[var(--line)] bg-[var(--surface-2)] px-1.5 py-[2px] text-[10px] text-[var(--text-dim)]">GeoTIFF · JPG · PNG</span>
                     <span className="mono rounded-[4px] border border-[var(--line)] bg-[var(--surface-2)] px-1.5 py-[2px] text-[10px] text-[var(--text-dim)]">≤ 500 MB</span>
                 </div>
             </div>
@@ -683,8 +696,26 @@ export default function Upload() {
                         <BuildingsPanel />
                     ) : analysisType === "landcover" ? (
                         <LandCoverPanel />
+                    ) : analysisType === "floorchange" ? (
+                        <FloorChangePanel />
                     ) : analysisType === "waterchange" ? (
                         <WaterChangePanel />
+                    ) : analysisType === "change" ? (
+                        <WaterChangePanel
+                            api="/classchange/building"
+                            title="Building change"
+                            subject="buildings"
+                            logLabel="Building change — 2 epochs compared"
+                            sub="New and demolished buildings between two dates. A footprint replaced by road or hard standing is separated from one cleared to open ground."
+                        />
+                    ) : analysisType === "vegetation" ? (
+                        <WaterChangePanel
+                            api="/classchange/vegetation"
+                            title="Vegetation change"
+                            subject="green cover"
+                            logLabel="Vegetation change — 2 epochs compared"
+                            sub="Green cover gained and lost between two dates. Tree, scrub and crop are counted together, so a field turning to scrub is not reported as a loss."
+                        />
                     ) : isCdType(analysisType) ? (
                         <div className="space-y-4" data-tour="cd-uploads">
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1206,7 +1237,7 @@ export default function Upload() {
                         <div className="bg-[var(--bg-card)] border border-[var(--accent)]/30 rounded-lg p-4 space-y-3">
                             <p className="text-xs text-[var(--accent)] font-medium">🧠 AI Segmentation</p>
                             <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-                                Sends each image to the SegFormer model on HuggingFace. Images are processed one at a time. Up to 500 MB per file (large files upload to temporary cloud storage and auto-delete on refresh or next run).
+                                Each image is processed one at a time. Up to 500 MB per file (large files upload to temporary cloud storage and auto-delete on refresh or next run).
                             </p>
                             <div className="border-t border-[var(--border-default)] pt-3">
                                 <p className="text-xs text-[var(--text-secondary)] font-medium mb-2">Color Legend:</p>
@@ -1224,14 +1255,14 @@ export default function Upload() {
                         <div className="bg-[var(--bg-card)] border border-orange-500/30 rounded-lg p-4 space-y-3">
                             <p className="text-xs text-orange-400 font-medium">🔍 {ANALYSIS_TYPES.find(a => a.id === analysisType)?.label}</p>
                             <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-                                Upload two images of the same area from different dates (PAST + PRESENT). SegFormer-B5 segments both; changes are found by {analysisType === "change" ? "instance-level footprint matching (accurate new/demolished buildings)" : analysisType === "vegetation" ? "comparing green-cover masks (gain / loss)" : "comparing water-body masks (encroachment / expansion)"}.
+                                Upload two images of the same area from different dates (PAST + PRESENT). Both are classified on one shared grid and differenced, so what replaced the thing that went is part of the answer.
                             </p>
                         </div>
                     ) : analysisType === "landcover" ? (
                         <div className="bg-[var(--surface)] border border-[var(--line)] rounded-[8px] p-4 space-y-2.5">
                             <p className="panel-title">Land-use classification</p>
                             <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-                                A frozen DINOv3 ViT-L/16, pretrained on satellite imagery, with a UPerNet head over
+                                Our land-use model classifies every pixel into nine classes over
                                 four of its encoder layers. It labels every pixel as one of nine land-cover classes,
                                 so you get the land-use breakdown of a whole frame rather than one class of object.
                             </p>
@@ -1246,11 +1277,45 @@ export default function Upload() {
                                 <strong className="text-[var(--text-secondary)]"> Land cover (9 class)</strong> on the Mapping page.
                             </p>
                         </div>
+                    ) : analysisType === "floorchange" ? (
+                        <div className="bg-[var(--surface)] border border-[var(--line)] rounded-[8px] p-4 space-y-2.5">
+                            <p className="panel-title">Building floor change</p>
+                            <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+                                The only task on this page that takes a boundary instead of an image. It
+                                reads no imagery: the two floor records this city has are the
+                                <strong className="text-[var(--text-secondary)]"> 2017 municipal survey</strong>, where a
+                                surveyor counted storeys door to door, and the
+                                <strong className="text-[var(--text-secondary)]"> 2022 drone DSM</strong>, where height is
+                                measured off the surface model and divided into storeys.
+                            </p>
+                            <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                                Those two do not agree even where nothing was built. Measured across the
+                                whole survey, the height rule reproduces the surveyed count for
+                                <strong className="text-[var(--text-secondary)]"> 54%</strong> of buildings, and the
+                                errors run one way — a flat roof with a parapet, a water tank or a stair
+                                head all read as extra height. So a building is flagged only where its 2022
+                                height is an <strong className="text-[var(--text-secondary)]">outlier for its own
+                                recorded floor class</strong>, not where it simply differs by one.
+                            </p>
+                            <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                                Read the <strong className="text-[var(--text-secondary)]">ward table</strong>. The bar is
+                                calibrated so about 15% of any class clears it, so a ward at 15% is
+                                unremarkable and one at 30% is worth a visit — several hundred buildings
+                                average out the error that a single pin cannot.
+                            </p>
+                            <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                                Each building also carries its surveyed land use, ward, locality and whether
+                                it falls inside a mapped industrial zone, so the flags can be read by use as
+                                well as by place. To see the same run drawn on the map, use
+                                <strong className="text-[var(--text-secondary)]"> Building floor change</strong> on the
+                                Mapping page.
+                            </p>
+                        </div>
                     ) : analysisType === "waterchange" ? (
                         <div className="bg-[var(--surface)] border border-[var(--line)] rounded-[8px] p-4 space-y-2.5">
                             <p className="panel-title">Water change &amp; encroachment</p>
                             <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-                                The same DINOv3 land-cover model, run on both dates and differenced. It needs no
+                                The same land-use model, run on both dates and differenced. It needs no
                                 second set of weights, and it improves whenever land cover does.
                             </p>
                             <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
@@ -1275,7 +1340,7 @@ export default function Upload() {
                         <div className="bg-[var(--surface)] border border-[var(--line)] rounded-[8px] p-4 space-y-2.5">
                             <p className="panel-title">Pothole detection</p>
                             <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-                                A YOLO detector trained on drone road-damage imagery finds potholes and cracks and draws them on the image.
+                                Our road-damage detector finds potholes and cracks on drone imagery and draws them on the image.
                                 <strong className="text-[var(--text-secondary)]"> Auto</strong> picks a confidence per image; <strong className="text-[var(--text-secondary)]">Manual</strong> lets you set the threshold.
                             </p>
                             <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
@@ -1286,7 +1351,7 @@ export default function Upload() {
                         <div className="bg-[var(--bg-card)] border border-yellow-500/30 rounded-lg p-4">
                             <p className="text-xs text-yellow-400 font-medium">⚡ Backend Pipeline</p>
                             <p className="text-xs text-[var(--text-muted)] mt-1.5 leading-relaxed">
-                                Analysis runs on HuggingFace Spaces using SegFormer-B5 + SAM2 fusion.
+                                Analysis runs on our inference server, with a cloud fallback.
                             </p>
                         </div>
                     )}

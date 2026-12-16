@@ -24,7 +24,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-R2_KEY = "runtime/gpu_server.json"
+sys.path.insert(0, str(HERE))
+import gpu_registry                                             # noqa: E402
+
+R2_KEY = gpu_registry.R2_KEY
+HOST = gpu_registry.host_id()
+VRAM_GB = gpu_registry.vram_gb()
+PRIORITY = gpu_registry.priority(VRAM_GB)
 CF_PATHS = [r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
             r"C:\Program Files\cloudflared\cloudflared.exe"]
 
@@ -43,27 +49,37 @@ def env():
     return out
 
 
-def publish(url, e, clear=False):
-    """Write the current public address to R2 so the webapp can discover it."""
-    acc = (e.get("R2_ACCOUNT_ID", "").replace("https://", "")
-           .replace(".r2.cloudflarestorage.com", "").replace("/", "").strip())
-    if not (acc and e.get("R2_ACCESS_KEY_ID") and e.get("R2_SECRET_ACCESS_KEY") and e.get("R2_BUCKET_NAME")):
-        print("  ! R2 not configured — set VITE_GPU_API in Vercel instead")
-        return False
+def publish(url, e, clear=False, quiet=False):
+    """Register this machine's address so the webapp can discover it.
+
+    More than one machine can serve. The R2 key holds one entry per machine
+    with a priority, and the address the webapp is handed is the best entry
+    that is still beating — see gpu_registry. So this no longer overwrites
+    whatever the other laptop published: it updates only our own entry.
+    """
     try:
-        import boto3
-        s3 = boto3.client("s3", endpoint_url=f"https://{acc}.r2.cloudflarestorage.com",
-                          aws_access_key_id=e["R2_ACCESS_KEY_ID"],
-                          aws_secret_access_key=e["R2_SECRET_ACCESS_KEY"], region_name="auto")
-        body = {"url": None if clear else url.rstrip("/"),
-                "updated": int(time.time()), "online": not clear}
-        s3.put_object(Bucket=e["R2_BUCKET_NAME"], Key=R2_KEY,
-                      Body=json.dumps(body).encode(), ContentType="application/json")
-        print("  offline — webapp will stop using it" if clear else f"  published: {url}")
-        return True
+        best, is_us = gpu_registry.write(e, url, online=not clear,
+                                        host=HOST, prio=PRIORITY, gb=VRAM_GB)
     except Exception as ex:
         print(f"  ! publish failed: {str(ex)[:120]}")
         return False
+    if best is None and not clear:
+        print("  ! R2 not configured — set VITE_GPU_API in Vercel instead")
+        return False
+    if quiet:
+        return True
+    if clear:
+        if best:
+            print(f"  handed over to {best}")
+        else:
+            print("  offline — webapp will stop using it")
+    elif is_us:
+        print(f"  published: {url}   (serving, priority {PRIORITY}, {VRAM_GB} GB)")
+    else:
+        print(f"  registered: {url}")
+        print(f"  ! standing by — a higher-priority machine is serving: {best}")
+        print(f"    (this one is priority {PRIORITY}, {VRAM_GB} GB; lower number wins)")
+    return True
 
 
 def start_tunnel(port):
@@ -84,7 +100,13 @@ def start_tunnel(port):
                 break
             continue
         log.append(line)
-        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+        # Not a bare [a-z0-9-]+ label: when the quick-tunnel request fails,
+        # cloudflared logs its own API endpoint (https://api.trycloudflare.com)
+        # and that used to be published as this machine's address, sending the
+        # webapp to a Cloudflare API error for as long as the server ran. A real
+        # quick-tunnel name is four hyphenated words, so require a hyphen and
+        # refuse "api" outright.
+        m = re.search(r"https://(?!api\.)[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com", line)
         if m:
             url = m.group(0)
             break
@@ -102,7 +124,14 @@ def main():
     ap.add_argument("--data", default=os.environ.get("GEO_DATA_DIR", r"D:\GEO_SERVE"))
     ap.add_argument("--no-tunnel", action="store_true")
     ap.add_argument("--no-publish", action="store_true")
+    # Lower wins. Left alone it is 100 minus the card's size in GB, so the
+    # machine with the bigger GPU serves and the other one stands by.
+    ap.add_argument("--priority", type=int, default=None,
+                    help="serving priority, lower wins (default: by GPU size)")
     a = ap.parse_args()
+    if a.priority is not None:
+        global PRIORITY
+        PRIORITY = a.priority
 
     # Without this, printing to a redirected log is block-buffered and the
     # address never appears until the process ends.
@@ -138,10 +167,13 @@ def main():
         time.sleep(0.1)
     print(f"\n  local       : http://localhost:{a.port}")
     print(f"  catalog     : http://localhost:{a.port}/catalog")
+    print(f"  this machine: {HOST}  ({VRAM_GB} GB GPU, priority {PRIORITY} — lower serves)")
 
     proc, url = (None, None) if a.no_tunnel else start_tunnel(a.port)
+    published = None
     if url:
         print(f"  public      : {url}")
+        published = url
         publish(url, e)
         print("\n  The deployed webapp will pick this up within a minute.")
     elif a.no_tunnel and not a.no_publish:
@@ -152,6 +184,7 @@ def main():
         # Only works while viewing on THIS machine; use the tunnel to share.
         local = f"http://localhost:{a.port}"
         print(f"  publishing  : {local}  (direct, no tunnel — fastest)")
+        published = local
         publish(local, e)
         print("\n  The deployed webapp will use it within a minute,")
         print("  as long as you browse from this machine.")
@@ -171,7 +204,7 @@ def main():
     #
     # So the check is made from OUTSIDE, over the public address. That is the
     # only test that matches what a browser does.
-    state = {"url": url, "proc": proc}
+    state = {"url": published, "proc": proc}
 
     def watch_tunnel():
         import urllib.request
@@ -214,6 +247,27 @@ def main():
 
     if url and not url.startswith("http://localhost"):
         threading.Thread(target=watch_tunnel, daemon=True).start()
+
+    # ── heartbeat ────────────────────────────────────────────────────
+    # The registry works out which machine the webapp is sent to from the
+    # heartbeats, and that is what makes priority hold in both directions.
+    # Beating keeps this machine's claim alive, so the better card goes on
+    # serving however long it runs; stopping beating is how a machine that
+    # was switched off, or whose lid was shut, hands over to the other one
+    # without ever getting the chance to say so.
+    #
+    # It also re-asserts priority after a lost race: if the other laptop's
+    # read-modify-write happened to drop our entry, the next beat puts it
+    # back and takes the slot again.
+    def heartbeat():
+        while not stop.is_set():
+            stop.wait(gpu_registry.HEARTBEAT_S)
+            if stop.is_set() or not state["url"]:
+                continue
+            publish(state["url"], e, quiet=True)
+
+    if state["url"]:
+        threading.Thread(target=heartbeat, daemon=True).start()
 
     def bye(*_):
         stop.set()

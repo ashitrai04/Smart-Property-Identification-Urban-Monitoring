@@ -81,6 +81,43 @@ LO = float(os.environ.get("HISUP_LO", "0.50"))
 # smaller than its footprint. Confirmed on a second validation window that no
 # threshold was tuned on: F1 0.726 -> 0.759 there, 0.790 -> 0.811 on the first.
 CORE_M2 = float(os.environ.get("HISUP_CORE_M2", "18.6"))  # smallest confident core, m2
+
+# ── the smallest thing allowed to leave here as a building ───────
+#
+# Separate from CORE_M2, which is the smallest confident *core* a detector
+# needs before it will commit to a footprint - an internal property of a
+# checkpoint, swept per checkpoint, and deliberately generous because a
+# building's confident core is smaller than its footprint.
+#
+# This is the other question: having drawn a footprint, is the thing drawn
+# big enough to be a building at all. The satellite checkpoint inherits the
+# change suite's floor of 35 px2, which at 30 cm is 3.15 m2 - and measured
+# against the department's 48,968 surveyed buildings, a 3.15 m2 floor
+# excludes FOUR of them. It is a noise floor, not a building floor, so
+# compound walls, shed corners and bright fragments of yard left the server
+# as footprints, which is what an operator sees as "it is finding things that
+# are not buildings".
+#
+# Both numbers below are measured on those same 48,968 records:
+#
+#     floor          excludes          of the surveyed buildings
+#     3.15 m2               4                           0.01 %
+#     10.0 m2             503                           1.03 %
+#     15.0 m2           1,776                           3.63 %
+#     18.6 m2           3,393                           6.93 %
+#
+#     2.5 m square-equivalent width excludes 0.43 % of them
+#     (p1 of that width is 2.85 m, p0.5 is 2.56 m)
+#
+# 10 m2 is the point where the cost in real buildings first reaches one in a
+# hundred, and it is three times the floor it replaces. The width rule is
+# there because area alone passes a 30 m x 0.4 m field boundary; 4*area/
+# perimeter is the side of a square with the same ratio, so it reads in
+# metres. The same 2.5 m is used by changefilter.MIN_WIDTH_M, so the
+# detection pass and the change pass agree on what a sliver is.
+MIN_BUILDING_M2 = float(os.environ.get("HISUP_MIN_BUILDING_M2", "10.0"))
+MIN_BUILDING_WIDTH_M = float(os.environ.get("HISUP_MIN_BUILDING_WIDTH_M", "2.5"))
+
 TILE = 512
 OVERLAP = 64
 SCORE = 0.50
@@ -806,25 +843,32 @@ AREA_TASKS = {
                                "two passes is not read as a demolition beside a new "
                                "build. Overlay plus a polygon for every finding."},
     "floorchange": {
-        "label": "Building floor change (2017 → 2022)",
+        "label": "Building floor change",
         "kind": "vector",
+        # The floor records this host can compare. The survey is always
+        # offered; the elevation surveys are read from the height server at
+        # request time, so the list cannot claim a surface the server does
+        # not hold - which is exactly how this ended up hardwired to one
+        # pair in the first place.
         "epochs": [
             {"id": "survey_2017", "label": "2017 municipal survey",
              "note": "floors counted on the ground by the ULB"},
-            {"id": "dsm_2022", "label": "2022 drone DSM",
-             "note": "height measured from the surface model"},
         ],
-        "note": "Floors recorded in the 2017 municipal survey against height "
-                "measured from the 2022 drone DSM, per building, with the "
-                "survey's land use, ward and locality carried through. Reads "
-                "no imagery and takes no epoch pick: those two are the only "
-                "floor records that exist. A building is only called grown "
-                "where its 2022 height is an outlier for its own recorded "
-                "floor class - 2017 floors were counted and 2022 floors are "
-                "estimated, and with no 2017 DSM a small per-building "
-                "disagreement cannot be told apart from measurement error. "
-                "The ward table is the reliable reading; the pins are prompts "
-                "to check."},
+        "epochs_from": "height",
+        "picks": ["epoch_a", "epoch_b"],
+        "note": "Floors per building between two records, with the survey's "
+                "land use, ward and locality carried through. Reads no "
+                "imagery - pick the two records to compare. The earlier one "
+                "may be the 2017 municipal survey, where the floors were "
+                "counted on the ground, or any elevation survey this host "
+                "serves; the later one is an elevation survey. Against the "
+                "municipal survey a building is only called grown where its "
+                "measured height is an outlier for its own recorded floor "
+                "class, because one side was counted and the other inferred. "
+                "Between two surfaces both sides are inferred, so the bar is "
+                "measured from the buildings that did not change. The ward "
+                "table is the reliable reading; the pins are prompts to "
+                "check."},
     "vegchange": {"label": "Vegetation change (2 epochs)", "kind": "raster",
                   "needs": ["imagery_id", "imagery_id_b"],
                   "note": "Green cover gained and lost between two dates - tree, "
@@ -845,8 +889,35 @@ ETA_MIN_PROGRESS = 0.06
 
 @area_router.get("/tasks")
 def area_tasks():
-    """What the map may offer, so the list cannot drift from what runs."""
-    return {"tasks": [dict(id=k, **v) for k, v in AREA_TASKS.items()]}
+    """What the map may offer, so the list cannot drift from what runs.
+
+    A task marked `epochs_from: "height"` has its epoch list completed here
+    from the surveys the height server is actually serving, rather than from
+    a literal in this file. Floor change was hardwired to one pair because
+    the list was a literal and the host gained two more surfaces afterwards;
+    reading it live is what stops that happening again.
+    """
+    out = []
+    served = None
+    for k, v in AREA_TASKS.items():
+        v = dict(v)
+        if v.pop("epochs_from", None) == "height":
+            if served is None:
+                try:
+                    import height as H
+                    served = [e for e in H.epochs(force=True) if e.get("ready")]
+                except Exception as e:                           # noqa: BLE001
+                    print("[tasks] height epochs unavailable: %s" % e, flush=True)
+                    served = []
+            v["epochs"] = list(v.get("epochs") or []) + [
+                {"id": e["key"],
+                 "label": e.get("label") or e["key"],
+                 "year": e.get("year"), "platform": e.get("platform"),
+                 "gsd_m": e.get("gsd_m"),
+                 "note": e.get("note") or "height measured from the surface model"}
+                for e in served]
+        out.append(dict(id=k, **v))
+    return {"tasks": out}
 
 
 @area_router.get("/imagery")
@@ -902,6 +973,19 @@ async def area_start(payload: dict = Body(...)):
     # Both are carried on the same job row, and each task reads what it knows.
     for k in ("scales", "min_votes", "core", "lo", "work_gsd_m", "window",
               "reg_mode", "threshold", "vectorize", "min_area_m2",
+              # Building delineation: the smallest footprint allowed out, and
+              # the narrowest. Defaults are measured against the surveyed
+              # records (see buildings.MIN_BUILDING_M2); 0 turns either off.
+              "min_width_m",
+              # Which elevation survey a detection run measures heights
+              # against. Left out, the run picks the one matching its
+              # imagery's own date and sensor.
+              "height_epoch",
+              # Floor change: the two floor records to compare. epoch_a may
+              # be "survey_2017" or an elevation survey key; epoch_b is an
+              # elevation survey key. Left out, the pair is the original
+              # 2017 survey against the 2022 drone DSM.
+              "epoch_a", "epoch_b",
               "imagery_id_b", "min_water_m2", "min_change_m2",
               # building change: SAM confidence, roof-lean match tolerance,
               # and the two tile sizes. All optional - left out, the run uses

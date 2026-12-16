@@ -20,6 +20,9 @@ gpu-server-update.zip
 # Model weights: downloaded by gpu-server/setup.sh / kept on the HF Spaces
 *.pt
 *.pth
+# SAM 3.1 ships as safetensors, and it is 1.66 GB. This repo is public.
+*.safetensors
+gpu-server/weights/bldgchange/
 # Bundles and generated assets
 gpu-servers.zip
 ml/*.zip
@@ -70,3 +73,7 @@ height-fix.zip
 
 # Node package, zipped for transfer to the other laptop
 urbanly-node.zip
+
+# Remote host addresses for local-server/remote.bat - per-machine, and this
+# repo is public. Copy remotes.local.cmd.example to remotes.local.cmd.
+local-server/remotes.local.cmd

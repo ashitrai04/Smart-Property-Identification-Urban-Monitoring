@@ -260,7 +260,7 @@ export default function PotholePanel() {
 
             {/* Settings + run */}
             <Card>
-                <SectionHeader right={<Pill mono>YOLOv8s · 1024 px</Pill>}>Detection settings</SectionHeader>
+                <SectionHeader right={<Pill mono>1024 px tiles</Pill>}>Detection settings</SectionHeader>
                 <div className="space-y-3 px-3 pb-3">
                     <div className="grid grid-cols-2 gap-1.5">
                         {MODES.map((m) => (
@@ -388,7 +388,7 @@ export default function PotholePanel() {
                                 ) : it.status === "running" ? (
                                     <div className="w-2/3 text-center">
                                         <Spinner size={18} />
-                                        <p className="mt-2 text-[11px]" style={{ color: "var(--text-dim)" }}>Running YOLO on this image…</p>
+                                        <p className="mt-2 text-[11px]" style={{ color: "var(--text-dim)" }}>Running the detector on this image…</p>
                                         <div className="progress-sweep mt-3 rounded" />
                                     </div>
                                 ) : it.status === "error" ? (

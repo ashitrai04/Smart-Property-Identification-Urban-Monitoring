@@ -30,10 +30,18 @@ class DetectInAreaAlgorithm(QgsProcessingAlgorithm):
         # server is known, so this one has to be written down. Keep it in step
         # with AREA_TASKS in gpu-server/app/buildings.py - a name here that the
         # server does not have fails at run time, not at selection.
+        # Labels describe the PRODUCT, never the network behind it. The
+        # previous list named an architecture in a combo box the operator
+        # reads, which is not something this plugin should be publishing.
+        # One-epoch tasks only. The change products need a second imagery id
+        # and this algorithm has nowhere to ask for one, so offering them
+        # here would put a choice in the box that always fails at run time.
+        # The dock panel, which asks the server and can collect the second
+        # epoch, is where those belong.
         self._tasks = [("hisup", "Building delineation"),
-                       ("roadnet", "Road extraction (DINOv3 + sharp decoder)"),
-                       ("segment", "Land-use segmentation"),
-                       ("fusion", "Segmentation + SAM")]
+                       ("roadnet", "Road extraction"),
+                       ("landcover", "Land-use classification"),
+                       ("openplot", "Open plot detection")]
 
     def name(self):
         return "detectinarea"

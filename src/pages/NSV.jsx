@@ -307,6 +307,13 @@ export default function NSV() {
             seekFrame: (f) => seekFrame(f),
             play: () => videoRef.current?.play(),
             pause: () => videoRef.current?.pause(),
+            // Whether the video is really rolling. Calling play() can be
+            // refused by the browser's autoplay policy, and a tour that
+            // assumed it worked sat for eighteen seconds on a still frame.
+            isPlaying: () => {
+                const v = videoRef.current;
+                return !!(v && !v.paused && !v.ended && v.readyState > 2);
+            },
             ready: () => !!(route && dets && track),
         });
         return () => unregisterTour("nsv");
@@ -411,7 +418,7 @@ export default function NSV() {
                 ever got the leftover height; here it gets the whole page. */}
             {source === "nsv" && (
                 <div style={S.vidCol}>
-                    <div style={S.vidBox} ref={vidBoxRef} className="nsv-fs">
+                    <div data-tour="nsv-video" style={S.vidBox} ref={vidBoxRef} className="nsv-fs">
                         <ExpandButton boxRef={vidBoxRef} />
                         <video
                             ref={videoRef}
@@ -464,7 +471,7 @@ export default function NSV() {
                         <button style={S.ctl} onClick={() => seekFrame(frame - 25)} title="back 5 s">
                             <SkipBack size={16} />
                         </button>
-                        <button style={{ ...S.ctl, ...S.ctlMain }} onClick={toggle}>
+                        <button data-tour="nsv-play" style={{ ...S.ctl, ...S.ctlMain }} onClick={toggle}>
                             {playing ? <Pause size={17} /> : <Play size={17} />}
                         </button>
                         <button style={S.ctl} onClick={() => seekFrame(frame + 25)} title="forward 5 s">
@@ -874,7 +881,7 @@ function DroneView() {
 
     return (
         <div style={S.droneWrap}>
-            <div style={S.droneVid} ref={boxRef} className="nsv-fs">
+            <div data-tour="drone-video" style={S.droneVid} ref={boxRef} className="nsv-fs">
                 <ExpandButton boxRef={boxRef} />
                 <video ref={vid} src={`${MEDIA}/drone_web.mp4`} style={S.video}
                     preload="metadata" playsInline
@@ -927,7 +934,7 @@ function DroneView() {
                 </div>
 
                 <div style={S.controls}>
-                    <button style={{ ...S.ctl, ...S.ctlMain }}
+                    <button data-tour="drone-play" style={{ ...S.ctl, ...S.ctlMain }}
                         onClick={() => { const v = vid.current; if (!v) return; v.paused ? v.play() : v.pause(); }}>
                         {playing ? <Pause size={17} /> : <Play size={17} />}
                     </button>

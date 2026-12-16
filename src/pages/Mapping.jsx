@@ -20,11 +20,15 @@ import { addArcGISFeatureLayer, addLocalGeoJSONLayer, reloadVisibleLayers, remov
 import { parseAOIFile, getFeaturesBounds, computeTotalAreaKm2, unionGeometry, polygonCentroid } from "../utils/aoiUtils";
 import { registerTour, unregisterTour } from "../tour/tourBus";
 import * as roadsStory from "../tour/roadsStory";
+import * as waterStory from "../tour/waterStory";
+import * as drainsStory from "../tour/drainsStory";
 import { computeAOIStats, warmBackend } from "../utils/aoiStats";
 import { computeAOIPotholes } from "../utils/aoiPotholes";
 import { logActivity } from "../lib/activityLog";
 import { load as lercLoad, decode as lercDecode } from "lerc";
 import proj4 from "proj4";
+import { LAYER_COLOUR } from "../lib/layerPalette";
+import MapKey from "../components/MapKey";
 
 proj4.defs("EPSG:32644", "+proj=utm +zone=44 +datum=WGS84 +units=m +no_defs");
 
@@ -55,6 +59,56 @@ const SENTINEL_LULC_URL = 'https://livingatlas.esri.in/server/rest/services/Sent
 
 // ───────── DATA CONFIG ─────────
 const STATES = [{ name: "Andhra Pradesh", center: [80.0, 15.9], zoom: 6.5 }];
+
+/*
+ * "Is this layer/source there?" — safe to ask at any moment.
+ *
+ * Mapbox's getLayer returns undefined for a layer that is not in the style,
+ * but THROWS when there is no style to look in, which is the case for the
+ * moment setStyle is swapping base maps. Dozens of call sites here ask the
+ * question as a plain `if (hasLayer(map, id))`, so switching the base map
+ * while any of them ran took the whole page down with "Cannot read
+ * properties of undefined (reading 'getOwnLayer')" - a blank screen, because
+ * the throw happened inside a React effect.
+ *
+ * Asking through these is always answerable: mid-swap the honest answer is
+ * "no", and the style-load handler re-adds everything a moment later anyway.
+ */
+const hasLayer = (map, id) => { try { return !!(map && map.style && map.getLayer(id)); } catch { return false; } };
+const hasSource = (map, id) => { try { return !!(map && map.style && map.getSource(id)); } catch { return false; } };
+
+/*
+ * Padding that centres a fitted shape in the part of the map you can SEE.
+ *
+ * The map canvas runs the full width of the window, but the right third of
+ * it is under the Area of Interest card and — during the guided tour — the
+ * left is under the caption card. Fitting with an even padding therefore
+ * centres the AOI in the canvas and leaves it visually shoved against the
+ * panel, which is exactly how it looked: the block sat half behind the card
+ * instead of in the middle of the gap between them.
+ *
+ * Measured from the DOM rather than hardcoded, because the panels are
+ * draggable, collapsible and absent on other pages.
+ */
+function visiblePadding(map, base = 50) {
+    const pad = { top: base, bottom: base, left: base, right: base };
+    const c = map?.getContainer?.()?.getBoundingClientRect?.();
+    if (!c) return pad;
+    for (const sel of ['[data-tour="aoi-panel"]', '[data-tour="aoi-stats"]', ".tour-tooltip"]) {
+        const el = document.querySelector(sel);
+        if (!el) continue;
+        const r = el.getBoundingClientRect();
+        if (!r.width || !r.height) continue;
+        // Which edge is it hugging? Whichever gap it leaves is smaller.
+        if (r.left - c.left < c.right - r.right) pad.left = Math.max(pad.left, r.right - c.left + 16);
+        else pad.right = Math.max(pad.right, c.right - r.left + 16);
+    }
+    // Never let padding eat the whole canvas; mapbox throws on that.
+    const maxX = Math.max(20, c.width / 2 - 40), maxY = Math.max(20, c.height / 2 - 40);
+    pad.left = Math.min(pad.left, maxX); pad.right = Math.min(pad.right, maxX);
+    pad.top = Math.min(pad.top, maxY); pad.bottom = Math.min(pad.bottom, maxY);
+    return pad;
+}
 
 const DISTRICTS = {
     "Andhra Pradesh": [
@@ -124,6 +178,29 @@ const DISTRICTS = {
             ],
         },
         {
+            // Ongole is not in the districts database the other five come
+            // from - it is the drone-surveyed city, and its layers are served
+            // by the model server from the survey itself (the rail sections
+            // below). What it needs here is to exist as a place you can
+            // choose, with an outline to frame the work.
+            //
+            // That outline is the union of the 24 flight blocks actually
+            // flown, not an administrative limit, and it is labelled as such.
+            // Drawing a municipal boundary we do not hold would be inventing
+            // a line that a client could reasonably act on.
+            name: "Ongole",
+            center: [80.0450, 15.4918],   // clip 13, where the survey is cleanest
+            zoom: 12.4,
+            dataSource: "static",
+            districtKey: "ongole",
+            imageServer: null,
+            hasMask: false,
+            layers: [
+                { id: 0, name: "boundary", label: "Survey area", color: "#CCFF00", isBoundary: true,
+                  staticUrl: "/data/ongole_boundary.geojson" },
+            ],
+        },
+        {
             name: "Nellore",
             center: [79.99, 14.44],
             zoom: 10,
@@ -163,11 +240,15 @@ const CHANGE_LAYERS = [
 ];
 
 const LEGEND = [
-    { label: "Boundary", color: "#CCFF00", hollow: true },
-    { label: "Buildings", color: "#FF4FD8" },
-    { label: "Roads", color: "#22D3EE" },
-    { label: "Water", color: "#38BDF8" },
-    { label: "Open areas", color: "#FBBF24" },
+    { label: "Boundary", color: LAYER_COLOUR.boundary, hollow: true },
+    { label: "Buildings", color: LAYER_COLOUR.buildings },
+    { label: "Roads", color: LAYER_COLOUR.roads },
+    { label: "Road centrelines", color: LAYER_COLOUR.road_centrelines, hollow: true },
+    { label: "Water bodies", color: LAYER_COLOUR.waterbodies },
+    { label: "Waterlogging risk", color: LAYER_COLOUR.waterlog },
+    { label: "Open areas", color: LAYER_COLOUR.openareas },
+    { label: "Road damage", color: LAYER_COLOUR.road_damage },
+    { label: "Encroachment", color: LAYER_COLOUR.encroachment },
 ];
 
 // Land-use mask colours come from the backend raster colormap — data, not chrome.
@@ -188,7 +269,7 @@ function pulseGlow(map, layerId, base = 0.3, peak = 0.85, ms = 2400) {
     if (!map?.getLayer(layerId) || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
     const t0 = performance.now();
     const step = (t) => {
-        if (!map.getLayer(layerId)) return;
+        if (!hasLayer(map, layerId)) return;
         const p = Math.min(1, (t - t0) / ms);
         const wave = (1 - Math.cos(p * Math.PI * 6)) / 2;          // three swells
         try {
@@ -510,6 +591,17 @@ export default function Mapping() {
     // ── Initialize map ──
     useEffect(() => {
         mapboxgl.accessToken = MAPBOX_TOKEN;
+        /*
+         * Our model results are served through a Cloudflare quick tunnel, and
+         * Mapbox's default of 16 simultaneous image requests saturates it:
+         * measured, a health check that answers in 3 ms locally and ~2 s
+         * through an idle tunnel took 11 s behind a full tile burst, which
+         * was long enough for the app to call the server offline mid-job.
+         * Six keeps overlays loading promptly while leaving the tunnel room
+         * for job polling. Basemap tiles come from Mapbox's own CDN and are
+         * unaffected in practice.
+         */
+        mapboxgl.maxParallelImageRequests = 6;
         // First visit this session: descend from the whole globe to the state —
         // it says where this is before saying what is in it.
         const descend = !cameraRef.current && descentPending();
@@ -524,6 +616,23 @@ export default function Mapping() {
             projection: descend ? "globe" : undefined,
             antialias: true,
             attributionControl: false,
+            /*
+             * So the map can be photographed for a run report.
+             *
+             * WebGL normally discards the drawing buffer as soon as the frame
+             * is composited, and reading it back then gives a blank image.
+             * Chromium on this machine happens to keep it and a naive read
+             * works, but that is a driver accident, not a guarantee — on a
+             * machine where it does not hold, every report would go out with
+             * its evidence missing and nothing would look broken until a
+             * reviewer opened one.
+             *
+             * The cost is one extra buffer the compositor cannot recycle.
+             * That is a fair price for the report being reliable rather than
+             * lucky; mapCapture.js still checks each frame and omits it if it
+             * comes back blank.
+             */
+            preserveDrawingBuffer: true,
         });
         map.addControl(new mapboxgl.AttributionControl({ compact: true }), "bottom-left");
         // Dev-only handle for debugging layers from the console.
@@ -598,12 +707,12 @@ export default function Mapping() {
         const { url, bounds } = payload;
         const { west, south, east, north } = bounds;
         const coordinates = [[west, north], [east, north], [east, south], [west, south]];
-        if (map.getSource(DET_SOURCE)) {
+        if (hasSource(map, DET_SOURCE)) {
             try { map.getSource(DET_SOURCE).updateImage({ url, coordinates }); } catch (_) { }
         } else {
             map.addSource(DET_SOURCE, { type: 'image', url, coordinates });
         }
-        if (!map.getLayer(DET_LAYER)) {
+        if (!hasLayer(map, DET_LAYER)) {
             map.addLayer({ id: DET_LAYER, type: 'raster', source: DET_SOURCE, paint: { 'raster-opacity': detectionOpacity, 'raster-resampling': 'nearest' } });
         }
         if (fit) {
@@ -616,8 +725,8 @@ export default function Mapping() {
         detectionOverlayRef.current = null;
         setDetectionOverlay(null);
         if (!map) return;
-        if (map.getLayer(DET_LAYER)) try { map.removeLayer(DET_LAYER); } catch (_) { }
-        if (map.getSource(DET_SOURCE)) try { map.removeSource(DET_SOURCE); } catch (_) { }
+        if (hasLayer(map, DET_LAYER)) try { map.removeLayer(DET_LAYER); } catch (_) { }
+        if (hasSource(map, DET_SOURCE)) try { map.removeSource(DET_SOURCE); } catch (_) { }
     }, []);
 
     // keep the load-handler's stable ref pointed at the latest function
@@ -626,7 +735,7 @@ export default function Mapping() {
     // live opacity updates
     useEffect(() => {
         const map = mapRef.current;
-        if (map && map.getLayer(DET_LAYER)) {
+        if (hasLayer(map, DET_LAYER)) {
             try { map.setPaintProperty(DET_LAYER, 'raster-opacity', detectionOpacity); } catch (_) { }
         }
     }, [detectionOpacity]);
@@ -656,7 +765,7 @@ export default function Mapping() {
         const sourceId = SENTINEL_SOURCE;
         const layerId = SENTINEL_LAYER;
 
-        if (!map.getSource(sourceId)) {
+        if (!hasSource(map, sourceId)) {
             map.addSource(sourceId, {
                 type: 'raster',
                 tiles: [SENTINEL_LULC_URL],
@@ -665,7 +774,7 @@ export default function Mapping() {
             });
         }
 
-        if (!map.getLayer(layerId)) {
+        if (!hasLayer(map, layerId)) {
             const layerDef = {
                 id: layerId,
                 type: 'raster',
@@ -697,8 +806,8 @@ export default function Mapping() {
     }, [showSentinel]);
 
     const removeSentinelLayer = useCallback((map) => {
-        if (map.getLayer(SENTINEL_LAYER)) try { map.removeLayer(SENTINEL_LAYER); } catch (_) { }
-        if (map.getSource(SENTINEL_SOURCE)) try { map.removeSource(SENTINEL_SOURCE); } catch (_) { }
+        if (hasLayer(map, SENTINEL_LAYER)) try { map.removeLayer(SENTINEL_LAYER); } catch (_) { }
+        if (hasSource(map, SENTINEL_SOURCE)) try { map.removeSource(SENTINEL_SOURCE); } catch (_) { }
     }, []);
 
     const addSentinelMask = useCallback((map, geom) => {
@@ -727,7 +836,7 @@ export default function Mapping() {
             geometry: { type: 'Polygon', coordinates: [outer, ...holes] }
         };
 
-        if (!map.getSource(SENTINEL_MASK_SOURCE)) {
+        if (!hasSource(map, SENTINEL_MASK_SOURCE)) {
             map.addSource(SENTINEL_MASK_SOURCE, {
                 type: 'geojson',
                 data: { type: 'FeatureCollection', features: [maskFeature] }
@@ -737,7 +846,7 @@ export default function Mapping() {
             if (src && src.setData) src.setData({ type: 'FeatureCollection', features: [maskFeature] });
         }
 
-        if (!map.getLayer(SENTINEL_MASK_LAYER)) {
+        if (!hasLayer(map, SENTINEL_MASK_LAYER)) {
             map.addLayer({
                 id: SENTINEL_MASK_LAYER,
                 type: 'fill',
@@ -748,8 +857,8 @@ export default function Mapping() {
     }, []);
 
     const removeSentinelMask = useCallback((map) => {
-        if (map.getLayer(SENTINEL_MASK_LAYER)) try { map.removeLayer(SENTINEL_MASK_LAYER); } catch (_) { }
-        if (map.getSource(SENTINEL_MASK_SOURCE)) try { map.removeSource(SENTINEL_MASK_SOURCE); } catch (_) { }
+        if (hasLayer(map, SENTINEL_MASK_LAYER)) try { map.removeLayer(SENTINEL_MASK_LAYER); } catch (_) { }
+        if (hasSource(map, SENTINEL_MASK_SOURCE)) try { map.removeSource(SENTINEL_MASK_SOURCE); } catch (_) { }
     }, []);
 
     const showStateBoundary = useCallback(async (stateName) => {
@@ -768,6 +877,17 @@ export default function Mapping() {
         if (!stateName || !districtName) return;
         try {
             const distConfig = (DISTRICTS[stateName] || []).find(d => d.name === districtName);
+
+            // A static outline, for an area the districts API does not hold.
+            const staticBoundary = distConfig?.layers?.find(l => l.isBoundary && l.staticUrl);
+            if (staticBoundary) {
+                const resp = await fetch(staticBoundary.staticUrl);
+                const data = await resp.json();
+                if (data?.features?.length && data.features[0].geometry) {
+                    sentinelMaskGeomRef.current = data.features[0].geometry;
+                    return;
+                }
+            }
 
             // Try local backend first
             if (distConfig && distConfig.dataSource === "local") {
@@ -916,12 +1036,12 @@ export default function Mapping() {
         maskLoadedRef.current = false;
 
         // Remove old mask
-        if (map.getLayer("vizag-mask-layer")) map.removeLayer("vizag-mask-layer");
-        if (map.getSource("vizag-mask-source")) map.removeSource("vizag-mask-source");
+        if (hasLayer(map, "vizag-mask-layer")) map.removeLayer("vizag-mask-layer");
+        if (hasSource(map, "vizag-mask-source")) map.removeSource("vizag-mask-source");
 
         // Remove old drone layer
-        if (map.getLayer("drone-layer")) map.removeLayer("drone-layer");
-        if (map.getSource("drone-source")) map.removeSource("drone-source");
+        if (hasLayer(map, "drone-layer")) map.removeLayer("drone-layer");
+        if (hasSource(map, "drone-source")) map.removeSource("drone-source");
         setDroneOn(false);
         droneLoadedRef.current = false;
         droneCacheRef.current.clear();
@@ -942,12 +1062,12 @@ export default function Mapping() {
         const fillId = `${layerId}-fill`;
         const outlineId = `${layerId}-outline`;
         const lineId = `${layerId}-line`;
-        const alreadyLoaded = map.getSource(layerId);
+        const alreadyLoaded = hasSource(map, layerId);
 
         if (isOn) {
             // Hide all sub-layers
             [`${layerId}-glow`, fillId, outlineId, lineId, layerId].forEach(lid => {
-                if (map.getLayer(lid)) map.setLayoutProperty(lid, "visibility", "none");
+                if (hasLayer(map, lid)) map.setLayoutProperty(lid, "visibility", "none");
             });
             activeLayerIdsRef.current.delete(layerId);
             activeLayerConfigsRef.current = activeLayerConfigsRef.current.filter(c => c.id !== layerId);
@@ -955,7 +1075,7 @@ export default function Mapping() {
         } else if (alreadyLoaded) {
             // Already loaded — just show again (instant!)
             [`${layerId}-glow`, fillId, outlineId, lineId, layerId].forEach(lid => {
-                if (map.getLayer(lid)) map.setLayoutProperty(lid, "visibility", "visible");
+                if (hasLayer(map, lid)) map.setLayoutProperty(lid, "visibility", "visible");
             });
             activeLayerIdsRef.current.add(layerId);
             activeLayerConfigsRef.current.push({ id: layerId, district: dist.districtKey || dist.name.toLowerCase(), layer: layer.name });
@@ -964,7 +1084,7 @@ export default function Mapping() {
             if (aoiActive && aoiFeaturesRef.current) {
                 const withinFilter = ['within', unionGeometry(aoiFeaturesRef.current)];
                 [`${layerId}-glow`, fillId, outlineId, lineId, layerId].forEach(lid => {
-                    if (map.getLayer(lid)) { try { map.setFilter(lid, withinFilter); } catch (_) {} }
+                    if (hasLayer(map, lid)) { try { map.setFilter(lid, withinFilter); } catch (_) {} }
                 });
                 ensureAOIOnTop(map);
             }
@@ -1002,7 +1122,17 @@ export default function Mapping() {
                     };
                 }
 
-                if (dist.dataSource === "local") {
+                if (dist.dataSource === "static" || layer.staticUrl) {
+                    // Shipped with the app rather than fetched per bbox.
+                    await addLocalGeoJSONLayer(map, {
+                        id: layerId,
+                        staticUrl: layer.staticUrl,
+                        district: dist.districtKey || dist.name.toLowerCase(),
+                        layer: layer.name,
+                        fit: false,
+                        paintOverrides,
+                    });
+                } else if (dist.dataSource === "local") {
                     await addLocalGeoJSONLayer(map, {
                         id: layerId,
                         district: dist.districtKey || dist.name.toLowerCase(),
@@ -1039,7 +1169,7 @@ export default function Mapping() {
                 if (aoiActive && aoiFeaturesRef.current) {
                     const withinFilter = ['within', unionGeometry(aoiFeaturesRef.current)];
                     [`${layerId}-glow`, fillId, outlineId, lineId, layerId].forEach(lid => {
-                        if (map.getLayer(lid)) {
+                        if (hasLayer(map, lid)) {
                             try { map.setFilter(lid, withinFilter); } catch (_) {}
                         }
                     });
@@ -1047,7 +1177,7 @@ export default function Mapping() {
                 }
 
                 // Click popup
-                if (map.getLayer(fillId)) {
+                if (hasLayer(map, fillId)) {
                     map.on("click", fillId, (e) => {
                         if (!e.features?.length) return;
                         const p = e.features[0].properties;
@@ -1076,8 +1206,8 @@ export default function Mapping() {
 
     const removeMask = useCallback((map) => {
         if (!map) return;
-        if (map.getLayer(MASK_LAYER_ID)) map.removeLayer(MASK_LAYER_ID);
-        if (map.getSource(MASK_SOURCE_ID)) map.removeSource(MASK_SOURCE_ID);
+        if (hasLayer(map, MASK_LAYER_ID)) map.removeLayer(MASK_LAYER_ID);
+        if (hasSource(map, MASK_SOURCE_ID)) map.removeSource(MASK_SOURCE_ID);
         maskLoadedRef.current = false;
     }, []);
 
@@ -1093,7 +1223,7 @@ export default function Mapping() {
         // ?v bump busts old cached tiles (e.g. after the Visakhapatnam colormap fix)
         const tileUrl = `${API_BASE}/api/districts/${encodeURIComponent(distKey)}/raster/tiles/{z}/{x}/{y}.png?v=2`;
 
-        if (!map.getSource(MASK_SOURCE_ID)) {
+        if (!hasSource(map, MASK_SOURCE_ID)) {
             map.addSource(MASK_SOURCE_ID, {
                 type: 'raster',
                 tiles: [tileUrl],
@@ -1106,7 +1236,7 @@ export default function Mapping() {
             map.style.sourceCaches[MASK_SOURCE_ID].update(map.transform);
         }
 
-        if (!map.getLayer(MASK_LAYER_ID)) {
+        if (!hasLayer(map, MASK_LAYER_ID)) {
             const layerDef = {
                 id: MASK_LAYER_ID,
                 type: 'raster',
@@ -1138,7 +1268,7 @@ export default function Mapping() {
         const map = mapRef.current;
         if (!map) return;
         if (maskOn) {
-            if (map.getLayer(MASK_LAYER_ID)) map.setLayoutProperty(MASK_LAYER_ID, "visibility", "none");
+            if (hasLayer(map, MASK_LAYER_ID)) map.setLayoutProperty(MASK_LAYER_ID, "visibility", "none");
             maskOnRef.current = false;
             setMaskOn(false);
         } else {
@@ -1146,7 +1276,7 @@ export default function Mapping() {
             setMaskOn(true);
             if (!maskLoadedRef.current) updateMask(map);
             else {
-                if (map.getLayer(MASK_LAYER_ID)) map.setLayoutProperty(MASK_LAYER_ID, "visibility", "visible");
+                if (hasLayer(map, MASK_LAYER_ID)) map.setLayoutProperty(MASK_LAYER_ID, "visibility", "visible");
                 if (aoiFeaturesRef.current) ensureAOIOnTop(map);
             }
         }
@@ -1162,18 +1292,18 @@ export default function Mapping() {
     const applyDroneLayerToMap = (map, url, coordinates) => {
         const sourceId = "drone-source";
         const layerId = "drone-layer";
-        if (map.getSource(sourceId)) {
+        if (hasSource(map, sourceId)) {
             map.getSource(sourceId).updateImage({ url, coordinates });
         } else {
             map.addSource(sourceId, { type: "image", url, coordinates });
             let firstFeatureId = null;
             for (const activeLid of activeLayerIdsRef.current) {
-                firstFeatureId = map.getLayer(`${activeLid}-fill`) ? `${activeLid}-fill` : map.getLayer(`${activeLid}-line`) ? `${activeLid}-line` : activeLid;
+                firstFeatureId = hasLayer(map, `${activeLid}-fill`) ? `${activeLid}-fill` : hasLayer(map, `${activeLid}-line`) ? `${activeLid}-line` : activeLid;
                 if (firstFeatureId) break;
             }
             map.addLayer({ id: layerId, type: "raster", source: sourceId, paint: { "raster-opacity": 1.0, "raster-resampling": "nearest" } }, firstFeatureId || undefined);
         }
-        if (map.getLayer(layerId)) map.setLayoutProperty(layerId, "visibility", "visible");
+        if (hasLayer(map, layerId)) map.setLayoutProperty(layerId, "visibility", "visible");
         // Keep AOI clip above the drone raster.
         if (aoiFeaturesRef.current) ensureAOIOnTop(map);
     };
@@ -1224,7 +1354,7 @@ export default function Mapping() {
         const map = mapRef.current;
         if (!map || !selectedDistrict) return;
         if (droneOn) {
-            if (map.getLayer("drone-layer")) map.setLayoutProperty("drone-layer", "visibility", "none");
+            if (hasLayer(map, "drone-layer")) map.setLayoutProperty("drone-layer", "visibility", "none");
             setDroneOn(false);
         } else {
             setDroneOn(true);
@@ -1264,7 +1394,7 @@ export default function Mapping() {
     const ensureAOIOnTop = useCallback((map) => {
         if (!map) return;
         [AOI_FILL_LAYER, AOI_MASK_LAYER, AOI_OUTLINE_LAYER, AOI_HIGHLIGHT_LAYER, AOI_LABEL_LAYER].forEach(id => {
-            if (map.getLayer(id)) { try { map.moveLayer(id); } catch (_) { } }
+            if (hasLayer(map, id)) { try { map.moveLayer(id); } catch (_) { } }
         });
     }, []);
 
@@ -1293,12 +1423,12 @@ export default function Mapping() {
         };
         const fc = { type: 'FeatureCollection', features: [maskFeature] };
 
-        if (map.getSource(AOI_MASK_SOURCE)) {
+        if (hasSource(map, AOI_MASK_SOURCE)) {
             map.getSource(AOI_MASK_SOURCE).setData(fc);
         } else {
             map.addSource(AOI_MASK_SOURCE, { type: 'geojson', data: fc });
         }
-        if (!map.getLayer(AOI_MASK_LAYER)) {
+        if (!hasLayer(map, AOI_MASK_LAYER)) {
             map.addLayer({
                 id: AOI_MASK_LAYER, type: 'fill', source: AOI_MASK_SOURCE,
                 paint: { 'fill-color': '#0a0e17', 'fill-opacity': 0.96 }
@@ -1312,7 +1442,7 @@ export default function Mapping() {
         const withinFilter = ['within', unionGeometry(features)];
         activeLayerIdsRef.current.forEach(layerId => {
             [`${layerId}-glow`, `${layerId}-fill`, `${layerId}-outline`, `${layerId}-line`, layerId].forEach(lid => {
-                if (map.getLayer(lid)) {
+                if (hasLayer(map, lid)) {
                     try { map.setFilter(lid, withinFilter); } catch (e) { /* `within` unsupported for some geoms — mask still clips visually */ }
                 }
             });
@@ -1344,24 +1474,24 @@ export default function Mapping() {
             }))
         };
 
-        if (map.getSource(AOI_SOURCE)) map.getSource(AOI_SOURCE).setData(fc);
+        if (hasSource(map, AOI_SOURCE)) map.getSource(AOI_SOURCE).setData(fc);
         else map.addSource(AOI_SOURCE, { type: 'geojson', data: fc });
 
-        if (!map.getLayer(AOI_FILL_LAYER)) {
+        if (!hasLayer(map, AOI_FILL_LAYER)) {
             map.addLayer({
                 id: AOI_FILL_LAYER, type: 'fill', source: AOI_SOURCE,
                 paint: { 'fill-color': '#2DD4BF', 'fill-opacity': 0.06 }
             });
         }
         applyAOIRasterMask(map, features);
-        if (!map.getLayer(AOI_OUTLINE_LAYER)) {
+        if (!hasLayer(map, AOI_OUTLINE_LAYER)) {
             map.addLayer({
                 id: AOI_OUTLINE_LAYER, type: 'line', source: AOI_SOURCE,
                 paint: { 'line-color': '#2DD4BF', 'line-width': 2.5, 'line-dasharray': [4, 2] }
             });
         }
         // Solid highlight for the currently selected parcel (filter set via effect)
-        if (!map.getLayer(AOI_HIGHLIGHT_LAYER)) {
+        if (!hasLayer(map, AOI_HIGHLIGHT_LAYER)) {
             map.addLayer({
                 id: AOI_HIGHLIGHT_LAYER, type: 'line', source: AOI_SOURCE,
                 filter: ['==', ['get', '_idx'], -1],
@@ -1376,7 +1506,7 @@ export default function Mapping() {
             aoiClickBoundRef.current = map;
         }
         // Numbered badge at each polygon (only useful when there are several)
-        if (!map.getLayer(AOI_LABEL_LAYER)) {
+        if (!hasLayer(map, AOI_LABEL_LAYER)) {
             map.addLayer({
                 id: AOI_LABEL_LAYER, type: 'symbol', source: AOI_SOURCE,
                 layout: {
@@ -1395,7 +1525,7 @@ export default function Mapping() {
     // Keep the selected-parcel highlight in sync with state
     useEffect(() => {
         const map = mapRef.current;
-        if (!map || !map.getLayer(AOI_HIGHLIGHT_LAYER)) return;
+        if (!map || !hasLayer(map, AOI_HIGHLIGHT_LAYER)) return;
         const filter = selectedParcel == null ? ['==', ['get', '_idx'], -1] : ['==', ['get', '_idx'], selectedParcel + 1];
         try { map.setFilter(AOI_HIGHLIGHT_LAYER, filter); } catch (_) { }
     }, [selectedParcel, aoiFeatures]);
@@ -1417,9 +1547,25 @@ export default function Mapping() {
         if (key in districtBoundaryCacheRef.current) return districtBoundaryCacheRef.current[key];
         let geom = null;
         try {
-            const { API_BASE } = await import("../utils/mapLayers");
-            const resp = await fetch(`${API_BASE}/api/districts/${encodeURIComponent(key)}/boundary`);
-            const data = await resp.json();
+            // Ask the source this district actually has. Ongole is dataSource
+            // "static" - its outline is the union of the flight blocks, shipped
+            // as a file - and the shared backend has no Ongole at all, only the
+            // five ArcGIS districts. Fetching the API for every district alike
+            // meant a 404 in the console each time Ongole was picked, and the
+            // outline never loaded even though the file was sitting right there.
+            const boundaryLayer = (dist.layers || []).find(l => l.isBoundary || l.name === "boundary");
+            const staticUrl = dist.dataSource === "static" ? boundaryLayer?.staticUrl : null;
+            let data = null;
+            if (staticUrl) {
+                const resp = await fetch(staticUrl);
+                if (resp.ok) data = await resp.json();
+            } else {
+                const { API_BASE } = await import("../utils/mapLayers");
+                const resp = await fetch(`${API_BASE}/api/districts/${encodeURIComponent(key)}/boundary`);
+                // Check before parsing: a 404 body is JSON too, so parsing it
+                // succeeded and the miss looked like an empty boundary.
+                if (resp.ok) data = await resp.json();
+            }
             if (data?.features?.length && data.features[0].geometry) geom = data.features[0].geometry;
         } catch (_) { /* ignore — leave null */ }
         districtBoundaryCacheRef.current[key] = geom;
@@ -1463,10 +1609,13 @@ export default function Mapping() {
         const controller = new AbortController();
         statsAbortRef.current = controller;
 
-        setStatsOpen(true);
+        // Computing the statistics does not mean anyone asked to see them.
+        // This is the line that reopened the card every time an area was
+        // redrawn, including on every change model in the guided tour.
         setStatsLoading(true);
         try {
-            const stats = await computeAOIStats(key, features, controller.signal);
+            const stats = await computeAOIStats(key, features, controller.signal,
+                                                { vectorLayers: dist.dataSource !== "static" });
             if (controller.signal.aborted) return; // a newer request superseded this one
             setAoiStats(stats);
             const t = stats?.totals || {};
@@ -1474,7 +1623,13 @@ export default function Mapping() {
                 type: "AOI Analysis", district: districtName,
                 area: `${features.length > 1 ? `${features.length} parcels · ` : ""}${t.areaKm2 ?? "?"} km²`,
                 status: "Completed",
-                metrics: { Buildings: t.buildings ?? 0, "Water Bodies": t.waterbodies ?? 0, "Roads (km)": t.roadKm ?? 0, "Area (km²)": t.areaKm2 ?? 0 },
+                // Same rule as the card above: a district with no vector layers
+                // in that database has an unknown count, not a count of zero,
+                // and a log that records 0 is worse than one that records
+                // nothing - it reads as a surveyed empty block.
+                metrics: dist.dataSource === "static"
+                    ? { "Area (km²)": t.areaKm2 ?? 0 }
+                    : { Buildings: t.buildings ?? 0, "Water Bodies": t.waterbodies ?? 0, "Roads (km)": t.roadKm ?? 0, "Area (km²)": t.areaKm2 ?? 0 },
             });
         } catch (e) {
             if (e?.name === 'AbortError') return;  // superseded — ignore
@@ -1536,12 +1691,16 @@ export default function Mapping() {
 
         renderAOILayers(map, list);
         refreshAOIPotholes(list);
-        setStatsOpen(true);
+        // The statistics card no longer opens itself. It is a 300 px panel
+        // that lands over the model picker and the result, it reopened every
+        // time an area was redrawn, and for an area with no vector database
+        // behind it every figure in it is a dash. "View statistics" in the
+        // card above opens it on request, which is when it is wanted.
 
         const bounds = getFeaturesBounds(list);
         map.fitBounds(
             [[bounds.minLng, bounds.minLat], [bounds.maxLng, bounds.maxLat]],
-            { padding: 60, duration: 1500 }
+            { padding: visiblePadding(map), duration: 1500 }
         );
 
         applyAOIVectorFilter(map, list);
@@ -1644,13 +1803,13 @@ export default function Mapping() {
 
         // Remove AOI boundary layers
         [AOI_FILL_LAYER, AOI_OUTLINE_LAYER, AOI_HIGHLIGHT_LAYER, AOI_LABEL_LAYER].forEach(lid => {
-            if (map.getLayer(lid)) try { map.removeLayer(lid); } catch (_) {}
+            if (hasLayer(map, lid)) try { map.removeLayer(lid); } catch (_) {}
         });
-        if (map.getSource(AOI_SOURCE)) try { map.removeSource(AOI_SOURCE); } catch (_) {}
+        if (hasSource(map, AOI_SOURCE)) try { map.removeSource(AOI_SOURCE); } catch (_) {}
 
         // Remove raster mask
-        if (map.getLayer(AOI_MASK_LAYER)) try { map.removeLayer(AOI_MASK_LAYER); } catch (_) {}
-        if (map.getSource(AOI_MASK_SOURCE)) try { map.removeSource(AOI_MASK_SOURCE); } catch (_) {}
+        if (hasLayer(map, AOI_MASK_LAYER)) try { map.removeLayer(AOI_MASK_LAYER); } catch (_) {}
+        if (hasSource(map, AOI_MASK_SOURCE)) try { map.removeSource(AOI_MASK_SOURCE); } catch (_) {}
 
         // Remove vector filters (show all features again)
         activeLayerIdsRef.current.forEach(layerId => {
@@ -1659,7 +1818,7 @@ export default function Mapping() {
             const lineId = `${layerId}-line`;
 
             [`${layerId}-glow`, fillId, outlineId, lineId, layerId].forEach(lid => {
-                if (map.getLayer(lid)) {
+                if (hasLayer(map, lid)) {
                     try { map.setFilter(lid, null); } catch (_) {}
                 }
             });
@@ -1699,10 +1858,40 @@ export default function Mapping() {
                 m.once("idle", f); setTimeout(f, 3500);
             }),
             drawDemoAOI: (feat) => applyAOI([feat]),
+            clearAOI: () => clearAOI(),
+            flyTo: (center, zoom) => {
+                const m = mapRef.current;
+                if (m) m.flyTo({ center, zoom, duration: 1800 });
+            },
+            // Tidying up after itself is part of looking operated rather than
+            // scripted: the statistics card is useful when you asked for it
+            // and clutter once the models are running, and leaving the Area
+            // of Interest card open behind the chat panel looks like two
+            // windows fighting.
+            statsCard: (open) => setStatsOpen(!!open),
+            aoiCard: (open) => setAoiMin(!open),
+            // Re-centre the drawn area in whatever part of the map is still
+            // visible — the panels move, so this is measured at the moment
+            // it is asked for.
+            recentreAOI: () => {
+                const m = mapRef.current;
+                const list = aoiFeaturesRef.current;
+                if (!m || !list?.length) return;
+                const b = getFeaturesBounds(list);
+                try {
+                    m.fitBounds([[b.minLng, b.minLat], [b.maxLng, b.maxLat]],
+                                { padding: visiblePadding(m), duration: 900 });
+                } catch { /* a style swap mid-fit; the next step re-centres */ }
+            },
             uploadParcels: async (file) => { const feats = await parseAOIFile(file); applyAOI(feats); },
             selectParcel: (i) => focusParcel(i),
             // "AI for Roads" story map (Guntur drone survey)
             roadsStory: async (action, ...args) => { const m = mapRef.current; if (m) await roadsStory[action](m, ...args); },
+            // "AI for Drains & Floodplains" story map (Ongole, AMRUT 2.0 UF-04).
+            // Its own module and its own layer ids, so it cannot disturb what
+            // the roads walkthrough puts on the map.
+            waterStory: async (action, ...args) => { const m = mapRef.current; if (m) await waterStory[action](m, ...args); },
+            drainsStory: async (action, ...args) => { const m = mapRef.current; if (m) await drainsStory[action](m, ...args); },
         });
     });
     useEffect(() => () => unregisterTour("mapping"), []);
@@ -1818,7 +2007,7 @@ export default function Mapping() {
                                     onClick={toggleMask}
                                     knobProps={{ "data-tour": "toggle-mask-knob", onClick: toggleMask }}
                                     label="Land-use mask"
-                                    sub="SegFormer-B5 · per-pixel classes"
+                                    sub="Per-pixel land-use classes"
                                     icon={<Layers size={12} style={{ color: "var(--signal)" }} />}
                                 />
                             )}
@@ -2077,6 +2266,9 @@ export default function Mapping() {
                     </div>
                 </Draggable>
 
+                            {/* A key for what is actually drawn, not for every colour we own. */}
+                            <MapKey getMap={getMap} />
+
                             {/* AOI statistics */}
                             {aoiActive && statsOpen && (
                                 <Draggable nodeRef={statsCardRef} handle=".stats-drag" cancel="button" bounds="parent">
@@ -2115,12 +2307,20 @@ export default function Mapping() {
                                                             )}
                                                         </div>
                                                         <div className="stagger grid grid-cols-2 gap-1.5">
-                                                            {[
-                                                                { label: "Buildings", value: headline.buildings.toLocaleString(), color: "#EF4444" },
-                                                                { label: "Waterbodies", value: headline.waterbodies.toLocaleString(), color: "#3B82F6" },
-                                                                { label: "Roads (km)", value: headline.roadKm.toLocaleString(), color: "#EAB308" },
-                                                                { label: "Area (km²)", value: headline.areaKm2.toLocaleString(), color: "var(--signal)" },
-                                                            ].map(s => (
+                                                            {/* A count from a vector database that does not exist for
+                                                                this area is not zero, it is unknown - so show a dash.
+                                                                "0 buildings" over a block with three hundred of them
+                                                                is the panel claiming something false. */}
+                                                            {(currentDist?.dataSource === "static"
+                                                                ? [{ label: "Buildings", value: "—", color: "#EF4444" },
+                                                                   { label: "Waterbodies", value: "—", color: "#3B82F6" },
+                                                                   { label: "Roads (km)", value: "—", color: "#EAB308" },
+                                                                   { label: "Area (km²)", value: headline.areaKm2.toLocaleString(), color: "var(--signal)" }]
+                                                                : [{ label: "Buildings", value: headline.buildings.toLocaleString(), color: "#EF4444" },
+                                                                   { label: "Waterbodies", value: headline.waterbodies.toLocaleString(), color: "#3B82F6" },
+                                                                   { label: "Roads (km)", value: headline.roadKm.toLocaleString(), color: "#EAB308" },
+                                                                   { label: "Area (km²)", value: headline.areaKm2.toLocaleString(), color: "var(--signal)" }]
+                                                            ).map(s => (
                                                                 <div key={s.label} className="relative overflow-hidden rounded-[6px] px-2.5 py-2"
                                                                     style={{ background: "var(--surface-2)", border: "1px solid var(--line)" }}>
                                                                     <span className="absolute inset-x-0 top-0 h-[2px]" style={{ background: s.color }} />
@@ -2165,7 +2365,14 @@ export default function Mapping() {
 
                                                     <p className="text-[10px] leading-relaxed" style={{ color: "var(--text-mute)" }}>
                                                         {aoiStats.perPolygon.length > 1 ? "Tap a parcel on the map or in the list to see its own counts. " : ""}
-                                                        Counts come from the district vector data; road length is the portion inside the boundary.
+                                                        {/* Ongole has no pre-built vector database - it is the surveyed
+                                                            city, and its features come from running a model on the
+                                                            imagery. Four zeros under "Buildings / Water / Roads" read
+                                                            as a broken panel rather than as "nothing has been asked
+                                                            for yet", so say which it is. */}
+                                                        {currentDist?.dataSource === "static"
+                                                            ? "This area has no pre-built vector database — run a model on it below and the counts come from what the model finds."
+                                                            : "Counts come from the district vector data; road length is the portion inside the boundary."}
                                                     </p>
                                                 </>
                                             );

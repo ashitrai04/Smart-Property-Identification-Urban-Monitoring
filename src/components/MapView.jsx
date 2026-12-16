@@ -2,6 +2,7 @@ import React, { useRef, useEffect, useState, useCallback, forwardRef, useImperat
 import mapboxgl from 'mapbox-gl';
 import { load as lercLoad, decode as lercDecode } from 'lerc';
 import proj4 from 'proj4';
+import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
 
 // Define UTM Zone 44N
 proj4.defs('EPSG:32644', '+proj=utm +zone=44 +datum=WGS84 +units=m +no_defs');
@@ -282,7 +283,7 @@ const MapView = forwardRef(function MapView({ layers, mapStyle }, ref) {
             }
 
             // Update or create the image source
-            const source = map.getSource('vizag-mask-source');
+            const source = getSourceSafe(map, 'vizag-mask-source');
             if (source) {
                 source.updateImage({ url: result.dataUrl, coordinates: result.coordinates });
             } else {
@@ -357,7 +358,7 @@ const MapView = forwardRef(function MapView({ layers, mapStyle }, ref) {
     function addGunturSources(map) {
         GUNTUR_LAYERS.forEach((lc) => {
             const srcId = `${lc.id}-source`;
-            if (map.getSource(srcId)) return;
+            if (hasSource(map, srcId)) return;
             map.addSource(srcId, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
             map.addLayer({ id: `${lc.id}-fill`, type: 'fill', source: srcId, paint: { 'fill-color': lc.color.fill, 'fill-opacity': 0.7 }, layout: { visibility: 'none' } });
             map.addLayer({ id: `${lc.id}-outline`, type: 'line', source: srcId, paint: { 'line-color': lc.color.outline, 'line-width': 1.5, 'line-opacity': 0.8 }, layout: { visibility: 'none' } });
@@ -405,11 +406,11 @@ const MapView = forwardRef(function MapView({ layers, mapStyle }, ref) {
             if (!maskLoadedRef.current) {
                 updateMask(map);
             }
-            if (map.getLayer('vizag-mask-layer')) {
+            if (hasLayer(map, 'vizag-mask-layer')) {
                 map.setLayoutProperty('vizag-mask-layer', 'visibility', 'visible');
             }
         } else {
-            if (map.getLayer('vizag-mask-layer')) {
+            if (hasLayer(map, 'vizag-mask-layer')) {
                 map.setLayoutProperty('vizag-mask-layer', 'visibility', 'none');
             }
         }
@@ -417,13 +418,13 @@ const MapView = forwardRef(function MapView({ layers, mapStyle }, ref) {
         // Guntur
         GUNTUR_LAYERS.forEach(async (lc) => {
             const vis = layers[lc.id];
-            if (map.getLayer(`${lc.id}-fill`)) {
+            if (hasLayer(map, `${lc.id}-fill`)) {
                 map.setLayoutProperty(`${lc.id}-fill`, 'visibility', vis ? 'visible' : 'none');
                 map.setLayoutProperty(`${lc.id}-outline`, 'visibility', vis ? 'visible' : 'none');
             }
             if (vis && !fetchedLayers.has(lc.id)) {
                 const gj = await fetchGunturLayer(lc);
-                if (gj?.features) { const s = map.getSource(`${lc.id}-source`); if (s) s.setData(gj); }
+                if (gj?.features) { const s = getSourceSafe(map, `${lc.id}-source`); if (s) s.setData(gj); }
             }
         });
     }, [layers, updateMask, fetchGunturLayer]);

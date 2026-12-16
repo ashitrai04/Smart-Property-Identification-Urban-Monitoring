@@ -21,6 +21,8 @@ const Upload = lazy(() => import("./pages/Upload"));
 const DataLogs = lazy(() => import("./pages/DataLogs"));
 const DSS = lazy(() => import("./pages/DSS"));
 const NSV = lazy(() => import("./pages/NSV"));
+const Twin = lazy(() => import("./pages/Twin"));
+const Admin = lazy(() => import("./pages/Admin"));
 
 function RouteFallback() {
     return (
@@ -39,7 +41,7 @@ function bootSeen() {
 
 function App() {
     const location = useLocation();
-    const isFullWidth = location.pathname.startsWith("/mapping") || location.pathname.startsWith("/dss") || location.pathname.startsWith("/nsv");
+    const isFullWidth = location.pathname.startsWith("/mapping") || location.pathname.startsWith("/dss") || location.pathname.startsWith("/nsv") || location.pathname.startsWith("/twin");
     const [booted, setBooted] = useState(bootSeen);
     const handleBootComplete = useCallback(() => {
         try { sessionStorage.setItem(BOOT_KEY, "1"); } catch { /* ignore */ }
@@ -63,6 +65,7 @@ function App() {
                             <Route path="/mapping" element={<Mapping />} />
                             <Route path="/dss" element={<DSS />} />
                             <Route path="/nsv" element={<NSV />} />
+                            <Route path="/twin" element={<Twin />} />
                         </Routes>
                         </Suspense>
                     </main>
@@ -74,6 +77,7 @@ function App() {
                                 <Route path="/" element={<Home />} />
                                 <Route path="/upload" element={<Upload />} />
                                 <Route path="/datalogs" element={<DataLogs />} />
+                                <Route path="/admin" element={<Admin />} />
                             </Routes>
                             </Suspense>
                         </section>

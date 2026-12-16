@@ -4,7 +4,8 @@ import { Download, Play, Ruler, Square } from "lucide-react";
 import { Button, Pill } from "./ui";
 import { beginGpuWork, gpuBase, gpuOnlyFetch, useGpuStatus } from "../lib/modelApi";
 import {
-    floorBin, heightFetch, heightsAvailable, lastHeightProbe, measureFeatures,
+    floorBin, heightEpochFor, heightFetch, heightsAvailable, lastHeightProbe,
+    measureFeatures,
     summarise,
 } from "../lib/heights";
 import { logActivity } from "../lib/activityLog";
@@ -236,9 +237,22 @@ function heightLabel(p) {
  * also "kind starts with sat" (buildings.variant_for).
  */
 const isSatellite = (kind) => String(kind || "").trim().toLowerCase().startsWith("sat");
-const DRONE_ONLY_HEIGHTS =
-    "Heights come from the 2022 drone survey's DSM and DTM, so they are only "
-    + "measured on drone imagery";
+/*
+ * Shown only when the server says no elevation survey matches the chosen
+ * imagery, and only if it gives no reason of its own.
+ *
+ * It used to be a rule rather than a fallback: the panel decided locally that
+ * satellite imagery could never be measured, because at the time one survey
+ * existed - the 2022 drone flight - and measuring a 2017 or 2026 satellite
+ * footprint against it would have returned a height from the wrong decade,
+ * and nothing at all outside the flight. The host now serves a 2017 and a
+ * 2026 satellite nDSM as well, so the rule was refusing heights the data
+ * supports. Which survey fits which picture is now one question asked of the
+ * server (/height/epoch-for), not two rules drifting apart.
+ */
+const NO_MATCHING_SURFACE =
+    "no elevation survey on this host matches the date and sensor of the "
+    + "chosen imagery";
 
 const FLOOR_COLOURS = ["#CCFBF1", "#7FE8DA", "#2DD4BF", "#14B8A6", "#0D9488", "#0B6B63"];
 const UNMEASURED = "#64748B";          // --text-mute: present, but no height
@@ -258,6 +272,68 @@ function fmt(s) {
 }
 
 const ring = (coords) => ({ type: "Polygon", coordinates: [coords] });
+
+/*
+ * The department's own field names, in the order DATAMODEL.xlsx issues them,
+ * followed by the road layer's. An export puts these first so the file opens
+ * with the columns an evaluator is looking for on the left, in the order they
+ * appear on the spec sheet, instead of wherever JSON key order left them.
+ *
+ * Kept in step with gpu-server/app/datamodel.py by hand, because the webapp
+ * cannot import it. Order only - an unlisted field is still exported.
+ */
+const DEPT_FIELD_ORDER = [
+    // Buildings
+    "ZONE_ID", "SUB_ZON_ID", "BLD_ID", "PCL_ID", "LU_CODE", "LUSE_DET",
+    "WARD_ID", "WARD_NO", "ROAD_ID", "ROAD_CODE", "ROAD_NAME", "LOCALITY",
+    "LOC_CODE", "BUILD_NAME", "OLD_H_NO", "TFLOR", "REMARKS", "ULB_CODE",
+    "TIME_ST",
+    // Road network (ROAD_CODE, LOCALITY, LOC_CODE, REMARKS, ULB_CODE and
+    // TIME_ST are shared with the buildings model and are already above)
+    "RD_ID", "WRD_ID", "RD_NAME", "RD_TYPE", "RD_LEN", "MTD_BY", "CON_MAT",
+    "CW_WD", "ROW_WD", "FPAT_STAT", "MDN_STAT",
+];
+
+/*
+ * Keys this panel adds for drawing and nothing else. They describe the
+ * overlay, not the feature, so they are stripped on the way out - `colour` in
+ * a handover file reads as an attribute of the building.
+ */
+const RENDER_KEYS = new Set(["colour", "stage", "t", "id", "floorBin",
+                             "hlabel", "_reg"]);
+
+/** One feature's attributes, ordered for a reader, render keys removed. */
+function exportProps(p, i) {
+    const out = { feature_id: i + 1 };
+    if (p.layer) out.layer = p.layer;
+    for (const k of DEPT_FIELD_ORDER) {
+        if (p[k] !== undefined && p[k] !== null) out[k] = p[k];
+    }
+    for (const [k, v] of Object.entries(p)) {
+        if (RENDER_KEYS.has(k) || k in out) continue;
+        out[k] = v;
+    }
+    return out;
+}
+
+/*
+ * Save a blob to the user's downloads.
+ *
+ * The anchor goes into the document and the object URL is revoked on a timer.
+ * Both matter: Firefox ignores a click on a detached anchor, and revoking the
+ * URL in the same tick as the click cancels the download that click started.
+ * The old inline version did neither, which is the other half of why the
+ * export button appeared to do nothing.
+ */
+function download(blob, filename) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 5000);
+}
 
 /**
  * What to call the class key above a finished raster result.
@@ -397,11 +473,30 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     // server refused every run they could submit.
     const isTwoEpoch = (tasks.find((t) => t.id === task)?.needs || [])
         .includes("imagery_id_b");
-    // A task that declares `epochs` has its two dates fixed by what exists,
-    // not chosen. Floor change compares the 2017 municipal survey against the
-    // 2022 DSM, and those are the only two floor records there are - showing
-    // the imagery picker would invite a choice the server ignores.
-    const fixedEpochs = tasks.find((t) => t.id === task)?.epochs || null;
+    /*
+     * A task that declares `epochs` compares floor RECORDS rather than
+     * pictures, so it gets its own pair of pickers instead of the imagery
+     * one - running it on a raster would be meaningless.
+     *
+     * This used to render the list read-only, captioned "these are the only
+     * two floor records that exist". That was true of a host holding one
+     * elevation survey. It now serves three, and the server builds this list
+     * from the ones it is actually serving (`epochs_from: "height"`), so the
+     * pair is a real choice: 2017 survey against any surface, or any surface
+     * against any other.
+     */
+    const taskEpochs = tasks.find((t) => t.id === task)?.epochs || null;
+    const wantsEpochPick = (tasks.find((t) => t.id === task)?.picks || [])
+        .includes("epoch_a");
+    const fixedEpochs = taskEpochs && !wantsEpochPick ? taskEpochs : null;
+    // Only an elevation survey can supply the LATER number: the municipal
+    // survey is a single 2017 record, so it can only ever be the earlier one.
+    // Memoized because the default-picking effect below depends on it: a
+    // fresh array every render would re-run that effect on every render.
+    const epochsB = useMemo(
+        () => (taskEpochs || []).filter((e) => e.id !== "survey_2017"),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [(taskEpochs || []).map((e) => e.id).join(",")]);
     // These draw their result as a class raster rather than vectors.
     const isRasterTask = isLand || isTwoEpoch;
     const [lcLegend, setLcLegend] = useState(null);   // rows, with this run's shares
@@ -418,6 +513,27 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const [imagery, setImagery] = useState([]);      // rasters the server can run on
     const [imageryId, setImageryId] = useState("");  // "" = let the server pick
     const [imageryIdB, setImageryIdB] = useState(""); // two-epoch tasks: the later epoch
+    // Floor change: which two floor records to compare. Defaulted to the
+    // original pair in an effect below, once the task list says which
+    // elevation surveys this host actually serves.
+    const [epochA, setEpochA] = useState("survey_2017");
+    const [epochB, setEpochB] = useState("");
+
+    /*
+     * Default the later record to the drone flight, which is the surface
+     * this model's thresholds were calibrated against - so opening the panel
+     * and pressing Run reproduces the model exactly as it was before the
+     * pick existed. Falls back to the most recent surface the host serves if
+     * the drone one is not among them.
+     */
+    useEffect(() => {
+        if (!epochsB.length) return;
+        if (epochsB.some((e) => e.id === epochB)) return;
+        const drone = epochsB.find((e) => e.platform === "drone");
+        const latest = epochsB.reduce((a, b) =>
+            (Number(b.year) || 0) > (Number(a.year) || 0) ? b : a);
+        setEpochB((drone || latest).id);
+    }, [epochsB, epochB]);
 
     // `scales` are TARGET ground sample distances in metres, not multipliers,
     // so a preset tuned for the 3 cm drone ortho asks the model to work at
@@ -496,6 +612,10 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
      * arrive before the first status, are not measured either.
      */
     const heightsApplyRef = useRef(true);
+    // Which elevation survey this run measures against; see the run
+    // handler. null means the server's own default, which is only safe
+    // when the server also chose the imagery.
+    const heightEpochRef = useRef(null);
     const measuringRef = useRef(0);                   // batches still in flight
 
     const featsRef = useRef([]);          // every feature drawn so far
@@ -1047,7 +1167,8 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         measuringRef.current += 1;
         try {
             const props = await measureFeatures(
-                feats.map((f) => ({ geometry: ring(f.properties._reg || f.geometry.coordinates[0]) })));
+                feats.map((f) => ({ geometry: ring(f.properties._reg || f.geometry.coordinates[0]) })),
+                { epoch: heightEpochRef.current });
             if (!props) {
                 // measureFeatures records why on the shared probe.
                 const p = lastHeightProbe();
@@ -1243,7 +1364,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                         heightsApplyRef.current = js.heights.apply;
                         if (!js.heights.apply) {
                             heightOkRef.current = false;
-                            setHeightNote(js.heights.why || DRONE_ONLY_HEIGHTS);
+                            setHeightNote(js.heights.why || NO_MATCHING_SURFACE);
                         }
                     }
                 }
@@ -1363,17 +1484,36 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
          * it within a tick, and the alternative is withholding heights on a
          * drone run for the first second.
          */
+        /*
+         * Which elevation survey this run measures against, decided by the
+         * server from the chosen imagery's own date and sensor. Resolved once
+         * per run and carried into every batch, so the live stream and the
+         * saved result agree on the surface - and so a satellite run is not
+         * silently measured against the drone flight, which is what omitting
+         * the epoch gets you.
+         */
         const picked = imageryId ? imagery.find((x) => x.id === imageryId) : null;
-        heightsApplyRef.current = picked ? !isSatellite(picked.kind) : true;
-        if (!heightsApplyRef.current) {
-            heightOkRef.current = false;
-            setHeightNote(DRONE_ONLY_HEIGHTS);
+        heightEpochRef.current = null;
+        if (picked) {
+            const he = await heightEpochFor(picked.id);
+            heightEpochRef.current = he.epoch || null;
+            heightsApplyRef.current = !!he.epoch;
+            if (!he.epoch) {
+                heightOkRef.current = false;
+                setHeightNote(he.reason || NO_MATCHING_SURFACE);
+            }
         } else {
+            // No picker choice: the server will pick the raster, so it also
+            // picks the surface. Ask for heights and let the job say.
+            heightsApplyRef.current = true;
+        }
+        if (heightsApplyRef.current) {
             // Asked once per run, not per window: if the DSM laptop is off, the run
             // should not spend a timeout on every batch discovering that again.
             const hp = await heightsAvailable(true);
             heightOkRef.current = hp.ok;
             if (!hp.ok) setHeightNote(hp.reason);
+            else setHeightNote("");
         }
 
         sinceRef.current = 0;
@@ -1391,6 +1531,8 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     // rule: the finest raster that intersects the area.
                     ...(imageryId ? { imagery_id: imageryId } : {}),
                     ...(isTwoEpoch && imageryIdB ? { imagery_id_b: imageryIdB } : {}),
+                    // Floor change compares records, not pictures.
+                    ...(wantsEpochPick ? { epoch_a: epochA, epoch_b: epochB } : {}),
                     scales: q.scales, min_votes: q.votes,
                     // Only meaningful to the road model; the server hands each
                     // task the parameters it knows and ignores the rest.
@@ -1453,38 +1595,72 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         }
     };
 
+    /*
+     * Export every attribute the features carry, not a hand-picked few.
+     *
+     * This used to rebuild each feature's properties from scratch as
+     * `{building_id, area_m2}` plus a height block. Everything else the
+     * server had attached was dropped on the floor - so a road run exported
+     * corridors with no RD_ID, no recorded width and no finding; a change run
+     * exported polygons with no verdict, no confidence and no record match;
+     * and a building run exported footprints with none of the department's
+     * fields, which are the whole point of the attribute pass. The file
+     * opened, and it was empty of everything worth having. That is what "the
+     * export does not work" meant.
+     *
+     * Now it carries the department's own fields first, in the issued order,
+     * then our analytic fields, and drops only the keys this panel invented
+     * for drawing.
+     */
     const exportGeoJSON = () => {
-        // Export what the pipeline settled on, not the in-flight outline.
+        const feats = featsRef.current;
+        if (!feats.length) {
+            setErr("Nothing to export yet - run a model first.");
+            return;
+        }
         const out = {
             type: "FeatureCollection",
-            features: featsRef.current.map((f, i) => {
-                const p = f.properties;
-                const out = { building_id: i + 1, area_m2: p.area_m2 ?? null };
-                // Only once measured, so an export without heights carries no
-                // empty columns implying the question was asked and answered.
-                if (p.height_m != null || p.quality) {
-                    Object.assign(out, {
-                        height_m: p.height_m ?? null,
-                        floors: p.floors ?? null,
-                        floor_label: p.floor_label ?? null,
-                        ground_elev_m: p.ground_elev_m ?? null,
-                        roof_elev_m: p.roof_elev_m ?? null,
-                        height_source: p.height_source ?? null,
-                        quality: p.quality ?? null,
-                    });
-                }
-                return {
-                    type: "Feature",
-                    geometry: p._reg ? ring(p._reg) : f.geometry,
-                    properties: out,
-                };
-            }),
+            // Named so QGIS and ArcGIS read the coordinates as lon/lat rather
+            // than guessing. The map works in WGS84, so that is what these are.
+            crs: { type: "name", properties: { name: "urn:ogc:def:crs:OGC:1.3:CRS84" } },
+            features: feats.map((f, i) => ({
+                type: "Feature",
+                geometry: f.properties._reg ? ring(f.properties._reg) : f.geometry,
+                properties: exportProps(f.properties, i),
+            })),
         };
-        const a = document.createElement("a");
-        a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 1)], { type: "application/geo+json" }));
-        a.download = `area_${task}_${job?.id || handoff?.name || "result"}.geojson`;
-        a.click();
-        URL.revokeObjectURL(a.href);
+        const name = `urbanly_${task}_${job?.id || handoff?.name || "result"}.geojson`;
+        download(new Blob([JSON.stringify(out, null, 1)],
+                          { type: "application/geo+json" }), name);
+    };
+
+    /*
+     * The same features as a flat table, because a download that opens in
+     * Excel is what a reviewer with no GIS actually asks for. One row per
+     * feature, one column per attribute present anywhere in the set - a
+     * feature missing an attribute leaves the cell empty rather than shifting
+     * the row.
+     */
+    const exportCSV = () => {
+        const feats = featsRef.current;
+        if (!feats.length) {
+            setErr("Nothing to export yet - run a model first.");
+            return;
+        }
+        const rows = feats.map((f, i) => exportProps(f.properties, i));
+        const cols = [];
+        for (const r of rows) for (const k of Object.keys(r)) {
+            if (!cols.includes(k)) cols.push(k);
+        }
+        const cell = (v) => {
+            if (v == null) return "";
+            const s = String(v);
+            return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+        };
+        const csv = [cols.join(","),
+                     ...rows.map((r) => cols.map((c) => cell(r[c])).join(","))].join("\n");
+        download(new Blob([`﻿${csv}`], { type: "text/csv;charset=utf-8" }),
+                 `urbanly_${task}_${job?.id || handoff?.name || "result"}.csv`);
     };
 
     const list = tasks.length ? tasks : [{ id: "hisup", label: "Building delineation", note: "individual footprints" }];
@@ -1639,7 +1815,49 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 </div>
             )}
 
-            {!fixedEpochs && imagery.length > 1 && (
+            {/* Floor change: which two records to compare. Both default to
+                the original pair, so leaving them alone runs exactly the
+                model that ran before. */}
+            {wantsEpochPick && (
+                <div className="space-y-1">
+                    <select value={epochA} onChange={(e) => setEpochA(e.target.value)}
+                            disabled={running}
+                            className="w-full rounded-md px-2 py-1.5 text-[11px]"
+                            style={{ background: "var(--surface)", border: "1px solid var(--line)",
+                                     color: "var(--text-primary)" }}>
+                        {(taskEpochs || []).map((e) => (
+                            <option key={e.id} value={e.id}>
+                                A · {e.label}{e.gsd_m ? ` — ${Number(e.gsd_m).toFixed(2)} m` : ""}
+                            </option>
+                        ))}
+                    </select>
+                    <select value={epochB} onChange={(e) => setEpochB(e.target.value)}
+                            disabled={running}
+                            className="w-full rounded-md px-2 py-1.5 text-[11px]"
+                            style={{ background: "var(--surface)", border: "1px solid var(--line)",
+                                     color: "var(--text-primary)" }}>
+                        {epochsB.map((e) => (
+                            <option key={e.id} value={e.id}>
+                                B · {e.label}{e.gsd_m ? ` — ${Number(e.gsd_m).toFixed(2)} m` : ""}
+                            </option>
+                        ))}
+                    </select>
+                    {epochA === epochB && (
+                        <p className="text-[10px]" style={{ color: "var(--warn, #F5A524)" }}>
+                            Pick two different records.
+                        </p>
+                    )}
+                    {epochA !== "survey_2017" && (
+                        <p className="text-[10px]" style={{ color: "var(--text-dim)" }}>
+                            Both sides measured from a surface model — neither floor count
+                            was counted on the ground, so the bar a change must clear is
+                            measured from the buildings that did not change.
+                        </p>
+                    )}
+                </div>
+            )}
+
+            {!fixedEpochs && !wantsEpochPick && imagery.length > 1 && (
                 <select value={imageryId} onChange={(e) => setImageryId(e.target.value)}
                         disabled={running}
                         className="w-full rounded-md px-2 py-1.5 text-[11px]"
@@ -1831,7 +2049,14 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             {task === "hisup" ? " buildings" : " features"}
                         </span>
                         {(done || !running) && (
-                            <Button onClick={exportGeoJSON}><Download size={12} /> Export</Button>
+                            <span className="flex items-center gap-1">
+                                <Button onClick={exportGeoJSON}>
+                                    <Download size={12} /> GeoJSON
+                                </Button>
+                                <Button onClick={exportCSV}>
+                                    <Download size={12} /> CSV
+                                </Button>
+                            </span>
                         )}
                     </div>
                     {/* Land-use runs return several classes; say which. */}

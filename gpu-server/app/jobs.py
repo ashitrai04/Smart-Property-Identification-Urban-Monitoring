@@ -640,8 +640,15 @@ def _road_summary(roads, m_surf, n_surf, m_cl, n_cl, cprops):
     return out
 
 
-def _measure_heights(geoms, crs, want=True):
+def _measure_heights(geoms, crs, want=True, epoch=None):
     """height_m / mean / quality per footprint, or None. Never raises.
+
+    `epoch` names the elevation survey to measure against. It matters more
+    than it looks: the height server holds three surveys years apart, and
+    measuring a 2026 footprint against the 2022 drone flight returns a
+    four-year-old height under this year's label - and returns nothing at all
+    outside the flight. The caller resolves it from the imagery's own capture
+    date, so a 2017 building is measured on the 2017 surface.
 
     The DSM lives on another machine that is off more often than not, so a
     height is an enrichment and never a precondition: a window whose heights
@@ -658,7 +665,7 @@ def _measure_heights(geoms, crs, want=True):
         wgs = gpd.GeoSeries(list(geoms), crs=crs).to_crs(4326)
         feats = [{"type": "Feature", "geometry": g.__geo_interface__,
                   "properties": {}} for g in wgs]
-        rows, status = H.enrich(feats)
+        rows, status = H.enrich(feats, epoch=epoch)
         if (status or {}).get("state") in ("failed", "not_configured", "error"):
             return None
         return [r.get("properties") or {} for r in rows]
@@ -708,6 +715,17 @@ def _run_hisup(job, img, out_dir):
     # belong to the checkpoint, not to the task: the drone floor of 18.6 m2
     # is six times the suite's 35 px2 at 30 cm.
     core_m2 = float(params.get("core_m2") or _vspec.get("core_m2") or B.CORE_M2)
+    # The smallest footprint allowed OUT, which is a different question from
+    # the smallest core the detector needs to commit to one. Both are job
+    # parameters so a run can be opened up deliberately; passing 0 turns the
+    # rule off rather than falling back to the default, so "no floor" stays
+    # expressible.
+    min_bldg_m2 = params.get("min_area_m2")
+    min_bldg_m2 = (B.MIN_BUILDING_M2 if min_bldg_m2 is None
+                   else float(min_bldg_m2))
+    min_bldg_w = params.get("min_width_m")
+    min_bldg_w = (B.MIN_BUILDING_WIDTH_M if min_bldg_w is None
+                  else float(min_bldg_w))
     tile_px = params.get("tile_px") or _vspec.get("tile") or B.TILE
     overlap_px = params.get("overlap_px")
     if overlap_px is None:
@@ -727,19 +745,42 @@ def _run_hisup(job, img, out_dir):
     want_repair = bool(params.get("repair", True))
     work = float(params.get("work_gsd_m") or _vspec.get("work") or 0.125)
     # Heights turn a footprint into a floor count, which is an issued field.
-    # Default on: the call is cheap when the DSM machine answers and a no-op
-    # when it does not, and TFLOR left empty for want of asking is worse than
-    # TFLOR left empty because nothing could be measured.
-    # Heights come from the Ongole DRONE survey's DSM and DTM - one epoch,
-    # one flight, the drone footprint. Measuring a 2026 satellite footprint
-    # against a 2022 drone surface produces a number that looks measured and
-    # is not: a different epoch, and outside the flight it is nothing at all.
-    # So heights are offered for drone imagery and withheld for satellite,
-    # unless the caller asks for them explicitly. A blank TFLOR is better
-    # than a confident wrong one on an issued record.
+    #
+    # This used to be "drone imagery only", and that rule was right for the
+    # data we had at the time: one elevation survey existed, the 2022 drone
+    # flight, so a 2017 or 2026 satellite footprint could only be measured
+    # against a surface from a different decade and a different sensor,
+    # covering only the flight footprint. Measuring it anyway produces a
+    # number that looks measured and is not.
+    #
+    # The host now serves three surveys - 2017 satellite nDSM, 2022 drone
+    # DSM/DTM, 2026 satellite nDSM - so the rule can be the one it always
+    # should have been: measure each footprint against the elevation survey
+    # that matches the picture it was found in. `epoch_for` does that match,
+    # by platform first and then nearest year, and returns nothing rather
+    # than something approximate when no survey is close enough. So a
+    # satellite run now gets heights when a satellite surface of its own
+    # vintage exists, and still gets none when one does not - which is the
+    # distinction that matters, not the sensor.
+    #
+    # Note on what those satellite heights mean: the 2017 nDSM was
+    # synthesised from the survey's storey count at 3.4 m per floor, so a
+    # height off it is a floor count in metres' clothing - good to one
+    # storey, meaningless below that. Every feature carries `height_epoch`,
+    # so a reader can always tell which surface answered.
+    height_epoch = params.get("height_epoch")
+    if height_epoch is None:
+        try:
+            import height as _H
+            height_epoch = _H.epoch_for(year=_epoch_year(img),
+                                        platform=img.get("kind"))
+        except Exception as e:
+            print("[height] could not resolve an epoch for this imagery: %s"
+                  % e, flush=True)
+            height_epoch = None
     want_height = params.get("height")
     if want_height is None:
-        want_height = hisup_variant != "satellite"
+        want_height = height_epoch is not None
     want_height = bool(want_height)
     clip_aoi = bool(params.get("clip_aoi", False))
     # `hisup_only` forces the plain HiSup path on satellite too, for
@@ -787,6 +828,7 @@ def _run_hisup(job, img, out_dir):
         survey_ctx, estates_ctx, roads_ctx = _use_context(aoi, src.crs)
         use_tally = {}
         repair_tally = {}
+        small_tally = {}        # footprints too small or too thin to be buildings
         written = []            # every footprint already written, for seams
         total = 0
         unrecorded = 0      # footprints with no surveyed record under them
@@ -925,6 +967,33 @@ def _run_hisup(job, img, out_dir):
                              else g)
                             for g, r in cut if g.geom_type == "Polygon"
                             and not g.is_empty]
+            # Is the thing we drew big enough to be a building at all.
+            #
+            # This runs before the repair, the attribution and the height
+            # call, for the same reason the repair does: a footprint about to
+            # be dropped should not cost a survey lookup or a DSM call. See
+            # buildings.MIN_BUILDING_M2 for where the two numbers come from -
+            # both are measured against the department's own 48,968 records,
+            # and together they cost about one recorded building in a hundred.
+            #
+            # Dropped here rather than inside the detector so the count is
+            # reportable: "the model found 67 things and 14 of them were too
+            # small to be buildings" is a statement an operator can check,
+            # while a quieter threshold inside the extractor is not.
+            if geoms and (min_bldg_m2 > 0 or min_bldg_w > 0):
+                kept = []
+                for g, r in zip(geoms, raws):
+                    per = float(g.length) or 1.0
+                    if g.area < min_bldg_m2:
+                        small_tally["too_small"] = small_tally.get("too_small", 0) + 1
+                        continue
+                    if (4.0 * g.area / per) < min_bldg_w:
+                        small_tally["too_narrow"] = small_tally.get("too_narrow", 0) + 1
+                        continue
+                    kept.append((g, r))
+                geoms = [g for g, _ in kept]
+                raws = [r for _, r in kept]
+
             # Before anything is attributed or measured: a footprint that is
             # about to be dropped should not cost a survey lookup or a DSM
             # call, and its ward must not be handed to the row after it.
@@ -960,7 +1029,8 @@ def _run_hisup(job, img, out_dir):
                 attrs = _detected_attrs(geoms, src.crs, survey_ctx, estates_ctx,
                                         roads=roads_ctx, source_date=epoch_date,
                                         mint_from=total)
-                heights = _measure_heights(geoms, src.crs, want=want_height)
+                heights = _measure_heights(geoms, src.crs, want=want_height,
+                                           epoch=height_epoch)
                 if heights is not None:
                     measured += sum(1 for h in heights
                                     if h.get("height_m") is not None)
@@ -1011,6 +1081,20 @@ def _run_hisup(job, img, out_dir):
                                "score_hi": score_hi, "score_lo": score_lo,
                                "conf": suite_conf if suite_conf is not None
                                else "module default"}
+    stats["min_size"] = {
+        "min_area_m2": min_bldg_m2,
+        "min_width_m": min_bldg_w,
+        "dropped": dict(small_tally),
+        "n_dropped": sum(small_tally.values()),
+        "note": ("A footprint smaller than %.0f m2, or narrower than %.1f m "
+                 "across, is not reported as a building. Measured against "
+                 "the department's 48,968 surveyed buildings, those two "
+                 "floors exclude 1.03%% and 0.43%% of real records "
+                 "respectively - the detector's own floor of 3.15 m2 "
+                 "excluded four of them, which is why wall corners and shed "
+                 "fragments were coming through."
+                 % (min_bldg_m2, min_bldg_w)),
+    } if (min_bldg_m2 > 0 or min_bldg_w > 0) else {"state": "off"}
     if want_repair:
         stats["overlap_repair"] = dict(
             repair_tally,
@@ -1040,11 +1124,27 @@ def _run_hisup(job, img, out_dir):
     if want_height and total:
         stats["height"] = {
             "measured": measured, "of": total,
-            "note": ("TFLOR is the surveyed floor count where the footprint "
-                     "matched a record, and a calibrated estimate from the "
-                     "2022 surface model otherwise. Footprints under tree "
-                     "cover return no height and are left without a count "
-                     "rather than given a guessed one."),
+            "epoch": height_epoch or "the server's default surface",
+            "note": ("Measured against %s - the elevation survey matching "
+                     "this imagery's own date, not whichever one the server "
+                     "happens to default to. TFLOR is the surveyed floor "
+                     "count where the footprint matched a record, and a "
+                     "calibrated estimate from that surface otherwise. "
+                     "Footprints under tree cover return no height and are "
+                     "left without a count rather than given a guessed one."
+                     % (height_epoch or "the server's default surface")),
+        }
+    elif total:
+        # Say why, rather than leaving the panel to infer it from silence.
+        # "No surface of this vintage is served" and "the DSM machine is off"
+        # need different things done about them.
+        stats["height"] = {
+            "measured": 0, "of": total, "epoch": None,
+            "note": ("No heights: this host serves no elevation survey "
+                     "matching %s imagery of %s. Register one in the height "
+                     "server's epochs.json, or pass height_epoch to measure "
+                     "against a survey of another date deliberately."
+                     % (img.get("kind") or "this", _epoch_year(img) or "this date")),
         }
     return {"layers": sink.counts, "stats": stats}
 
@@ -2751,52 +2851,155 @@ def _run_floorchange(job, img, out_dir):
             print(f"[floorchange] context layers unreadable, continuing without: {e}",
                   flush=True)
 
-    # Measure 2022. The height server wants EPSG:4326 and answers in input
-    # order, so the join back is positional - see height.enrich.
+    # ── which two records are being compared ─────────────────────
+    #
+    # This model began with one possible answer: floors counted by the ULB in
+    # 2017, against height measured from the 2022 drone flight, because that
+    # flight was the only elevation surface the host held. The label said
+    # "2017 -> 2022" and the note said an epoch pick was meaningless, and
+    # both were true at the time.
+    #
+    # The host now serves three surfaces - a 2017 satellite nDSM, the 2022
+    # drone DSM/DTM and a 2026 satellite nDSM - so a floor count can be taken
+    # from any of them, and a change can be read between any two. The pick is
+    # therefore real, and refusing it would be refusing data we hold.
+    #
+    # EPOCH_A may be the survey, in which case the earlier floor count is the
+    # one the ULB recorded and the comparison is a record against a
+    # measurement - the original model, unchanged, still the default, and
+    # still the only one where the earlier number was counted rather than
+    # inferred. Otherwise both sides are measured, and the comparison is one
+    # surface against another.
+    SURVEY = "survey_2017"
+    epoch_a = str(params.get("epoch_a") or SURVEY)
+    epoch_b = params.get("epoch_b")
+    if not epoch_b:
+        # The drone flight stays the default later epoch: it is the surface
+        # this model's thresholds were calibrated against.
+        epoch_b = H.epoch_for(year=2022, platform="drone") or "drone22"
+    epoch_b = str(epoch_b)
+    if epoch_a == epoch_b:
+        raise ValueError("pick two different records to compare")
+
+    known = {e.get("key"): e for e in H.epochs() if e.get("ready")}
+    for key in ([epoch_a] if epoch_a != SURVEY else []) + [epoch_b]:
+        if key not in known:
+            raise ValueError(
+                "%s is not an elevation survey this host serves. It has %s, "
+                "and the 2017 municipal survey as %s."
+                % (key, ", ".join(sorted(known)) or "none", SURVEY))
+
+    def _measure(label):
+        """Height per surveyed footprint against one elevation survey."""
+        wgs_ = gdf.to_crs(4326)
+        feats_ = [{"type": "Feature", "geometry": g.__geo_interface__,
+                   "properties": {}} for g in wgs_.geometry]
+        print("[floorchange] measuring {:,} footprints against {}"
+              .format(len(feats_), label), flush=True)
+        rows_, status_ = H.enrich(feats_, epoch=label)
+        if len(rows_) != len(gdf):
+            raise ValueError("height server returned %d rows for %d footprints "
+                             "against %s; refusing to join by position"
+                             % (len(rows_), len(gdf), label))
+        # Without this the job still "succeeds": every height comes back None,
+        # every building is filed unassessed, and the map shows a clean empty
+        # result for what is actually an unreachable DSM machine.
+        # "partial" is the normal state, not a fault: a footprint under a tree
+        # or with too few DSM pixels legitimately comes back without a height,
+        # and classify() files those as unassessed. Only a dead or absent
+        # server is an error - those three states mean nothing got measured.
+        if (status_ or {}).get("state") in ("failed", "not_configured", "error"):
+            raise ValueError(
+                "the %s heights could not be measured - the height server said %s%s"
+                ". This tool needs the DSM machine awake; it is the only "
+                "source of that epoch."
+                % (label, (status_ or {}).get("state"),
+                   ": " + status_["detail"] if (status_ or {}).get("detail") else ""))
+        return rows_, status_
+
+    # The height server wants EPSG:4326 and answers in input order, so every
+    # join back below is positional - see height.enrich.
     _progress(job["id"], 0.10)
-    wgs = gdf.to_crs(4326)
-    feats = [{"type": "Feature", "geometry": g.__geo_interface__, "properties": {}}
-             for g in wgs.geometry]
-    print(f"[floorchange] measuring {len(feats):,} footprints against the 2022 DSM",
-          flush=True)
-    # enrich returns (features, status) and fills properties in place, keeping
-    # input order - so the join below is positional, as its docstring promises.
-    rows, hstatus = H.enrich(feats)
-    if len(rows) != len(gdf):
-        raise ValueError(f"height server returned {len(rows)} rows for "
-                         f"{len(gdf)} footprints; refusing to join by position")
-    # Without this the job still "succeeds": every height comes back None,
-    # every building is filed unassessed, and the map shows a clean empty
-    # result for what is actually an unreachable DSM machine.
-    # "partial" is the normal state, not a fault: a footprint under a tree or
-    # with too few DSM pixels legitimately comes back without a height, and
-    # classify() files those as unassessed. Only a dead or absent server is
-    # an error - those three states mean no building got measured.
-    if (hstatus or {}).get("state") in ("failed", "not_configured", "error"):
-        raise ValueError(
-            "the 2022 heights could not be measured - the height server said "
-            f"{hstatus.get('state')}"
-            + (f": {hstatus.get('detail')}" if hstatus.get("detail") else "")
-            + ". This tool needs the DSM machine awake; it is the only source "
-              "of the 2022 epoch.")
-    _progress(job["id"], 0.70)
+    rows, hstatus = _measure(epoch_b)
+    _progress(job["id"], 0.60)
 
     gdf = gdf.reset_index(drop=True)
-    gdf["height_2022_m"] = [r["properties"].get("height_m") for r in rows]
+    # Named for the record they hold, not for a year: the later epoch is a
+    # pick now, and a column called height_2022_m holding a 2026 measurement
+    # is the kind of thing that survives into a handover unnoticed.
+    gdf["height_b_m"] = [r["properties"].get("height_m") for r in rows]
     gdf["quality"] = [r["properties"].get("quality") for r in rows]
-    gdf["mean_height_2022_m"] = [r["properties"].get("mean_height_m") for r in rows]
-    gdf["floors_2022_est"] = [FC.floors_from_height(h) for h in gdf["height_2022_m"]]
-    verdicts = [FC.classify(f17, h, q, m) for f17, h, q, m
-                in zip(gdf["floors_2017"], gdf["height_2022_m"], gdf["quality"],
-                       gdf["mean_height_2022_m"])]
+    gdf["mean_height_b_m"] = [r["properties"].get("mean_height_m") for r in rows]
+    gdf["floors_b_est"] = [FC.floors_from_height(h) for h in gdf["height_b_m"]]
+    # The old spellings stay as aliases while the default pair is the old
+    # pair, so a saved map style, a report template or a QGIS project that
+    # reads height_2022_m keeps working.
+    if epoch_b in ("drone22", "dsm_2022"):
+        gdf["height_2022_m"] = gdf["height_b_m"]
+        gdf["mean_height_2022_m"] = gdf["mean_height_b_m"]
+        gdf["floors_2022_est"] = gdf["floors_b_est"]
+
+    if epoch_a == SURVEY:
+        # The original comparison: a counted floor against a measured height.
+        # classify() knows that the earlier number is a CLASS, not a
+        # measurement, and only calls a building grown where the later height
+        # is an outlier for that class - which is the right test when one
+        # side was counted and the other inferred.
+        gdf["floors_a"] = gdf["floors_2017"]
+        gdf["height_a_m"] = None
+        verdicts = [FC.classify(fa, h, q, m) for fa, h, q, m
+                    in zip(gdf["floors_a"], gdf["height_b_m"], gdf["quality"],
+                           gdf["mean_height_b_m"])]
+        calib = None
+    else:
+        # Two measured surfaces. The earlier number is now an estimate too, so
+        # the class-outlier test no longer applies: both sides carry the same
+        # kind of error, and what separates a real storey from that error is
+        # the scatter of the buildings that did not change. That is exactly
+        # what the change pass calibrates, so the same code does it here
+        # rather than a second rule that could disagree with the first.
+        import heightchange as HC
+        rows_a, hstatus_a = _measure(epoch_a)
+        gdf["height_a_m"] = [r["properties"].get("height_m") for r in rows_a]
+        gdf["quality_a"] = [r["properties"].get("quality") for r in rows_a]
+        gdf["floors_a"] = [FC.floors_from_height(h) for h in gdf["height_a_m"]]
+        hstatus = {"epoch_b": hstatus, "epoch_a": hstatus_a}
+        calib = HC.calibrate([(a, b) for a, b in
+                              zip(gdf["height_a_m"], gdf["height_b_m"])
+                              if a is not None and b is not None])
+        bar = float(calib.get("bar_m") or HC.MIN_DELTA_M)
+        off = float(calib.get("offset_m") or 0.0)
+        verdicts = []
+        for a, b, q in zip(gdf["height_a_m"], gdf["height_b_m"], gdf["quality"]):
+            if a is None or b is None:
+                verdicts.append(("unassessed", "none",
+                                 "not measurable on both surfaces"))
+                continue
+            # The offset between the two surfaces is removed before the
+            # comparison; what is left is the part that is about the building.
+            d = (b - a) - off
+            if abs(d) < bar:
+                verdicts.append(("consistent", "medium",
+                                 "the two surfaces agree to within this "
+                                 "scene's own noise (%.2f m)" % bar))
+            elif d > 0:
+                verdicts.append(("vertical-growth", "medium",
+                                 "stands %.2f m taller on %s, past the "
+                                 "%.2f m bar" % (d, epoch_b, bar)))
+            else:
+                verdicts.append(("possible-removal", "medium",
+                                 "stands %.2f m shorter on %s, past the "
+                                 "%.2f m bar" % (-d, epoch_b, bar)))
     gdf["verdict"] = [v[0] for v in verdicts]
     gdf["confidence"] = [v[1] for v in verdicts]
     gdf["note"] = [v[2] for v in verdicts]
     # Shown only where a verdict rests on it, so nobody reads a delta of +1 as
     # a finding when the module has just called the building consistent.
     gdf["floor_delta"] = [
-        (int(e) - int(f)) if (e is not None and str(v) != "unassessed") else None
-        for e, f, v in zip(gdf["floors_2022_est"], gdf["floors_2017"], gdf["verdict"])]
+        (int(e) - int(f)) if (e is not None and f is not None
+                              and e == e and f == f and str(v) != "unassessed")
+        else None
+        for e, f, v in zip(gdf["floors_b_est"], gdf["floors_a"], gdf["verdict"])]
 
     gdf = FC.enrich_context(gdf, industrial, municipal)
     _progress(job["id"], 0.80)
@@ -2847,10 +3050,20 @@ def _run_floorchange(job, img, out_dir):
                 **DM.coerce_record(rec),
                 "verdict": name, "confidence": r.confidence, "note": r.note,
                 "floors_2017": _i(r.floors_2017) or 0,
-                "floors_2022_est": _i(r.floors_2022_est),
+                # The pair actually compared, named on every feature so a
+                # popup, a report and a handover file can never attribute a
+                # measurement to the wrong survey.
+                "epoch_a": epoch_a, "epoch_b": epoch_b,
+                "floors_a": _i(getattr(r, "floors_a", None)),
+                "floors_b_est": _i(getattr(r, "floors_b_est", None)),
                 "floor_delta": _i(r.floor_delta),
-                "height_2022_m": _f(r.height_2022_m),
-                "mean_height_2022_m": _f(r.mean_height_2022_m),
+                "height_a_m": _f(getattr(r, "height_a_m", None)),
+                "height_b_m": _f(getattr(r, "height_b_m", None)),
+                # Kept under the old names too while the default pair is the
+                # old pair, so nothing downstream that reads them breaks.
+                "floors_2022_est": _i(getattr(r, "floors_2022_est", None)),
+                "height_2022_m": _f(getattr(r, "height_2022_m", None)),
+                "mean_height_2022_m": _f(getattr(r, "mean_height_2022_m", None)),
                 "measurement_quality": r.quality,
                 "lu_class": r.lu_class, "luse_det": r.luse_det,
                 "industrial_zone": r.industrial_zone,
@@ -2889,10 +3102,42 @@ def _run_floorchange(job, img, out_dir):
                        "pct": round(100.0 * flagged / n, 1) if n else 0.0}
 
     _progress(job["id"], 1.0)
+    def _ep(key):
+        if key == SURVEY:
+            return {"key": key, "name": "2017 municipal survey",
+                    "source": "surveyed floor count", "year": 2017}
+        e = known.get(key) or {}
+        return {"key": key, "name": e.get("label") or key,
+                "source": "height measured from the surface model",
+                "year": e.get("year"), "platform": e.get("platform"),
+                "gsd_m": e.get("gsd_m"), "note": e.get("note")}
+
+    if epoch_a == SURVEY:
+        caveat = ("2017 floors were surveyed, the later floors are estimated "
+                  "from a surface model. One side was counted and the other "
+                  "inferred, so a per-building disagreement cannot be "
+                  "separated into real growth and measurement error. Read "
+                  "the ward table, not the pins.")
+        calibration = {"cuts_m": FC.CUTS, "baseline_flag_rate_pct": 15,
+                       "exact_agreement_pct": 54,
+                       "basis": "recorded floor class vs measured height"}
+    else:
+        caveat = ("Both floor counts are estimated from surface models, so "
+                  "neither side was counted on the ground. The bar a change "
+                  "must clear is measured from the buildings that did not "
+                  "change in this scene, which is the only thing that "
+                  "separates a real storey from the difference between two "
+                  "surfaces. Where the two surfaces were built the same way "
+                  "- a storey count at a fixed height per floor - the "
+                  "calibration says so rather than reporting a perfect "
+                  "agreement it has not earned.")
+        calibration = dict(calib or {},
+                           basis="measured height on both surfaces")
+
     stats = {
         "model": "floorchange", "kind": "building",
-        "epoch_a": {"name": "2017 municipal survey", "source": "surveyed floor count"},
-        "epoch_b": {"name": "2022 drone DSM", "source": "measured height"},
+        "epoch_a": _ep(epoch_a),
+        "epoch_b": _ep(epoch_b),
         "surveyed_in_aoi": int(len(gdf)),
         "assessed": int(len(assessed)),
         "features": totals,
@@ -2900,13 +3145,9 @@ def _run_floorchange(job, img, out_dir):
         "by_ward": dict(sorted(by_ward.items(), key=lambda kv: -kv[1]["pct"])),
         "by_land_use": by_use,
         "in_industrial_zone": int(gdf["in_industrial_zone"].sum()),
-        "calibration": {"cuts_m": FC.CUTS, "baseline_flag_rate_pct": 15,
-                        "exact_agreement_pct": 54},
+        "calibration": calibration,
         "height_server": hstatus,
-        "caveat": ("2017 floors were surveyed, 2022 floors are estimated from a "
-                   "surface model. There is no 2017 DSM, so a per-building "
-                   "disagreement cannot be separated into real growth and "
-                   "measurement error. Read the ward table, not the pins."),
+        "caveat": caveat,
     }
     return {"layers": totals, "stats": stats}
 
@@ -2991,6 +3232,53 @@ def _run_openplot(job, img, out_dir):
             continue
         keep_g.append(g); keep_p.append(p)
 
+    # Square the boundaries up, the same way a building footprint is squared.
+    #
+    # A mask traced straight off the segmenter is a staircase of 19.5 cm
+    # pixels with tree and shadow bumps along every edge, and a plot drawn
+    # that way does not look like a parcel - which is what it is. The same
+    # regularizer HiSup's footprints go through fits here for the same
+    # reason: a plot boundary is a surveyed line, so it is straight, and its
+    # corners are square far more often than not.
+    #
+    # Three differences from the building call, all because a plot is bigger
+    # than a roof and its neighbours are a whole block:
+    #   neighbour_m 40, not 25 - plots in one block share an orientation over
+    #     a longer span than houses on one street
+    #   min_edge 2.0 m, not 0.8 - a 1 m jog in a 600 m2 parcel is mask noise
+    #   open_m 0.8 m - trims the bumps a tree canopy leaves on an edge
+    # Run after the de-duplication so the neighbour vote sees every plot that
+    # survived, not a tile's worth at a time.
+    #
+    # Geometries here are already in the raster's metre CRS (the shapes() call
+    # above is given a map transform), so these are metres, not pixels - the
+    # building call divides by gsd because it regularizes in pixel space.
+    reg_tally = {}
+    if bool(params.get("regularize", True)) and keep_g:
+        try:
+            from regularize import regularize_all
+            reg, methods = regularize_all(keep_g, neighbour_m=40.0, simplify=0.5,
+                                          min_edge=2.0, min_iou=0.65, open_m=0.8)
+            for i, (r, m) in enumerate(zip(reg, methods)):
+                if r is None or r.is_empty or r.geom_type != "Polygon":
+                    keep_p[i]["boundary"] = "traced"
+                    continue
+                # Clip back inside the drawn area: squaring a corner can push
+                # an edge out past the AOI the operator drew.
+                r = r.intersection(aoi)
+                if r.is_empty or r.geom_type != "Polygon":
+                    keep_p[i]["boundary"] = "traced"
+                    continue
+                keep_g[i] = r
+                keep_p[i]["area_m2"] = round(r.area, 1)
+                keep_p[i]["boundary"] = m
+                reg_tally[m] = reg_tally.get(m, 0) + 1
+        except Exception as e:
+            print(f"[openplot] boundary regularization skipped: {e}", flush=True)
+    else:
+        for p in keep_p:
+            p["boundary"] = "traced"
+
     sink = _Sink(out_dir / "results.gpkg", src.crs)
     sink.add("open_plots", keep_g, keep_p)
     _progress(job["id"], 1.0)
@@ -2998,4 +3286,19 @@ def _run_openplot(job, img, out_dir):
     return {"layers": sink.counts,
             "stats": {"model": "openplot", "work_gsd_m": work, "windows": len(cells),
                       "plots": len(keep_g), "area_m2": total,
-                      "area_ha": round(total / 1e4, 3), "score_thr": score_thr}}
+                      "area_ha": round(total / 1e4, 3), "score_thr": score_thr,
+                      "boundary": dict(
+                          reg_tally,
+                          note=("Plot boundaries are squared up the same way "
+                                "building footprints are: the traced mask is "
+                                "simplified, turned to its own dominant "
+                                "direction, rebuilt from straight edges, and "
+                                "kept only where it still matches the traced "
+                                "shape. `rectilinear` means that worked, "
+                                "`rectangle` that the plot was near enough a "
+                                "box to use one, `simplified` that the "
+                                "straightened outline disagreed with the "
+                                "trace and the smoothed trace was kept "
+                                "instead. Every plot says which, in "
+                                "`boundary`.")) if reg_tally else
+                                {"state": "off"}}}

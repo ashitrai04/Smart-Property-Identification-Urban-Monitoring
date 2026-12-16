@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import mapboxgl from "mapbox-gl";
 import { MessageSquare, Send, X, Play, Square, Sparkles, MapPin } from "lucide-react";
 import { gpuBase, probeGpu, useGpuStatus } from "../lib/modelApi";
+import { registerTour, unregisterTour } from "../tour/tourBus";
+import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
 
 /*
  * "Ask the survey" — a question in English, answered from the road knowledge
@@ -47,8 +49,8 @@ export default function AskPanel({ getMap }) {
         const map = getMap?.();
         if (!map) return;
         for (const id of [`${SRC}-line`, `${SRC}-glow`, `${PIN}-dot`, `${PIN}-label`, CAR])
-            if (map.getLayer(id)) map.removeLayer(id);
-        for (const id of [SRC, PIN, CAR]) if (map.getSource(id)) map.removeSource(id);
+            if (hasLayer(map, id)) map.removeLayer(id);
+        for (const id of [SRC, PIN, CAR]) if (hasSource(map, id)) map.removeSource(id);
     }, [getMap]);
 
     /* Draw the answer: the road itself, a numbered pin per road, and fit to it. */
@@ -171,10 +173,10 @@ export default function AskPanel({ getMap }) {
         drive.current.stop = true;
         const map = getMap?.();
         if (map) {
-            if (map.getLayer(CAR)) map.removeLayer(CAR);
-            if (map.getSource(CAR)) map.removeSource(CAR);
-            if (map.getLayer(IMG)) map.removeLayer(IMG);
-            if (map.getSource(IMG)) map.removeSource(IMG);
+            if (hasLayer(map, CAR)) map.removeLayer(CAR);
+            if (hasSource(map, CAR)) map.removeSource(CAR);
+            if (hasLayer(map, IMG)) map.removeLayer(IMG);
+            if (hasSource(map, IMG)) map.removeSource(IMG);
         }
         setDriving(null);
         setStep(null);
@@ -190,7 +192,7 @@ export default function AskPanel({ getMap }) {
 
         // Put the drone imagery under it. At z20 the basemap is a blur, and a
         // story about potholes has to show the pothole.
-        if (!map.getSource(IMG)) {
+        if (!hasSource(map, IMG)) {
             try {
                 const imgs = await (await fetch(`${gpuBase()}/imagery`)).json();
                 const hit = imgs.find((im) => {
@@ -202,7 +204,7 @@ export default function AskPanel({ getMap }) {
                     map.addSource(IMG, { type: "raster", tileSize: 512, maxzoom: 21,
                         bounds: hit.bounds,
                         tiles: [`${gpuBase()}/imagery/${hit.id}/tiles/{z}/{x}/{y}.webp?size=512`] });
-                    const under = map.getLayer(`${SRC}-glow`) ? `${SRC}-glow` : undefined;
+                    const under = hasLayer(map, `${SRC}-glow`) ? `${SRC}-glow` : undefined;
                     map.addLayer({ id: IMG, type: "raster", source: IMG,
                         paint: { "raster-opacity": 1 } }, under);
                 }
@@ -213,7 +215,7 @@ export default function AskPanel({ getMap }) {
         setDriving(r.road);
 
         // the potholes themselves, so the story has something to point at
-        if (!map.getSource(CAR)) {
+        if (!hasSource(map, CAR)) {
             map.addSource(CAR, { type: "geojson", data: { type: "FeatureCollection", features: [] } });
             map.addLayer({ id: CAR, type: "circle", source: CAR,
                 paint: { "circle-radius": ["case", ["==", ["get", "on"], 1], 15, 7],
@@ -230,7 +232,7 @@ export default function AskPanel({ getMap }) {
             }
             const p = list[i];
             setStep({ i: i + 1, n: list.length, p, road: r.road });
-            map.getSource(CAR)?.setData({
+            getSourceSafe(map, CAR)?.setData({
                 type: "FeatureCollection",
                 features: list.map((x, k) => ({
                     type: "Feature", properties: { on: k === i ? 1 : 0 },
@@ -255,8 +257,28 @@ export default function AskPanel({ getMap }) {
         try {
             if (!(await probeGpu())) throw new Error("The data server is offline.");
             const r = await fetch(`${gpuBase()}/ask?q=${encodeURIComponent(question)}`);
+            /*
+             * Tell "the survey has no answer" apart from "nothing answered".
+             *
+             * A 404 from a server without the ask route still returns valid
+             * JSON ({"detail":"Not Found"}), so the catch below never fires
+             * and the missing `answer` field fell through to "No answer." —
+             * which reads as a finding about the data rather than a service
+             * that is not running. The distinction matters: one means look
+             * elsewhere, the other means start the server.
+             */
+            if (r.status === 404) {
+                throw new Error("the question service is not running on the current data server "
+                    + "(start local-server, which serves /ask and proxies the models)");
+            }
+            if (!r.ok) throw new Error(`the data server returned ${r.status}`);
             const d = await r.json();
-            setTurns((t) => [...t, { role: "ai", text: d.answer || "No answer.",
+            if (!d?.answer) {
+                throw new Error(d?.error
+                    ? `the survey could not answer that — ${String(d.error).slice(0, 120)}`
+                    : "the survey returned nothing for that question. Try naming a road, a block or a model.");
+            }
+            setTurns((t) => [...t, { role: "ai", text: d.answer,
                                      roads: d.roads || [], plan: d.plan }]);
             if (d.roads?.length) show(d.roads);
             else if (d.features?.length) showFeatures(d.features);
@@ -266,6 +288,35 @@ export default function AskPanel({ getMap }) {
             setBusy(false);
         }
     };
+
+    /*
+     * Let the guided tour ask a question for real.
+     *
+     * The answer is not scripted: `ask` opens the panel, types the question
+     * and sends it to the same endpoint a person would, so what the tour
+     * shows a client is whatever the survey actually answers today. A canned
+     * reply in the tour would be a demo of a text box.
+     */
+    useEffect(() => {
+        registerTour("ask", {
+            open: () => setOpen(true),
+            close: () => { setOpen(false); stopTour(); clearMap(); },
+            // Type the question a character at a time so it reads as typing,
+            // then send it and wait for the real answer.
+            ask: async (question, { typeMs = 28 } = {}) => {
+                setOpen(true);
+                setTurns([]);
+                for (let i = 1; i <= question.length; i++) {
+                    setQ(question.slice(0, i));
+                    await new Promise((r) => setTimeout(r, typeMs));
+                }
+                await send(question);
+            },
+            busy: () => busy,
+            answered: () => turns.some((t) => t.role === "ai"),
+        });
+        return () => unregisterTour("ask");
+    });
 
     if (!gpu.base) return null;
 
@@ -303,7 +354,7 @@ export default function AskPanel({ getMap }) {
             )}
 
             {!open && (
-                <button onClick={() => setOpen(true)} title="Ask the survey"
+                <button onClick={() => setOpen(true)} title="Ask the survey" data-tour="ask-launch"
                     className="absolute bottom-5 right-5 z-20 flex items-center gap-2 rounded-full
                                bg-[var(--accent)] px-4 py-2.5 text-[13px] font-medium text-black shadow-lg
                                hover:brightness-110">
@@ -311,7 +362,7 @@ export default function AskPanel({ getMap }) {
                 </button>
             )}
             {open && (
-                <div className="absolute bottom-5 right-5 z-20 flex w-[380px] max-w-[calc(100vw-2rem)]
+                <div data-tour="ask-panel" className="absolute bottom-5 right-5 z-20 flex w-[380px] max-w-[calc(100vw-2rem)]
                                 flex-col overflow-hidden rounded-[10px]"
                     style={{ maxHeight: "min(620px, 78vh)", background: "var(--surface)",
                              border: "1px solid var(--line)", boxShadow: "var(--sh-lg)",

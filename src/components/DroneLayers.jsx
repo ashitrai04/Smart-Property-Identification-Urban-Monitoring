@@ -5,6 +5,9 @@ import { gpuBase, probeGpu, useGpuStatus } from "../lib/modelApi";
 import { GRID_BEFORE, clipNumber } from "./DroneGrid";
 import { imageryBeforeId } from "../lib/mapOrder";
 import { Empty, Spinner, ToggleRow } from "./ui";
+import { registerTour, unregisterTour } from "../tour/tourBus";
+import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
+import { LAYER_COLOUR as C } from "../lib/layerPalette";
 
 /*
  * Drone imagery of a district (Ongole, Guntur) + its detection layers, in the left rail as ordinary layers:
@@ -17,30 +20,55 @@ const DETECTIONS = [
     // "refine" = seamless, cleaned, SAM-sharpened version of a segmentation (+ re-checked potholes);
     // the newest finished job wins, so refined layers replace the raw ones once ready.
     // "gtgate" = road damage kept to the district's ground-truth roads (newest wins)
-    { layer: "road_damage", label: "Road damage", sub: "potholes & cracks on roads", color: "#F5A524", task: ["pothole", "refine", "gtgate"], minzoom: 14, icon: ScanSearch },
-    { layer: "buildings", label: "Buildings", color: "#FF4FD8", task: ["fusion", "segment", "refine"], minzoom: 15, icon: Building2 },
-    { layer: "roads", label: "Roads", color: "#F1F5F9", task: ["segment", "fusion", "refine"], minzoom: 13, icon: Route },
-    { layer: "waterbodies", label: "Water bodies", color: "#38BDF8", task: ["segment", "fusion", "refine"], minzoom: 12, icon: Droplets },
-    { layer: "openareas", label: "Open areas", color: "#FBBF24", task: ["segment", "refine"], minzoom: 14, icon: LandPlot },
+    { layer: "road_damage", label: "Road damage", sub: "potholes & cracks on roads", color: C.road_damage, task: ["pothole", "refine", "gtgate"], minzoom: 14, icon: ScanSearch },
+    { layer: "buildings", label: "Buildings", color: C.buildings, task: ["fusion", "segment", "refine"], minzoom: 15, icon: Building2 },
+    { layer: "roads", label: "Roads", color: C.roads, task: ["segment", "fusion", "refine"], minzoom: 13, icon: Route },
+    // The road model ("roadnet") files its surface under "roads" and its
+    // measured spine under "road_centrelines". Only the spine is offered here:
+    // the surface polygon is a wide ribbon that hides the road it traces, and
+    // the centreline carries the measurements anyway - name, measured width,
+    // recorded carriageway, and how far apart the two are.
+    { layer: "road_centrelines", label: "Road centrelines", sub: "measured width vs the recorded road", color: C.road_centrelines, task: ["roadnet", "roadnet_v2"], minzoom: 13, icon: Route, line: true },
+    { layer: "waterbodies", label: "Water bodies", color: C.waterbodies, task: ["segment", "fusion", "refine"], minzoom: 12, icon: Droplets },
+    { layer: "openareas", label: "Open areas", color: C.openareas, task: ["segment", "refine"], minzoom: 14, icon: LandPlot },
     // step-3 products: measured on the DSM/DTM, not predicted from the image
-    { layer: "pothole_depth", label: "Pothole depth", sub: "measured from the DSM", color: "#FF1744", task: ["pothole"], minzoom: 16, icon: ScanSearch },
-    { layer: "waterlog", label: "Waterlogging risk", sub: "ponding, slope and flow", color: "#38BDF8", task: ["segment"], minzoom: 14, icon: Droplets },
-    { layer: "encroachment", label: "Encroachment", sub: "obstructions in the road", color: "#F97316", task: ["segment"], minzoom: 15, icon: LandPlot },
+    { layer: "pothole_depth", label: "Pothole depth", sub: "measured from the DSM", color: C.pothole_depth, task: ["pothole"], minzoom: 16, icon: ScanSearch },
+    { layer: "waterlog", label: "Waterlogging risk", sub: "ponding, slope and flow", color: C.waterlog, task: ["segment"], minzoom: 14, icon: Droplets },
+    { layer: "encroachment", label: "Encroachment", sub: "obstructions in the road", color: C.encroachment, task: ["segment"], minzoom: 15, icon: LandPlot },
 ];
 // Districts with their own drone section in the rail (kept out of "Server imagery").
 // Change detection between two dates (task "change", stored on the newer image).
 const CHANGES = [
-    { layer: "new_buildings", label: "New buildings", color: "#22C55E", task: ["change"], minzoom: 13, icon: Building2 },
-    { layer: "removed_buildings", label: "Demolished buildings", color: "#EF4444", task: ["change"], minzoom: 13, icon: Building2 },
-    { layer: "new_roads", label: "New roads", color: "#EAB308", task: ["change"], minzoom: 13, icon: Route },
-    { layer: "water_gained", label: "Water gained", color: "#38BDF8", task: ["change"], minzoom: 12, icon: Droplets },
-    { layer: "water_lost", label: "Water lost", color: "#B45309", task: ["change"], minzoom: 12, icon: Droplets },
+    { layer: "new_buildings", label: "New buildings", color: C.new_buildings, task: ["change"], minzoom: 13, icon: Building2 },
+    { layer: "removed_buildings", label: "Demolished buildings", color: C.removed_buildings, task: ["change"], minzoom: 13, icon: Building2 },
+    { layer: "new_roads", label: "New roads", color: C.new_roads, task: ["change"], minzoom: 13, icon: Route },
+    { layer: "water_gained", label: "Water gained", color: C.water_gained, task: ["change"], minzoom: 12, icon: Droplets },
+    { layer: "water_lost", label: "Water lost", color: C.water_lost, task: ["change"], minzoom: 12, icon: Droplets },
 ];
 
 export const DRONE_DISTRICTS = ["ongole", "guntur"];
+
+/*
+ * Imagery is tagged by whoever ingested it, and the same survey has been
+ * filed under both the city and the revenue district it sits in: the Ongole
+ * drone mosaic and the 2017 satellite scene are tagged "Prakasam", while the
+ * 2026 scene is tagged "ongole". An exact match therefore hid the 42.7 GB
+ * orthomosaic behind "No Ongole drone imagery on the GPU server yet" while
+ * the file sat there, ready.
+ *
+ * Matching through this map fixes the display without rewriting rows in
+ * someone's database, and keeps working whichever way the next ingest is
+ * labelled.
+ */
+const DISTRICT_ALIASES = {
+    ongole: ["ongole", "prakasam"],
+    guntur: ["guntur"],
+};
+const districtMatches = (tag, want) =>
+    (DISTRICT_ALIASES[want] || [want]).includes(String(tag || "").toLowerCase());
 // Neon red for potholes: #EF4444 is muted and vanishes against grey tarmac.
-const NEON_RED = "#FF1744";
-const below = (map) => (map.getLayer(GRID_BEFORE) ? GRID_BEFORE : undefined);
+const NEON_RED = C.pothole_depth;
+const below = (map) => (hasLayer(map, GRID_BEFORE) ? GRID_BEFORE : undefined);
 
 function bbox(map) {
     const b = map.getBounds();
@@ -69,7 +97,7 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                     fetch(`${gpuBase()}/jobs`).then((r) => r.json()),
                 ]);
                 if (!live) return;
-                const mine = im.filter((i) => (i.district || "").toLowerCase() === district
+                const mine = im.filter((i) => districtMatches(i.district, district)
                     && (sat ? i.kind === "satellite" : i.kind !== "satellite"));
                 setImages(mine.filter((i) => i.status === "ready")
                     .sort(sat ? (a, b) => String(a.captured || a.name).localeCompare(String(b.captured || b.name))   // oldest first
@@ -94,7 +122,7 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
         const z = map.getZoom();
         setZoom(z);
         await Promise.all([...active.current.entries()].map(async ([id, { url, minzoom }]) => {
-            const src = map.getSource(id);
+            const src = getSourceSafe(map, id);
             if (!src) return;
             if (z < minzoom) { src.setData({ type: "FeatureCollection", features: [] }); return; }
             try {
@@ -114,9 +142,9 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
     const clicks = useRef(new Map());        // layer id -> click handler (detached on remove)
     const remove = (map, id) => {
         const h = clicks.current.get(id);
-        if (h) { map.off("click", `${id}-fill`, h); clicks.current.delete(id); }
-        for (const l of [`${id}-label`, `${id}-fill`, `${id}-line`, id]) if (map.getLayer(l)) map.removeLayer(l);
-        if (map.getSource(id)) map.removeSource(id);
+        if (h) { for (const l of [`${id}-fill`, `${id}-line`]) map.off("click", l, h); clicks.current.delete(id); }
+        for (const l of [`${id}-label`, `${id}-fill`, `${id}-line`, id]) if (hasLayer(map, l)) map.removeLayer(l);
+        if (hasSource(map, id)) map.removeSource(id);
         active.current.delete(id);
     };
 
@@ -152,10 +180,15 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
         // Potholes in neon red so they carry over dark asphalt; cracks and
         // patches keep the amber road-damage colour.
         const fill = isDamage && !offRoad ? ["case", ["==", ["get", "is_pothole"], 1], NEON_RED, color] : color;
-        map.addLayer({ id: `${id}-fill`, type: "fill", source: id,
-            paint: { "fill-color": fill, "fill-opacity": offRoad ? 0.12 : isDamage ? 0.3 : det.layer === "roads" ? 0.5 : 0.4 } }, below(map));
+        if (!det.line) {
+            map.addLayer({ id: `${id}-fill`, type: "fill", source: id,
+                paint: { "fill-color": fill, "fill-opacity": offRoad ? 0.12 : isDamage ? 0.3 : det.layer === "roads" ? 0.5 : 0.4 } }, below(map));
+        }
         map.addLayer({ id: `${id}-line`, type: "line", source: id,
-            paint: { "line-color": fill, "line-width": isDamage ? 2.4 : 1,
+            paint: { "line-color": fill,
+                     "line-width": det.line
+                         ? ["interpolate", ["linear"], ["zoom"], 13, 1.4, 17, 3, 21, 5]
+                         : isDamage ? 2.4 : 1,
                      ...(isDamage && !offRoad ? { "line-blur": 0.4 } : {}),
                      ...(offRoad ? { "line-dasharray": [2, 2] } : {}) } }, below(map));
         if (isDamage) {
@@ -198,13 +231,24 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
             if (p.vegetation_frac !== undefined) rows.push(["Vegetation", `${Math.round(p.vegetation_frac * 100)} %`]);
             if (p.area_m2 !== undefined) rows.push(["Area", `${num(p.area_m2, 2)} m²`]);
             if (p.name) rows.push(["Road", p.name]);
+            if (p.RD_NAME) rows.push(["Road", p.RD_NAME]);
+            if (p.LOCALITY) rows.push(["Locality", p.LOCALITY]);
+            if (p.rd_type_name) rows.push(["Recorded as", p.rd_type_name]);
+            if (p.CON_MAT) rows.push(["Surface", p.CON_MAT]);
+            if (p.length_m !== undefined) rows.push(["Length", `${num(p.length_m, 1)} m`]);
+            if (p.width_measured_m !== undefined) rows.push(["Width (measured)", `${num(p.width_measured_m, 1)} m`]);
+            else if (p.width_m !== undefined) rows.push(["Width (measured)", `${num(p.width_m, 1)} m`]);
+            if (p.width_recorded_m !== undefined) rows.push(["Width (on record)", `${num(p.width_recorded_m, 1)} m`]);
+            if (p.width_delta_m !== undefined) rows.push(["Difference", `${p.width_delta_m > 0 ? "+" : ""}${num(p.width_delta_m, 1)} m`]);
+            if (p.width_finding) rows.push(["Finding", p.width_finding]);
+            if (p.segment_match) rows.push(["Record", p.segment_match]);
             if (p.fclass) rows.push(["Class", p.fclass]);
             if (!rows.length) rows.push(["—", "no attributes"]);
             new mapboxgl.Popup({ maxWidth: "260px" }).setLngLat(e.lngLat)
                 .setHTML(`<div class="popup-title">${det.label}</div>${rows.map(([k, v]) => `<div class="popup-row"><span class="popup-key">${k}</span><span class="popup-value">${v ?? "—"}</span></div>`).join("")}`)
                 .addTo(map);
         };
-        map.on("click", `${id}-fill`, onClick);
+        map.on("click", `${id}-${det.line ? "line" : "fill"}`, onClick);
         clicks.current.set(id, onClick);
         await reload();
         setBusy(null);
@@ -214,6 +258,103 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
         const map = getMap();
         if (map && img.bounds) map.fitBounds([[img.bounds[0], img.bounds[1]], [img.bounds[2], img.bounds[3]]], { padding: 50, duration: 1400 });
     };
+
+    /*
+     * Let the guided tour operate this rail.
+     *
+     * Registered under a scope per district and kind, because three copies of
+     * this component are mounted at once - Ongole drone, Ongole satellite,
+     * Guntur drone - and a tour that said "turn on the imagery" without
+     * saying whose would toggle whichever happened to mount last.
+     *
+     * The tour drives these rather than clicking rail rows through the DOM:
+     * the rows carry no stable identity (their labels are built from whatever
+     * the GPU server returns), so a selector written against them breaks the
+     * first time a clip is renamed.
+     */
+    const scope = `layers:${district}:${kind}`;
+    useEffect(() => {
+        registerTour(scope, {
+            // Turn on the orthomosaic. `which` picks a clip by number, or the
+            // first image when omitted.
+            showImagery: async (which) => {
+                const img = which == null ? images[0]
+                    : images.find((i) => clipNumber(i) === which) || images[0];
+                if (!img) return false;
+                if (!on[`srv-img-${img.id}`]) await toggleImage(img);
+                return !!img;
+            },
+            flyToImagery: (which) => {
+                const img = which == null ? images[0]
+                    : images.find((i) => clipNumber(i) === which) || images[0];
+                if (img) fly(img);
+            },
+            /*
+             * Turn on one epoch by name and set how strongly it is drawn.
+             *
+             * Change detection is a claim about two dates, and a viewer who
+             * is only ever shown the answer has to take the claim on trust.
+             * Fading one epoch up and the other down lets them watch the
+             * ground change for themselves before the overlay explains it.
+             *
+             * `match` is tested against the name and the capture date, so a
+             * step asks for "2017" rather than an opaque image id.
+             */
+            showEpoch: async (match, opacity = 1) => {
+                const img = images.find((i) =>
+                    `${i.name || ""} ${i.captured || ""}`.toLowerCase().includes(String(match).toLowerCase()));
+                if (!img) return false;
+                const key = `srv-img-${img.id}`;
+                if (!on[key]) { await toggleImage(img); await new Promise((r) => setTimeout(r, 120)); }
+                const map = getMap();
+                if (hasLayer(map, key)) {
+                    try { map.setPaintProperty(key, "raster-opacity", opacity); } catch { /* raced */ }
+                }
+                return true;
+            },
+            epochOpacity: (match, opacity) => {
+                const img = images.find((i) =>
+                    `${i.name || ""} ${i.captured || ""}`.toLowerCase().includes(String(match).toLowerCase()));
+                const map = getMap();
+                const lid = img && `srv-img-${img.id}`;
+                if (hasLayer(map, lid)) {
+                    try { map.setPaintProperty(lid, "raster-opacity", opacity); } catch { /* raced */ }
+                }
+            },
+            hideAll: () => {
+                for (const img of images) {
+                    if (on[`srv-img-${img.id}`]) toggleImage(img);
+                }
+            },
+            // Turn on one detection layer by its key ("road_damage", "waterlog" …).
+            showDetection: async (layer, which) => {
+                const img = which == null ? images[0]
+                    : images.find((i) => clipNumber(i) === which) || images[0];
+                const det = dets.find((d) => d.layer === layer);
+                if (!img || !det) return false;
+                const job = jobFor(img, det);
+                if (!job) return false;
+                if (!on[`drone-det-${img.id}-${det.layer}`]) await toggleDet(img, det, job);
+                return true;
+            },
+            // What is actually available, so a tour step can say a real number
+            // instead of a number written into the script months ago.
+            counts: () => {
+                const img = images[0];
+                if (!img) return {};
+                const out = {};
+                for (const det of dets) {
+                    const job = jobFor(img, det);
+                    if (!job) continue;
+                    out[det.layer] = det.layer === "road_damage"
+                        ? (job.stats?.on_road ?? job.layers?.road_damage ?? 0)
+                        : (job.layers?.[det.layer] ?? 0);
+                }
+                return out;
+            },
+        });
+        return () => unregisterTour(scope);
+    });
 
     if (!gpu.base) return null;
     const name = district[0].toUpperCase() + district.slice(1);
@@ -234,7 +375,7 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                                     label={sat ? `Satellite · ${img.captured || img.name}`
                                         : clipNumber(img) ? `Drone imagery · Clip ${String(clipNumber(img)).padStart(2, "0")}` : `Drone imagery · ${img.name}`}
                                     sub={`${(img.gsd_m * 100).toFixed(1)} cm · ${gb >= 1 ? gb.toFixed(1) + " GB" : Math.round(gb * 1024) + " MB"}`}
-                                    icon={<ImageIcon size={12} style={{ color: "#2DD4BF" }} />} />
+                                    icon={<ImageIcon size={12} style={{ color: C.imagery }} />} />
                             </div>
                             <button onClick={() => fly(img)} title="Fly to" className="mr-1 rounded-[5px] p-1 hover:bg-[var(--surface-2)]" style={{ color: "var(--text-mute)" }}>
                                 <Crosshair size={12} />
@@ -266,13 +407,13 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                                 if (!job || !off) return null;
                                 const id = `drone-det-${img.id}-${det.layer}-off`;
                                 return (
-                                    <ToggleRow on={!!on[id]} onClick={() => toggleDet(img, det, job, true)} colour="#FEF08A"
+                                    <ToggleRow on={!!on[id]} onClick={() => toggleDet(img, det, job, true)} colour={C.filtered_off_road}
                                         label="Filtered out (off road)" sub={`${off.toLocaleString()} ${job.task === "gtgate" ? "off ground-truth roads" : "on fields, roofs, plots"} — for checking`}
-                                        icon={<ScanSearch size={12} style={{ color: "#FEF08A" }} />} />
+                                        icon={<ScanSearch size={12} style={{ color: C.filtered_off_road }} />} />
                                 );
                             })()}
                             {(() => {
-                                const det = { layer: "waterbodies_removed", label: "Removed water", color: "#94A3B8", task: ["refine"], minzoom: 12 };
+                                const det = { layer: "waterbodies_removed", label: "Removed water", color: C.waterbodies_removed, task: ["refine"], minzoom: 12 };
                                 const job = jobFor(img, det);
                                 if (!job) return null;
                                 const id = `drone-det-${img.id}-${det.layer}`;

@@ -11,6 +11,27 @@ const SAMPLES = [
     { url: "/tour/roads/road_sample_2.jpg", name: "drone_road_tile_0008.jpg", cache: "/tour/roads/road_sample_2.result.json" },
 ];
 
+/*
+ * The five damage classes, in the order the walkthrough steps through them.
+ * Counts are the on-carriageway totals from the Ongole survey, read out of
+ * Ongole_ORI_V3_road_damage.gpkg when /tour/roads/ongole was baked; the
+ * narration and the layers therefore cannot drift apart.
+ */
+const CLASSES = [
+    { label: "Pothole", stats: [["Found", "8,475"], ["Share", "93 %"], ["Measured for depth", "2,797"], ["Class", "1 of 5"]],
+      note: "An open hole in the surface — the class that carries the repair bill, and the only one deep enough to measure against the terrain model." },
+    // Stat values are kept short on purpose: the tiles are about nine
+    // characters wide and anything longer is clipped mid-word on screen.
+    { label: "Longitudinal crack", stats: [["Found", "221"], ["Runs", "Along"], ["Stage", "Early"], ["Class", "2 of 5"]],
+      note: "Running with the traffic, usually along a construction joint or a wheel path. Sealed this year it costs very little; left alone it becomes the potholes above." },
+    { label: "Transverse crack", stats: [["Found", "301"], ["Runs", "Across"], ["Cause", "Thermal"], ["Class", "3 of 5"]],
+      note: "Across the carriageway rather than along it. Thermal movement and base failure announce themselves this way first, which is why it is worth separating from a longitudinal one." },
+    { label: "Alligator crack", stats: [["Found", "37"], ["Pattern", "Blocks"], ["Means", "Rebuild"], ["Class", "4 of 5"]],
+      note: "Interlocking blocks — fatigue right through the pavement, not just the surface. This is the class that means reconstruction rather than patching, so finding all 37 matters more than their number suggests." },
+    { label: "Repair patch", stats: [["Found", "118"], ["Status", "Done"], ["Watch", "Repeats"], ["Class", "5 of 5"]],
+      note: "Work already carried out. Detected for the same reason as the damage: a patch that keeps failing is a drainage problem, not a surfacing one, and the ponding layer later in this walkthrough is where that gets confirmed." },
+];
+
 // Numbers below come from the real runs (Guntur drone survey, ground-truth road shapefile).
 const STOPS = [
     { title: "Hotspot 1 — Arterial junction", stats: [["Potholes", "39"], ["Peak confidence", "0.96"], ["Mean size", "1.2 m"], ["Within", "90 m"]],
@@ -47,7 +68,12 @@ export const ROADS_STEPS = [
       stats: [["Road coverage", "≥ 30 %"], ["Roof overlap", "< 30 %"], ["Pothole size", "0.15–4 m"], ["Verified", "1,300"]],
       script: [{ run: async () => { await callTour("mapping", "roadsStory", "filter"); } }], hold: 5000 },
 
-    ...[0, 1, 2, 3].map((i) => ({
+    /* Two hotspots, not four. Guntur is where the pothole and crack story is
+     * told, because it is the survey that was verified against a ground-truth
+     * road network — but four near-identical push-ins is three too many once
+     * Ongole carries its own section. The two kept are the densest cluster
+     * and the one with the largest defects, which is the useful contrast. */
+    ...[0, 2].map((i) => ({
         id: `r-stop-${i}`, route: "/mapping", target: '[data-tour="map-canvas"]', title: STOPS[i].title,
         desc: STOPS[i].desc, stats: STOPS[i].stats,
         script: [{ run: async () => { await callTour("mapping", "roadsStory", "stop", i); } }], hold: 1800,
@@ -57,38 +83,70 @@ export const ROADS_STEPS = [
       desc: "Every verified defect on one map, each with a real position and a real size. That is the repair list — exportable as CSV or GeoJSON, straight into a work order.",
       script: [{ run: async () => { await callTour("mapping", "roadsStory", "end"); } }], hold: 5000 },
 
-    /* ─── Ongole terrain layers, each with the same cluster → push-in →
-     * layers-off reveal as the potholes above ─────────────────────────── */
-    { id: "r-ong-depth", route: "/mapping", target: '[data-tour="map-canvas"]', title: "Pothole depth, measured from the terrain",
-      desc: "Detection says <strong>where</strong>. The surface model minus the terrain model says <strong>how deep</strong>: a ring 0.25–1.0 m around each hole is taken as the road it should have been, and depth is the difference. <strong>2,824</strong> of 9,336 passed that test — the rest sat on ground too uneven to measure against.",
-      stats: [["Measured", "2,824"], ["Median", "4.1 cm"], ["Void", "133.5 m³"], ["Mix", "384 t"]],
-      script: [{ run: async () => { await callTour("mapping", "roadsStory", "ongoleStart", "pothole_depth"); } }], hold: 6000 },
-    ...[0, 1].map((i) => ({
-        id: `r-ong-depth-${i}`, route: "/mapping", target: '[data-tour="map-canvas"]',
-        title: `Worst depth cluster ${i + 1}`,
-        desc: "Flying to the cluster, then to the deepest hole in it — and with the layers switched <strong>off</strong>, the pothole is there in the raw 3 cm image. The depth beside it is measured off the terrain, not guessed from the picture.",
-        script: [{ run: async () => { await callTour("mapping", "roadsStory", "ongoleStop", "pothole_depth", i); } }], hold: 9600,
-    })),
+
+    /* ═══ 1b. ONGOLE — what the survey can actually stand behind ═══════
+     *
+     * This section used to walk all five damage classes over the whole city.
+     * It no longer does, and the reason matters: on Ongole's concrete
+     * carriageways the damage detector's output does not hold up. Of the
+     * 2,797 potholes measured for depth the mean confidence is 0.48 and 886
+     * are shallower than 3 cm, which on concrete is surface texture. Showing
+     * that to a client as a defect inventory would not survive the first
+     * question asked about it.
+     *
+     * So Ongole leads with the two products that are MEASURED off the
+     * terrain model rather than detected from the image - ponding and
+     * encroachment - and cracking appears only as the handful of genuine
+     * longitudinal cracks. Potholes and the detector's classes stay with
+     * Guntur, where they were verified against a ground-truth road network.
+     */
+    { id: "r-ong", route: "/mapping", target: '[data-tour="map-canvas"]', title: "Ongole — a concrete city, measured",
+      desc: "Ongole's carriageways are concrete, and concrete fails differently: it cracks along its length and it ponds, rather than potholing. So the survey is read here through what the <strong>terrain model measures</strong> — where water stands, and what is standing in the road reserve — with cracking taken on its own terms.",
+      stats: [["Flown at", "3 cm"], ["Ponds", "866"], ["Obstructions", "63"], ["Measured, not guessed", "✓"]],
+      script: [{ run: async () => {
+          await callTour("mapping", "roadsStory", "ongoleEnd");
+          await callTour("mapping", "roadsStory", "clipStart");
+      } }], hold: 5000 },
+
+    /* Each of the beats below stands on a coordinate that was picked by
+     * hand, not on whatever the data ranks highest. The feature named is the
+     * one standing at that point in the survey's own GeoPackage, shown with
+     * its neighbours for context; the figures in the chips are read off that
+     * feature rather than written here. */
 
     { id: "r-ong-water", route: "/mapping", target: '[data-tour="map-canvas"]', title: "Where water will stand",
-      desc: "Depressions are found by filling the road in from its edges and subtracting — what is left is a basin. Flow accumulation adds where the water arrives from. <strong>11,320 ponds</strong> holding <strong>12,657 m³</strong>, and every 30 m of road scored: <strong>2,155 sections are high risk</strong>, meaning water both collects and cannot drain.",
-      stats: [["Ponds", "11,320"], ["Volume", "12,657 m³"], ["High risk", "2,155"], ["Scored", "626 km"]],
-      script: [{ run: async () => { await callTour("mapping", "roadsStory", "ongoleStart", "waterlog"); } }], hold: 6000 },
-    ...[0, 1].map((i) => ({
-        id: `r-ong-water-${i}`, route: "/mapping", target: '[data-tour="map-canvas"]',
-        title: `Ponding hotspot ${i + 1}`,
-        desc: "The deepest basin in the cluster, then the raw image underneath it. Shallow and wide is what floods a carriageway — the depth and the volume are both measured.",
-        script: [{ run: async () => { await callTour("mapping", "roadsStory", "ongoleStop", "waterlog", i); } }], hold: 9600,
-    })),
+      desc: "Depressions are found by filling the road in from its edges and subtracting — what is left is a basin. At this spot the survey records a pond <strong>243 m²</strong> across holding <strong>36.8 m³</strong>, its deepest point <strong>23 cm</strong>. Across the block there are <strong>866</strong> of them, and of 1,801 scored road sections <strong>233 are high risk</strong>. None of it comes from the image — it is the surface model against the terrain model.",
+      stats: [["Deepest here", "23 cm"], ["Area", "243 m²"], ["Held", "36.8 m³"], ["Ponds in block", "866"]],
+      script: [{ run: async () => { await callTour("mapping", "roadsStory", "spotLayer", "waterlog"); } }], hold: 11000 },
 
-    { id: "r-ong-wide", route: "/mapping", target: '[data-tour="map-canvas"]', title: "Across the corridor",
-      desc: "Pulled back, the layers are one picture of the road: where it is broken and where it floods. Every feature carries the measurement behind it, and a reviewed copy records why each call was made.",
-      script: [{ run: async () => {
-          await callTour("mapping", "roadsStory", "ongoleWide");
-          // hold the wide shot, then tidy the map before the walkthrough
-          // moves to Analysis, so a replay does not start over old layers
-          setTimeout(() => { callTour("mapping", "roadsStory", "ongoleEnd"); }, 6200);
-      } }], hold: 7000 },
+    { id: "r-ong-encroach", route: "/mapping", target: '[data-tour="map-canvas"]', title: "What is standing in the road reserve",
+      desc: "The same surface model finds what should not be there. The object at this point measures <strong>7 m²</strong> and stands <strong>3.7 m tall</strong> — <strong>12.9 m³</strong> of obstruction inside the right of way. It is one of <strong>63</strong> in this block and <strong>4,716</strong> city-wide, each carried with area, height and volume rather than a pin on a map.",
+      stats: [["Area", "7 m²"], ["Height", "3.7 m"], ["Volume", "12.9 m³"], ["City-wide", "4,716"]],
+      script: [{ run: async () => { await callTour("mapping", "roadsStory", "spotLayer", "encroachment"); } }], hold: 11000 },
+
+    { id: "r-ong-crack", route: "/mapping", target: '[data-tour="map-canvas"]', title: "Longitudinal cracking",
+      desc: "A <strong>longitudinal crack</strong> runs along the direction of travel — a joint, a wheel path, or the edge of an unsealed surface breaking up. The one at this point is <strong>5.1 m long</strong> and carries a confidence of <strong>0.80</strong>, which is high for this class. That matters more than the count: a crack survey is worth having only if what it reports can be walked to and found, and this one can.",
+      stats: [["Confidence", "0.80"], ["Length", "5.1 m"], ["Width", "1.9 m"], ["Class", "Longitudinal"]],
+      script: [{ run: async () => { await callTour("mapping", "roadsStory", "spotLayer", "longitudinal"); } }], hold: 11000 },
+
+    { id: "r-ong-patch", route: "/mapping", target: '[data-tour="map-canvas"]', title: "Repairs already carried out",
+      desc: "A condition survey that cannot see past work will bill for it twice. <strong>Repair patches are detected as their own class</strong> — the one here is <strong>3.4 × 5.5 m</strong> at confidence <strong>0.75</strong> — so a patched length is recorded as repaired rather than re-entering the estimate as new damage.",
+      stats: [["Confidence", "0.75"], ["Size", "3.4 × 5.5 m"], ["Area", "18.6 m²"], ["Class", "Repair patch"]],
+      script: [{ run: async () => { await callTour("mapping", "roadsStory", "spotLayer", "repair_patch"); } }], hold: 11000 },
+
+    { id: "r-ong-depth", route: "/mapping", target: '[data-tour="map-canvas"]', title: "Depth, measured against the terrain",
+      desc: "A pothole's area says nothing about what it costs to fill; its <strong>volume</strong> does. Each hole is measured against the terrain model rather than estimated from its outline — the one at this point is <strong>0.05 m²</strong> and <strong>2.3 cm</strong> deep, which is <strong>8.5 litres</strong> of mix. Shallow, and recorded as shallow.",
+      stats: [["Depth", "2.3 cm"], ["Area", "0.05 m²"], ["To fill", "8.5 L"], ["Confidence", "0.72"]],
+      script: [{ run: async () => { await callTour("mapping", "roadsStory", "spotLayer", "depth"); } }], hold: 11000 },
+
+    { id: "r-ong-end", route: "/mapping", target: '[data-tour="map-canvas"]', title: "One flight, three measured products",
+      desc: "Ponding, encroachment and cracking all come off the <strong>same imagery and the same terrain model</strong>, so they are comparable: the water that sits on a slab, the crack it entered through, and the stall narrowing the road are measured in one pass and carry one set of coordinates.",
+      script: [{ run: async () => { await callTour("mapping", "roadsStory", "clipEnd"); } }], hold: 5200 },
+
+
+    /* The older Ongole beats that pulled these same layers live from the
+     * GPU server are gone: clip 13 above shows depth, ponding and
+     * encroachment from baked data, which plays without a tunnel. */
 
     /* ═══ 2. ANALYSIS — how the result was produced ════════════════════ */
     { id: "r-seg", route: "/upload", target: '[data-tour="atype-segment"]', title: "Step 1 — Find the roads",
@@ -130,27 +188,54 @@ export const ROADS_STEPS = [
 
 
     /* ═══ 3. THE VIDEO FEEDS ══════════════════════════════════════════ */
-    { id: "r-nsv", route: "/nsv", target: '[data-tour="brand"]', title: "Network survey vehicle — 43 km of NH148N",
+    { id: "r-nsv", route: "/nsv", noDim: true, target: '[data-tour="nsv-video"]', title: "Network survey vehicle — 43 km of NH148N",
       desc: "The survey vehicle writes its position into every frame, so the video geotags itself: <strong>all 8,669 frames</strong> decoded, sitting a median <strong>0.6 m</strong> from the coordinates in the NHAI spreadsheet. Map, instrument chart and video all move together.",
       script: [{ run: async () => { await callTour("nsv", "setSource", "nsv"); } }], hold: 8500 },
 
-    { id: "r-nsv-chart", route: "/nsv", target: '[data-tour="brand"]', title: "Rutting is the story here, not potholes",
+    { id: "r-nsv-chart", route: "/nsv", noDim: true, target: '[data-tour="nsv-video"]', title: "Rutting is the story here, not potholes",
       desc: "Each measure is drawn as a percentage of its own contract limit, because the raw numbers span four orders of magnitude. Rutting rides just under 100% almost everywhere — <strong>48 of 433 blocks are over the limit</strong> — while cracking never leaves the floor at 0.003% of area.",
       script: [{ run: async () => { await callTour("nsv", "setMeasure", "rut"); } }], hold: 8500 },
 
-    { id: "r-nsv-det", route: "/nsv", target: '[data-tour="brand"]', title: "Detection on the survey feed",
+    { id: "r-nsv-det", route: "/nsv", noDim: true, target: '[data-tour="nsv-video"]', title: "Detection on the survey feed",
       desc: "The detector runs on the carriageway only. Unmasked, the highest-scoring 'pothole' in the whole 43 km was a bush behind the guardrail. Detections appear on <strong>207 of 8,669 frames</strong>, so the walkthrough jumps straight to one rather than waiting for playback to find it.",
-      script: [{ run: async () => { await callTour("nsv", "nextDetection"); } }], hold: 9000 },
+      /* The hold used to end before anything moved: the step jumped to a
+        * detection and then sat on a paused frame. It now plays the feed for
+        * the length of the step, which is the only way to show that the
+        * detector is tracking across frames rather than drawing one box. */
+      /* The play button is PRESSED, with the cursor on it, rather than the
+       * video being started from behind the interface. A viewer who never
+       * sees the control used has not been shown the player working - and
+       * the browser can refuse a programmatic play() outright, which is how
+       * this step came to sit on a still frame for eighteen seconds. */
+      script: [
+          { run: async () => { await callTour("nsv", "nextDetection"); }, wait: 700 },
+          { sel: '[data-tour="nsv-play"]', click: true, wait: 600 },
+          { run: async () => {
+                // If the press did not take, say so by trying once more
+                // rather than holding on a frozen frame.
+                if (!(await callTour("nsv", "isPlaying"))) await callTour("nsv", "play");
+            }, wait: 300 },
+      ], hold: 18000 },
 
-    { id: "r-drone-vid", route: "/nsv", target: '[data-tour="brand"]', title: "Drone video — a village road",
+    { id: "r-drone-vid", route: "/nsv", noDim: true, target: '[data-tour="drone-video"]', title: "Drone video — a village road",
       desc: "Same detector, nadir view, full 1920×1080. This road has real distress: <strong>808 tracked defects, 162 confirmed</strong>. The road is found per frame by following it through the centre of the view, which raised off-road rejection from <strong>2% to 41%</strong> and took the farmland false positives out.",
-      script: [{ run: async () => { await callTour("nsv", "setSource", "drone"); } }], hold: 9000 },
+      script: [{ run: async () => {
+          await callTour("nsv", "pause");
+          await callTour("nsv", "setSource", "drone");
+      } }], hold: 7000 },
 
-    { id: "r-drone-det", route: "/nsv", target: '[data-tour="brand"]', title: "Jump to a confirmed defect",
+    { id: "r-drone-det", route: "/nsv", noDim: true, target: '[data-tour="drone-video"]', title: "Jump to a confirmed defect",
       desc: "A slow-moving drone makes everything persist, so persistence alone confirms nothing — confidence has to carry the decision here. Confirmed means <strong>≥0.55 and seen in at least five sampled frames</strong>; everything below that is kept and flagged rather than thrown away.",
-      script: [{ run: async () => { await callTour("nsv", "nextDetection"); } }], hold: 9000 },
+      script: [
+          { run: async () => { await callTour("nsv", "nextDetection"); }, wait: 700 },
+          { sel: '[data-tour="drone-play"]', click: true, wait: 600 },
+          { run: async () => {
+                if (!(await callTour("nsv", "isPlaying"))) await callTour("nsv", "play");
+            }, wait: 300 },
+      ], hold: 18000 },
 
-    { id: "r-impact", hero: "impact", title: "What it delivers", hold: 12000 },
+    { id: "r-impact", hero: "impact", title: "What it delivers",
+      script: [{ run: async () => { await callTour("nsv", "pause"); } }], hold: 12000 },
     { id: "r-outro", hero: "outro", title: "Smart roads, from the air", hold: 8000 },
 ];
 

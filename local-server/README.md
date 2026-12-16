@@ -87,6 +87,21 @@ D:\React folder\Smart-Property-Identification-Urban-Monitoring\local-server\star
 That checks Ollama, loads the Qwen model into memory so the first question is not
 slow, then starts the data server and the tunnel. Ctrl+C stops it.
 
+### Or on the other laptop, from this one
+
+```bat
+remote.bat status
+remote.bat start                 REM everything, on every configured host
+remote.bat start asus models,data
+remote.bat stop
+```
+
+The second laptop holds the same imagery and weights, so it can serve the
+webapp on its own; starting its data server repoints the site at it, and
+starting the local one takes it back. Addresses go in `remotes.local.cmd`
+(not in git — copy the `.example`). See `docs/SECOND_MACHINE.md` for which
+models fit on that machine's smaller card and why the Mac is not one of them.
+
 ### Or each piece by hand
 
 ```bat

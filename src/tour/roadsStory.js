@@ -188,3 +188,13 @@ export const _fx = { fly, wait, badge, marker, setPoi, stopSpin,
     clearMarkers: () => { markers.forEach((m) => m.remove()); markers = []; },
     pushMarker: (m) => { markers.push(m); } };
 export { ongoleStart, ongoleStop, ongoleWide, ongoleEnd } from "./ongoleStory";
+// The damage-class and clip-13 beats. Re-exported here because the Mapping
+// page dispatches tour calls as roadsStory[action], so anything the
+// walkthrough needs to call has to be reachable from this module.
+export { cracksStart, crackClass, cracksWide, cracksEnd,
+         clipStart, clipLayer, clipCost, clipEnd,
+         // Beats pinned to a named coordinate rather than to whatever the
+         // data ranks highest. Missing from this list, they were silently
+         // unreachable: the step ran, logged nothing, and left the map
+         // wherever it already was.
+         spotLayer } from "./defectsStory";

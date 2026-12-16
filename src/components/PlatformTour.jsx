@@ -1,18 +1,16 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { Play, Pause, ChevronRight, Compass, MapPin, Upload as UploadIcon, BarChart2, Layers, Database } from "lucide-react";
+import { Play, Pause, ChevronRight, Compass, MapPin, Upload as UploadIcon, BarChart2, Layers, Database, Waves, Droplets } from "lucide-react";
 import { callTour, fetchFile, sleep, waitForEl } from "../tour/tourBus";
 import { ROADS_STEPS, RoadsHero } from "../tour/roadsTour";
+import { WATER_STEPS, WaterHero } from "../tour/waterTour";
+// Only to ask whether the walkthrough's data is published; the story
+// itself is driven through callTour, like every other tour here.
+import { available as waterAvailable, sections as waterSections } from "../tour/waterStory";
+import { DRAINS_STEPS, DrainsHero } from "../tour/drainsTour";
+import { PLATFORM_STEPS, loadBaked, loadLegends } from "../tour/platformSteps";
 import "./PlatformTour.css";
-
-// A small, low-density AOI on the Vijayawada outskirts (fast to analyse).
-// Verified against the live backend: every corner is INSIDE the district
-// boundary, and the cell holds ~724 buildings (light but non-empty).
-const TOUR_AOI = {
-    type: "Feature", properties: { name: "Tour AOI" },
-    geometry: { type: "Polygon", coordinates: [[[80.666, 16.528], [80.679, 16.528], [80.679, 16.539], [80.666, 16.539], [80.666, 16.528]]] },
-};
 
 // Set a React-controlled <select>/<input> the way a real user would —
 // through the native setter so React's onChange fires.
@@ -48,157 +46,63 @@ async function waitUntil(fn, timeout = 30000, interval = 400) {
  *   { wait: ms }                 → pause so the result can be watched
  * `waitFor` polls until the real task finishes (AI runs, stats, reports).
  */
-const STEPS = [
-    // ── HOME ──
-    { id: "welcome", route: "/", target: '[data-tour="brand"]', title: "Welcome to Urbanly",
-      desc: "This platform keeps an <strong>AI-maintained map of urban Andhra Pradesh</strong> — every building, road, water body and open plot, kept current from satellite imagery. The tour will now operate the platform for you, exactly the way you would.", hold: 2600 },
+/*
+ * Tours: the platform walkthrough and the themed ones.
+ *
+ * `water` answers AMRUT 2.0's UF-04 (encroachment on drains and
+ * floodplains). It is a sibling of `roads`, not a change to it: its own step
+ * list, its own hero cards and its own baked data under /tour/water, so
+ * adding it cannot move anything the roads walkthrough shows.
+ */
+// `water` is the rebuilt UF-04 walkthrough: the old drain lines turned out to
+// be OSM road geometry, so the whole chain was remeasured from the models.
+// `drains` still points at the old one until /tour/water is baked - the
+// published UF-04 link uses that name, and a tour whose data is missing is
+// worse than an outdated one. Flip it to WATER_STEPS with the bake.
+const TOURS = { platform: PLATFORM_STEPS, roads: ROADS_STEPS,
+                water: WATER_STEPS, drains: DRAINS_STEPS };
+const HEROES = { roads: RoadsHero, water: WaterHero, drains: DrainsHero };
 
-    { id: "home-district", route: "/", target: '[data-tour="home-district"]', title: "Start on the Dashboard",
-      desc: "The Home page summarises the entire state. Use the <strong>District dropdown</strong> to focus anywhere — the mini-map flies to that district and every stat updates. Let's pick <strong>Vijayawada</strong>.",
-      script: [ { sel: '[data-tour="home-district"]', select: "Vijayawada", wait: 2600 } ], hold: 4500 },
-
-    { id: "home-summary", route: "/", target: '[data-tour="home-summary"]', title: "Compare Districts at a Glance",
-      desc: "Further down, the <strong>district-wise summary</strong> lines up properties, open plots, water bodies and detected changes for all five districts — useful for spotting where growth is fastest.",
-      script: [ { sel: '[data-tour="home-summary"]', silent: true, wait: 1000 } ], hold: 6000 },
-
-    // ── MAPPING ──
-    { id: "map-intro", route: "/mapping", target: '[data-tour="basemap"]', title: "The Mapping Workspace",
-      desc: "This is where you explore the AI's results on a live map. The <strong>Layers rail</strong> on the left controls what you see, the <strong>base map</strong> switcher sits in the top bar, and the floating <strong>Area of Interest</strong> card measures whatever you point it at — drag it anywhere.", hold: 6500 },
-
-    { id: "basemap", route: "/mapping", target: '[data-tour="basemap"]', title: "Pick Your Base Map",
-      desc: "Five map styles are available from the top bar — <strong>Streets</strong> for addresses and navigation, <strong>Dark</strong> when you want overlays to stand out, and <strong>Satellite</strong> for true ground detail. Watch each one load.",
-      // The styles live in the command bar's dropdown: open it, then pick.
-      script: [
-          { sel: '[data-tour="basemap"]', click: true, wait: 350 },
-          { sel: '[data-tour-bm="streets-v12"]', click: true, run: async () => { await callTour("mapping", "waitIdle"); }, wait: 850 },
-          { sel: '[data-tour="basemap"]', click: true, wait: 350 },
-          { sel: '[data-tour-bm="dark-v11"]', click: true, run: async () => { await callTour("mapping", "waitIdle"); }, wait: 850 },
-          { sel: '[data-tour="basemap"]', click: true, wait: 350 },
-          { sel: '[data-tour-bm="satellite-streets-v12"]', click: true, run: async () => { await callTour("mapping", "waitIdle"); }, wait: 700 },
-      ], hold: 2600 },
-
-    { id: "map-district", route: "/mapping", target: '[data-tour="map-district"]', title: "Load a District",
-      desc: "Choosing a district loads its AI data and flies the map there. Selecting <strong>Vijayawada</strong> — notice its layer list appear below once it loads.",
-      script: [ { sel: '[data-tour="map-district"] select', select: "Vijayawada", run: async () => { await callTour("mapping", "waitIdle"); }, wait: 1000 } ], hold: 3200 },
-
-    { id: "boundary", route: "/mapping", target: '[data-tour="layer-boundary"]', title: "Layer 1 — District Boundary",
-      desc: "Each switch adds one layer to the map. <strong>Boundary</strong> draws the official district limits — always turn this on first so you know exactly what area you're looking at.",
-      script: [ { sel: '[data-tour="layer-boundary-knob"]', click: true, wait: 1800 } ], hold: 3200 },
-
-    { id: "mask", route: "/mapping", target: '[data-tour="toggle-mask"]', title: "Layer 2 — AI Land Use Mask",
-      desc: "The <strong>Land Use Mask</strong> is the model's reading of every pixel: <strong>red</strong> buildings, <strong>yellow</strong> roads, <strong>blue</strong> water, <strong>grey</strong> open ground. Zoom anywhere and check it against the imagery underneath.",
-      script: [ { sel: '[data-tour="toggle-mask-knob"]', click: true, wait: 2400 } ], hold: 3500 },
-
-    { id: "aoi-draw", route: "/mapping", target: '[data-tour="aoi-panel"]', title: "Measure Any Area — Draw an AOI",
-      desc: "Need numbers for a specific site? Click <strong>Draw AOI</strong> and outline it on the map. We'll trace a small area on the city's edge — everything outside it gets clipped away.",
-      script: [
-          { sel: '[data-tour="aoi-draw-btn"]', click: true, wait: 1100 },
-          { run: async () => { await callTour("mapping", "drawDemoAOI", TOUR_AOI); }, wait: 2400 },
-      ], hold: 4000 },
-
-    { id: "aoi-stats", route: "/mapping", target: '[data-tour="aoi-stats"]', title: "Instant Area Statistics",
-      desc: "The platform counts what falls <strong>inside your boundary</strong>: number of buildings, water bodies, and total road length in km — plus the area itself. No GIS software or expertise needed.",
-      waitFor: { check: () => { const el = document.querySelector('[data-tour="aoi-stats"]'); return el && !/Analyzing/i.test(el.textContent); }, timeout: 60000 },
-      hold: 5000 },
-
-    { id: "aoi-upload", route: "/mapping", target: '[data-tour="aoi-panel"]', title: "Or Upload Your Own Boundaries",
-      desc: "Already have survey boundaries? <strong>Upload</strong> accepts GeoJSON, Shapefile, KML and GeoPackage. Here's a municipal <strong>ward-boundary file</strong> — every ward lands on the map as its own parcel.",
-      script: [
-          { sel: '[data-tour="aoi-upload-btn"]', run: async () => {
-              const f = await fetchFile("/tour/WS_Boundaries.geojson", "WS_Boundaries.geojson", "application/geo+json");
-              await callTour("mapping", "uploadParcels", f);
-              await callTour("mapping", "waitIdle");
-          }, wait: 2600 },
-      ], hold: 6000 },
-
-    { id: "aoi-parcel", route: "/mapping", target: '[data-tour="aoi-stats"]', title: "Click a Parcel for Its Own Numbers",
-      desc: "With multiple parcels loaded, <strong>click any one on the map</strong> to get that parcel's own building count, water bodies, road length and area — ward-level or plot-level assessment in one click.",
-      script: [ { run: async () => { await callTour("mapping", "selectParcel", 0); }, wait: 1400 } ], hold: 4500 },
-
-    // ── UPLOAD & ANALYSIS ──
-    { id: "upload-intro", route: "/upload", target: '[data-tour="atype-segment"]', title: "Analyse Your Own Imagery",
-      desc: "Bring your own satellite or drone photos. <strong>AI Segmentation</strong> maps a single image; <strong>Change Detection</strong> compares two dates. Files up to <strong>500 MB</strong> are handled through temporary cloud storage.",
-      script: [ { sel: '[data-tour="atype-segment"]', click: true, wait: 900 } ], hold: 5000 },
-
-    { id: "upload-file", route: "/upload", target: '[data-tour="upload-zone"]', title: "Add Images",
-      desc: "Drag & drop or click to browse — JPG, PNG and GeoTIFF all work. We're loading <strong>two 5 cm Guntur drone chips</strong> and running them now.",
-      script: [ { sel: '[data-tour="upload-zone"]', run: async () => { await callTour("upload", "showCachedSeg"); }, wait: 2600 } ], hold: 3500 },
-
-    { id: "run-seg", route: "/upload", target: 'img[alt^="Mask"]', title: "SegFormer-B5 + SAM2 Result",
-      desc: "Each image runs through our <strong>SegFormer-B5 model (trained on Andhra Pradesh)</strong> fused with <strong>SAM2</strong> — SegFormer finds buildings, roads and water; SAM2 sharpens every building into a crisp, individual footprint. Both chips return a colour-coded map with the count and percentage of each class.",
-      waitFor: { sel: 'img[alt^="Mask"]', timeout: 60000 },
-      postTarget: 'img[alt^="Mask"]', hold: 5500 },
-
-    { id: "export", route: "/upload", target: '[data-tour="export-row"]', title: "Export in Any GIS Format",
-      desc: "Results aren't locked to a picture. Each one exports as <strong>PNG</strong>, <strong>CSV</strong> (class stats with real m²), <strong>GeoJSON</strong> and <strong>Shapefile</strong> (vectorized building/road polygons), and <strong>GeoTIFF</strong> — ready to drop straight into QGIS or ArcGIS.", hold: 7000 },
-
-    { id: "plot-overlay", route: "/upload", target: '[data-tour="plot-overlay"]', title: "Put the Result Back on the Map",
-      desc: "Because each chip is geo-referenced, <strong>Plot Detection Overlay on Map</strong> places the AI's result at its true location on the Mapping page — with an opacity slider to compare it against the live imagery.",
-      script: [ { sel: '[data-tour="plot-overlay"]', click: true, wait: 2400 } ],
-      postTarget: '[data-tour="det-overlay"]', hold: 7000 },
-
-    { id: "change-setup", route: "/upload", target: '[data-tour="atype-change"]', title: "Building Change — Two Dates",
-      desc: "To see <strong>what changed</strong>, switch to Building Change and provide a <strong>PAST</strong> and <strong>PRESENT</strong> image — here a <strong>2017 satellite</strong> and a <strong>2022 drone</strong> chip of the same Guntur neighbourhood.",
-      script: [
-          { sel: '[data-tour="atype-change"]', click: true, wait: 900 },
-          { sel: '[data-tour="cd-uploads"]', run: async () => { await callTour("upload", "_showCachedCd", "change", "change_building.json", "cd_past.png", "cd_present.png"); }, wait: 2200 },
-      ], hold: 4000 },
-
-    { id: "run-change", route: "/upload", target: 'img[alt="Change detection output"]', title: "Building Change Result",
-      desc: "Both dates are segmented and matched at the <strong>building-footprint level</strong> — not noisy pixel differencing. <strong>Green</strong> = new construction, <strong>red</strong> = demolished, with the exact count of each.",
-      waitFor: { sel: 'img[alt="Change detection output"]', timeout: 60000 },
-      postTarget: 'img[alt="Change detection output"]', hold: 5500 },
-
-    { id: "veg-setup", route: "/upload", target: '[data-tour="atype-vegetation"]', title: "Vegetation Change",
-      desc: "The same two-date comparison also tracks <strong>green cover</strong>. Switching to Vegetation Change on a 2017 → 2022 pair of the same block.",
-      script: [
-          { sel: '[data-tour="atype-vegetation"]', click: true, wait: 900 },
-          { sel: '[data-tour="cd-uploads"]', run: async () => { await callTour("upload", "_showCachedCd", "vegetation", "change_veg.json", "veg_past.png", "veg_present.png"); }, wait: 2200 },
-      ], hold: 4000 },
-
-    { id: "run-veg", route: "/upload", target: 'img[alt="Change detection output"]', title: "Vegetation Change Result",
-      desc: "<strong>Teal</strong> = new / denser greenery, <strong>orange</strong> = vegetation lost — for tracking tree-cover change and encroachment on green spaces over the five years. Water change works the same way.",
-      waitFor: { sel: 'img[alt="Change detection output"]', timeout: 60000 },
-      postTarget: 'img[alt="Change detection output"]', hold: 6000 },
-
-    // ── DATA LOGS ──
-    { id: "datalogs", route: "/datalogs", target: '[data-tour="datalogs"]', title: "Data Logs — Your Audit Trail",
-      desc: "Every job you run — segmentations, change detections, report generations — is recorded here as <strong>recent activity</strong>, with its district, date and status. Useful for reviewing what's been processed and when.", hold: 7000 },
-
-    // ── DSS ──
-    { id: "dss-config", route: "/dss", target: '[data-tour="dss-form"]', title: "Decision Support — Build a Report",
-      desc: "The <strong>DSS</strong> turns analysis into official reports. Pick the <strong>district</strong>, set the <strong>reporting period</strong>, and tick the <strong>data types</strong> to include — watch each field being filled.",
-      script: [
-          { sel: '[data-tour="dss-district"] select', select: "Vijayawada", wait: 1300 },
-          { sel: '[data-tour="dss-dates"] > div:nth-child(1) input', input: new Date(Date.now() - 90 * 86400000).toISOString().slice(0, 10), wait: 1000 },
-          { sel: '[data-tour="dss-dates"] > div:nth-child(2) input', input: new Date().toISOString().slice(0, 10), wait: 1000 },
-          { sel: '[data-tour="dss-datatypes"] label', click: true, wait: 1100 },
-      ], hold: 4500 },
-
-    { id: "dss-generate", route: "/dss", target: '[data-tour="dss-generate"]', title: "Generate the Report",
-      desc: "<strong>Generate Report</strong> compiles the live statistics into a summary — property counts, detected changes and governance insights — ready to export as a print-ready PDF for ULB officials.",
-      script: [ { sel: '[data-tour="dss-generate"]', click: true, wait: 1500 } ],
-      waitFor: { check: () => /Report Summary/i.test(document.body.textContent), timeout: 30000 },
-      hold: 5000 },
-
-    { id: "done", route: "/dss", target: '[data-tour="brand"]', title: "You've Seen the Full Workflow",
-      desc: "Dashboard → live mapping & area analytics → AI segmentation & change detection → activity logs → official reports. <strong>Now it's yours to explore.</strong> Replay this walkthrough anytime from the <strong>Guided Tour</strong> button at the bottom-right.", hold: 6000 },
-];
-
-// Tours: the platform walkthrough and the themed "AI for Roads" walkthrough.
-const TOURS = { platform: STEPS, roads: ROADS_STEPS };
+/** The hero card set belonging to this tour. */
+function HeroFor({ tour, kind }) {
+    const H = HEROES[tour] || RoadsHero;
+    return <H kind={kind} />;
+}
 
 const CursorSvg = () => (
     <svg viewBox="0 0 24 24" fill="none"><path d="M5.65 2.92L19.08 12.03C19.56 12.35 19.36 13.1 18.79 13.13L12.48 13.46L9.8 19.23C9.56 19.75 8.8 19.67 8.68 19.12L5.05 3.61C4.94 3.12 5.28 2.67 5.65 2.92Z" fill="#2dd4bf" stroke="#0d9488" strokeWidth="0.8" /></svg>
 );
 
-function TourWelcome({ onStart, onDismiss, tour, onSwitch }) {
+function TourWelcome({ onStart, onDismiss, tour, onSwitch, waterReady, waterHas }) {
+    // What the water bake actually holds, so the card promises only the
+    // beats that will play. The long GPU passes land hours apart.
+    const hasEnc = !!waterHas?.has?.("encroach");
+    const hasChg = !!waterHas?.has?.("change");
+    if (tour === "water") return (
+        <div className="tour-welcome">
+            <div className="tour-welcome-card">
+                <div className="tour-welcome-icon"><Waves size={26} /></div>
+                <div className="tour-welcome-title">AI for Water Bodies</div>
+                <div className="tour-welcome-subtitle">Encroachment on water bodies and floodplains over <strong>Ongole</strong>, measured rather than mapped: which tanks still hold water, confirmed in the near-infrared band before anything is drawn; how much each can hold, from the drone terrain; and where the road network runs inside their margin.{hasEnc ? " What is built on the water and its margin comes from the building model, with heights." : ""}{hasChg ? " The 2017 to 2026 comparison dates it." : ""} Every figure is the models' real output. {hasEnc && hasChg ? "About 4 minutes." : "About 3 minutes — the encroachment and dating beats are still being measured and will appear here when their passes finish."}</div>
+                <div className="tour-welcome-features">
+                    <div className="tour-welcome-feature"><Waves size={13} /> Water confirmed in NIR</div>
+                    <div className="tour-welcome-feature"><Droplets size={13} /> Depth and storage</div>
+                    <div className="tour-welcome-feature"><Layers size={13} /> Encroachment, measured</div>
+                    <div className="tour-welcome-feature"><Compass size={13} /> 2017 → 2026 change</div>
+                </div>
+                <div className="tour-welcome-actions">
+                    <button className="tour-btn-dismiss" onClick={() => onSwitch("platform")}>Platform tour instead</button>
+                    <button className="tour-btn-start" onClick={onStart}><Play size={15} /> Start the walkthrough</button>
+                </div>
+            </div>
+        </div>
+    );
     if (tour === "roads") return (
         <div className="tour-welcome">
             <div className="tour-welcome-card">
                 <div className="tour-welcome-icon"><Compass size={26} /></div>
                 <div className="tour-welcome-title">AI for Roads, Bridges &amp; Tunnels</div>
-                <div className="tour-welcome-subtitle">A guided walkthrough of pavement-distress detection: the model, live pothole detection on drone road images, and a story map of the Guntur drone survey verified against ground-truth roads. About 3 minutes.</div>
+                <div className="tour-welcome-subtitle">A guided walkthrough of road asset condition from the air: all five damage classes, pothole depth measured against the terrain model, the repair bill that follows from it, ponding and encroachment over one surveyed block — then the survey vehicle and drone video feeds. About 6 minutes.</div>
                 <div className="tour-welcome-actions">
                     <button className="tour-btn-dismiss" onClick={() => onSwitch("platform")}>Platform tour instead</button>
                     <button className="tour-btn-start" onClick={onStart}><Play size={15} /> Start the walkthrough</button>
@@ -211,18 +115,30 @@ function TourWelcome({ onStart, onDismiss, tour, onSwitch }) {
             <div className="tour-welcome-card">
                 <div className="tour-welcome-icon"><Compass size={26} /></div>
                 <div className="tour-welcome-title">See the Platform Drive Itself</div>
-                <div className="tour-welcome-subtitle">A guided walkthrough will operate Urbanly for you — selecting districts, switching layers, drawing areas, running the AI and generating a report — while explaining every feature along the way. About 4 minutes.</div>
+                <div className="tour-welcome-subtitle">A guided walkthrough operates Urbanly for you, on <strong>Ongole</strong> — the city we surveyed at 3 cm. It loads the survey area, turns on the drone imagery, draws a block, and runs <strong>all seven models</strong> on it, then asks the survey a question in plain English and ends with a signed report. Every result shown is the model's real output over that ground. About 7 minutes.</div>
                 <div className="tour-welcome-features">
                     <div className="tour-welcome-feature"><BarChart2 size={13} /> State Dashboard</div>
-                    <div className="tour-welcome-feature"><MapPin size={13} /> Live Mapping & AOI</div>
-                    <div className="tour-welcome-feature"><Layers size={13} /> AI Segmentation</div>
-                    <div className="tour-welcome-feature"><UploadIcon size={13} /> Change Detection</div>
-                    <div className="tour-welcome-feature"><Database size={13} /> Activity Logs</div>
-                    <div className="tour-welcome-feature"><Compass size={13} /> DSS Reports</div>
+                    <div className="tour-welcome-feature"><MapPin size={13} /> Ongole drone survey</div>
+                    <div className="tour-welcome-feature"><Layers size={13} /> Seven models, one block</div>
+                    <div className="tour-welcome-feature"><UploadIcon size={13} /> Your own imagery</div>
+                    <div className="tour-welcome-feature"><Database size={13} /> Audit trail</div>
+                    <div className="tour-welcome-feature"><Compass size={13} /> Reports</div>
                 </div>
                 <div className="tour-welcome-actions">
                     <button className="tour-btn-dismiss" onClick={onDismiss}>Explore on my own</button>
-                    <button className="tour-btn-dismiss" onClick={() => onSwitch("roads")}>AI for Roads walkthrough</button>
+                    <button className="tour-btn-dismiss" onClick={() => onSwitch("roads")}>AI for Roads</button>
+                    {/*
+                      * Only offered once its data is actually published. The
+                      * site is a single-page app, so an unbaked /tour/water
+                      * answers 200 with index.html, the first step's JSON
+                      * parse throws, and the walkthrough stops dead with
+                      * nothing on screen to say why. Probing the bake is both
+                      * the fix and self-healing: the button returns the
+                      * moment the files are there, with no code change.
+                      */}
+                    {waterReady && (
+                        <button className="tour-btn-dismiss" onClick={() => onSwitch("water")}>AI for Water Bodies</button>
+                    )}
                     <button className="tour-btn-start" onClick={onStart}><Play size={15} /> Start the Tour</button>
                 </div>
             </div>
@@ -234,12 +150,49 @@ export default function PlatformTour() {
     const navigate = useNavigate();
     const location = useLocation();
     const [phase, setPhase] = useState("idle"); // idle | welcome | running
-    const [tour, setTour] = useState(() => (new URLSearchParams(window.location.search).get("tour") === "roads" ? "roads" : "platform"));
-    const STEPS = TOURS[tour];
+    // ?tour=<name> opens a themed walkthrough directly, which is how they are
+    // recorded and how a link in a pitch deck lands on the right one. Only a
+    // name that exists is honoured, so a typo plays the platform tour rather
+    // than an empty step list.
+    const [tour, setTour] = useState(() => {
+        const want = new URLSearchParams(window.location.search).get("tour");
+        return want && TOURS[want] ? want : "platform";
+    });
+    // Is the water walkthrough's baked data published? Probed once.
+    const [waterReady, setWaterReady] = useState(null);
+    useEffect(() => {
+        let live = true;
+        waterAvailable().then((ok) => { if (live) setWaterReady(ok); })
+            .catch(() => { if (live) setWaterReady(false); });
+        return () => { live = false; };
+    }, []);
+    // A ?tour=water link that lands before the bake is published falls back
+    // to the platform tour rather than opening an empty one.
+    useEffect(() => {
+        if (tour === "water" && waterReady === false) setTour("platform");
+    }, [tour, waterReady]);
+    // Which water beats are published. The long GPU passes behind the
+    // encroachment and dating steps finish hours after the rest, so the
+    // walkthrough is assembled from what the bake actually holds rather
+    // than from the full step list.
+    const [waterHas, setWaterHas] = useState(null);
+    useEffect(() => {
+        let live = true;
+        waterSections().then((set) => { if (live) setWaterHas(set); })
+            .catch(() => { if (live) setWaterHas(new Set()); });
+        return () => { live = false; };
+    }, []);
+    const STEPS = (tour === "water" && waterHas)
+        ? TOURS[tour].filter((st) => !st.needs || waterHas.has(st.needs))
+        : TOURS[tour];
     const stepsRef = useRef(STEPS); stepsRef.current = STEPS;
     const [si, setSi] = useState(0);
     const [paused, setPaused] = useState(false);
     const [sr, setSr] = useState(null);                 // spotlight rect
+    // A second, non-dimming outline — the class key beside a result. The
+    // colours on the map mean nothing until the reader is shown what each
+    // one is, so the legend is lit at the same time as the map.
+    const [xr, setXr] = useState(null);
     const [tp, setTp] = useState({ x: 0, y: 0 });        // tooltip pos
     const [cur, setCur] = useState({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
     const [clicking, setClicking] = useState(false);
@@ -291,34 +244,92 @@ export default function PlatformTour() {
     const exit = useCallback(() => {
         if (timer.current) clearTimeout(timer.current);
         localStorage.setItem("sp_tour_seen", "true");
-        setPhase("idle"); setSi(0); setPaused(false); setTtVis(false); setSr(null); setWorking(false);
+        // Leave the map as the walkthrough found it. Skipping out of the
+        // water tour mid-flight otherwise strands its water, footprint
+        // and encroachment layers on the map, where they look like a result
+        // the user asked for. Best effort: the tour must close either way.
+        if (tour === "water") callTour("mapping", "waterStory", "reset").catch(() => {});
+        if (tour === "drains") callTour("mapping", "drainsStory", "reset").catch(() => {});
+        setPhase("idle"); setSi(0); setPaused(false); setTtVis(false); setSr(null); setXr(null); setWorking(false);
+    }, [tour]);
+
+    /*
+     * Where to put the caption card.
+     *
+     * The old rule was only "do not cover the highlighted element", which on
+     * the Mapping page put the card straight over the map: the spotlight is
+     * the panel on the right, so "to its left" wins, and to the left of that
+     * panel is the result the step is describing. The card ended up hiding
+     * the only thing worth looking at.
+     *
+     * So there are now two things to stay off - the spotlight, and whatever
+     * the step says must stay visible (`keepClear`, the map canvas on the
+     * Mapping page). Candidates are scored by how much they cover of each
+     * instead of being accepted or rejected, because on a 1280 px screen with
+     * a 275 px rail and a 300 px panel there is no position that covers
+     * nothing. Scoring picks the least bad - which is the rail, a list of
+     * switches nobody is reading during a result - rather than the first that
+     * happens to fit.
+     */
+    const posTT = useCallback((rect, keepClear) => {
+        const el = ttRef.current;
+        const tw = el?.offsetWidth || 410;
+        const th = el?.offsetHeight || 250;
+        const m = 14, vw = window.innerWidth, vh = window.innerHeight;
+        const fit = (c) => ({
+            x: Math.min(Math.max(c.x, m), Math.max(m, vw - tw - m)),
+            y: Math.min(Math.max(c.y, m), Math.max(m, vh - th - m)),
+        });
+        const overlap = (c, r) => {
+            if (!r) return 0;
+            const w = Math.min(c.x + tw, r.left + r.width) - Math.max(c.x, r.left);
+            const h = Math.min(c.y + th, r.top + r.height) - Math.max(c.y, r.top);
+            return w > 0 && h > 0 ? w * h : 0;
+        };
+
+        const candidates = [];
+        if (rect) {
+            candidates.push(
+                { x: rect.left + rect.width + m, y: rect.top },          // right of it
+                { x: rect.left - tw - m, y: rect.top },                  // left of it
+                { x: rect.left, y: rect.top + rect.height + m },         // below it
+                { x: rect.left, y: rect.top - th - m },                  // above it
+            );
+        }
+        // The four corners, always, so there is somewhere to go when the
+        // element is large or sits against an edge.
+        candidates.push(
+            { x: m, y: vh - th - m }, { x: m, y: 76 },
+            { x: vw - tw - m, y: vh - th - m }, { x: vw - tw - m, y: 76 },
+        );
+
+        let best = null;
+        for (const raw of candidates) {
+            const c = fit(raw);
+            // Covering the subject of the step is the worst outcome; covering
+            // the spotlight is nearly as bad. Both are weighted well above
+            // the small preference for staying near the element.
+            const score = overlap(c, keepClear) * 3 + overlap(c, rect) * 2;
+            if (!best || score < best.score) best = { ...c, score };
+            if (score === 0) break;        // nothing better exists
+        }
+        setTp({ x: best.x, y: best.y });
     }, []);
 
-    // Tooltip placement: prefer beside the spotlight (right → left → below → above),
-    // NEVER overlapping the highlighted element.
-    const posTT = useCallback((rect) => {
-        const tw = 410, th = 250, m = 14, vw = window.innerWidth, vh = window.innerHeight;
-        if (!rect) { setTp({ x: vw - tw - m, y: vh - th - m }); return; }
-        const clampY = (y) => Math.min(Math.max(y, m), vh - th - m);
-        const clampX = (x) => Math.min(Math.max(x, m), vw - tw - m);
-        const candidates = [
-            { x: rect.left + rect.width + m, y: clampY(rect.top) },                    // right
-            { x: rect.left - tw - m, y: clampY(rect.top) },                            // left
-            { x: clampX(rect.left), y: rect.top + rect.height + m },                   // below
-            { x: clampX(rect.left), y: rect.top - th - m },                            // above
-        ];
-        for (const c of candidates) {
-            if (c.x < m || c.x + tw > vw - m || c.y < m || c.y + th > vh - m) continue;
-            const overlaps = !(c.x + tw < rect.left || c.x > rect.left + rect.width || c.y + th < rect.top || c.y > rect.top + rect.height);
-            if (!overlaps) { setTp(c); return; }
-        }
-        setTp({ x: vw - tw - m, y: vh - th - m }); // safe corner fallback
+    /** The region a step says must stay visible, as a rect, or null. */
+    const keepClearRect = useCallback((sel) => {
+        if (!sel) return null;
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return r.width && r.height ? { top: r.top, left: r.left, width: r.width, height: r.height } : null;
     }, []);
 
     // Spotlight an element + glide the cursor to it. Returns its rect.
-    const focus = useCallback(async (sel, { moveCursor = true, pad = 8 } = {}) => {
+    const focus = useCallback(async (sel, { moveCursor = true, pad = 8, keepClear = null } = {}) => {
+        const clear = keepClearRect(keepClear);
         const el = await waitForEl(sel, 4000);
-        if (!el) { setSr(null); posTT(null); return null; }
+        if (!el) { setSr(null); posTT(null, clear); return null; }
         const r0 = el.getBoundingClientRect();
         if (r0.top < 60 || r0.bottom > window.innerHeight - 20) {
             el.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -326,10 +337,10 @@ export default function PlatformTour() {
         }
         const r = el.getBoundingClientRect();
         const s = { top: r.top - pad, left: r.left - pad, width: r.width + pad * 2, height: r.height + pad * 2 };
-        setSr(s); posTT(s);
+        setSr(s); posTT(s, clear);
         if (moveCursor) { setCur({ x: r.left + r.width / 2, y: r.top + r.height / 2 }); await sleep(480); } // glide time
         return r;
-    }, [posTT]);
+    }, [posTT, keepClearRect]);
 
     // Press animation + click ripple at the current cursor target.
     const press = useCallback(async (r) => {
@@ -367,7 +378,9 @@ export default function PlatformTour() {
         (async () => {
             if (s.route) await goRoute(s.route);
             if (cancelled) return;
-            if (s.target) await focus(s.target); else { setSr(null); posTT(null); }
+            setXr(null);
+            if (s.target) await focus(s.target, { keepClear: s.keepClear });
+            else { setSr(null); posTT(null, keepClearRect(s.keepClear)); }
             setTtVis(true);
             await sleep(1100);                        // brief pause before acting
             if (cancelled) return;
@@ -375,7 +388,11 @@ export default function PlatformTour() {
             for (const item of (s.script || [])) {
                 if (cancelled) return;
                 let r = null;
-                if (item.sel) r = await focus(item.sel, { pad: 6 });
+                // The step's keep-clear region applies to its sub-actions too.
+                // Without it, glancing at a control inside the Area of
+                // Interest panel re-placed the card "to the left of that
+                // panel" - which is the middle of the map, over the result.
+                if (item.sel) r = await focus(item.sel, { pad: 6, keepClear: s.keepClear });
                 if (cancelled) return;
                 if (!item.silent && (item.click || item.select !== undefined || item.input !== undefined || item.run)) await press(r);
                 const el = item.sel ? document.querySelector(item.sel) : null;
@@ -398,7 +415,24 @@ export default function PlatformTour() {
             }
             if (cancelled) return;
 
-            if (s.postTarget || s.target) await focus(s.postTarget || s.target);    // re-anchor on the outcome
+            // Re-anchor on the outcome: by now the result is drawn, so the
+            // card is placed against what is actually on screen rather than
+            // against the empty map it started from.
+            if (s.postTarget || s.target) await focus(s.postTarget || s.target, { keepClear: s.keepClear });
+            // The class key lives at the bottom of a scrolling panel and is
+            // routinely below the fold, so outlining it where it sits lights
+            // a box half off the screen. Bring it into view, then measure.
+            if (s.extraTarget) {
+                const ex = document.querySelector(s.extraTarget);
+                if (ex) {
+                    const r = ex.getBoundingClientRect();
+                    if (r.bottom > window.innerHeight - 8 || r.top < 60) {
+                        ex.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                        await sleep(600);
+                    }
+                }
+                setXr(keepClearRect(s.extraTarget));
+            } else setXr(null);
             if (!pausedRef.current) timer.current = setTimeout(() => { if (siRef.current === si) goNext(); }, s.hold || 5000);
         })();
         return () => { cancelled = true; if (timer.current) clearTimeout(timer.current); };
@@ -421,18 +455,35 @@ export default function PlatformTour() {
         <AnimatePresence>
             {phase === "welcome" && (
                 <motion.div key="w" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.3 }}>
-                    <TourWelcome tour={tour} onSwitch={setTour} onStart={() => { setSi(0); setPhase("running"); }} onDismiss={exit} />
+                    <TourWelcome tour={tour} onSwitch={setTour} onDismiss={exit}
+                        waterReady={waterReady === true} waterHas={waterHas}
+                        onStart={async () => {
+                            // Read the saved runs before the first step, so the
+                            // model beats quote the figures those runs actually
+                            // produced rather than a placeholder.
+                            if (tour === "platform") { await loadBaked(); await loadLegends(); }
+                            setSi(0); setPhase("running");
+                        }} />
                 </motion.div>
             )}
             {phase === "running" && step && (
                 <motion.div key="t" className="tour-overlay" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.3 }}>
                     {step.hero ? <div className="tour-backdrop active rh-backdrop" />
-                        : step.target === '[data-tour="map-canvas"]' ? null          /* story map: keep the map bright */
+                        : (step.noDim || step.target === '[data-tour="map-canvas"]')
+                            /* The subject of these steps is something you have to
+                               WATCH — a map drawing a result, a video playing.
+                               Dimming it by 42 % to light a logo in the corner
+                               defeats the step, so these keep full brightness and
+                               take the outline alone to say where to look. */
+                            ? (sr && <div className="tour-spotlight tour-spotlight--nodim"
+                                          style={{ top: sr.top, left: sr.left, width: sr.width, height: sr.height }} />)
                         : sr ? <div className="tour-spotlight" style={{ top: sr.top, left: sr.left, width: sr.width, height: sr.height }} />
                         : <div className="tour-backdrop active" />}
+                    {xr && <div className="tour-spotlight tour-spotlight--nodim"
+                                style={{ top: xr.top, left: xr.left, width: xr.width, height: xr.height }} />}
                     {step.hero && (
                         <motion.div key={`hero${si}`} className="rh-stage" initial={{ opacity: 0, scale: 0.97 }} animate={{ opacity: 1, scale: 1 }} transition={{ duration: 0.5 }}>
-                            <RoadsHero kind={step.hero} />
+                            <HeroFor tour={tour} kind={step.hero} />
                             <div className="rh-controls">
                                 <div className="tour-tooltip-progress">
                                     <div className="tour-tooltip-progress-bar"><div className="tour-tooltip-progress-fill" style={{ width: `${((si + 1) / STEPS.length) * 100}%` }} /></div>
@@ -460,10 +511,19 @@ export default function PlatformTour() {
                                     <span className="tour-tooltip-badge">{si + 1}</span>
                                     <span className="tour-tooltip-title">{step.title}</span>
                                 </div>
-                                <p className="tour-tooltip-desc" dangerouslySetInnerHTML={{ __html: step.desc }} />
+                                {/* `desc` may be a function, like `stats` already
+                                    could be. The water walkthrough quotes every
+                                    figure out of its baked story.json rather than
+                                    typing it here, so re-baking the data cannot
+                                    leave the narration citing a number that is no
+                                    longer true — and that file loads after the
+                                    step list is built, so the copy has to be
+                                    produced at render time. */}
+                                <p className="tour-tooltip-desc"
+                                   dangerouslySetInnerHTML={{ __html: typeof step.desc === "function" ? step.desc() : step.desc }} />
                                 {step.stats && (
                                     <div className="rh-stats">
-                                        {step.stats.map(([k, v], i) => (
+                                        {(typeof step.stats === "function" ? step.stats() : step.stats).map(([k, v], i) => (
                                             <motion.div key={k} className="rh-stat" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.25 + i * 0.1 }}>
                                                 <b>{v}</b><span>{k}</span>
                                             </motion.div>

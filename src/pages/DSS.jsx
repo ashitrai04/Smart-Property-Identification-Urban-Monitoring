@@ -9,6 +9,7 @@ import autoTable from "jspdf-autotable";
 import { registerTour, unregisterTour } from "../tour/tourBus";
 import { API_BASE } from "../utils/mapLayers";
 import { fetchActivitiesInRange, logActivity } from "../lib/activityLog";
+import BlockReportPanel from "../components/BlockReportPanel";
 
 const MAPBOX_TOKEN = import.meta.env.VITE_MAPBOX_TOKEN;
 
@@ -31,7 +32,7 @@ const DATA_TYPES = [
 
 // Real validation metrics of the deployed SegFormer-B5 model (technical report)
 const MODEL_CARD = {
-    name: "SegFormer-B5 (84M params)",
+    name: "Land-use classification",
     miou: 0.5474,
     classIoU: { Background: 0.880, Building: 0.430, Road: 0.431, Water: 0.635, "Open Land": 0.281 },
 };
@@ -113,6 +114,9 @@ export default function DSS() {
 
     const mapContainerRef = useRef(null);
     const mapRef = useRef(null);
+    // A ref does not re-render, so the block-report panel would be handed null
+    // forever and never draw the block it is reporting on. Mirror it to state.
+    const [mapReady, setMapReady] = useState(null);
 
     useEffect(() => {
         if (!mapContainerRef.current) return;
@@ -125,7 +129,8 @@ export default function DSS() {
         });
         map.addControl(new mapboxgl.NavigationControl(), "top-right");
         mapRef.current = map;
-        return () => map.remove();
+        map.once("load", () => setMapReady(map));
+        return () => { setMapReady(null); map.remove(); };
     }, []);
 
     useEffect(() => {
@@ -404,6 +409,9 @@ export default function DSS() {
                         ))}
                     </div>
                 </div>
+
+                {/* Everything known about one survey block, as one document. */}
+                <BlockReportPanel map={mapReady} />
 
                 <div className="p-4 border-b border-[var(--border-default)]">
                     <button onClick={handleGenerate} disabled={!selectedDistrict || generating} data-tour="dss-generate"

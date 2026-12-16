@@ -18,22 +18,33 @@ export async function addLocalGeoJSONLayer(
         id,
         district,    // e.g. "guntur"
         layer,       // e.g. "buildings", "roads", "waterbodies", "boundary"
+        // A ready-made GeoJSON URL, used instead of the districts API. Some
+        // areas are not in that database at all - the Ongole survey is served
+        // by the model server and shipped as a static outline - and they still
+        // need the same source, paint and AOI-clipping treatment as any other
+        // layer. Everything below is shared; only where the bytes come from
+        // differs.
+        staticUrl = null,
         fit = false,
         paintOverrides = {},
         labelField = null,
         onProgress = null,
     }
 ) {
-    if (!map || !district || !layer) return null;
+    if (!map || (!staticUrl && (!district || !layer))) return null;
 
     // Build URL with bbox + zoom for spatial filtering
     const bounds = map.getBounds();
     const zoom = Math.round(map.getZoom());
     const bbox = `${bounds.getWest()},${bounds.getSouth()},${bounds.getEast()},${bounds.getNorth()}`;
-    const url = `${API_BASE}/api/districts/${encodeURIComponent(district)}/${encodeURIComponent(layer)}?bbox=${bbox}&zoom=${zoom}`;
+    const url = staticUrl
+        || `${API_BASE}/api/districts/${encodeURIComponent(district)}/${encodeURIComponent(layer)}?bbox=${bbox}&zoom=${zoom}`;
 
+    // A static file is whole and small; the zoom gates exist to stop the API
+    // being asked for a district's worth of buildings at zoom 6.
     let minZoom = 0;
-    if (layer === "buildings") minZoom = 13;
+    if (staticUrl) minZoom = 0;
+    else if (layer === "buildings") minZoom = 13;
     else if (layer === "roads") minZoom = 11;
     else if (layer === "waterbodies") minZoom = 10;
 

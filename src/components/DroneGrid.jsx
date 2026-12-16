@@ -3,6 +3,7 @@ import mapboxgl from "mapbox-gl";
 import { Crosshair, Grid3x3 } from "lucide-react";
 import { gpuBase, probeGpu, useGpuStatus } from "../lib/modelApi";
 import { Pill, SectionHeader, ToggleRow } from "./ui";
+import { hasLayer, hasSource } from "../lib/mapSafe";
 
 /*
  * Ongole drone survey grid — 24 cells, one per drone clip (clip_01 = cell 1).
@@ -57,7 +58,7 @@ export default function DroneGrid({ getMap }) {
     }, [gpu.base, gpu.ok]);
 
     const paintTint = useCallback((map) => {
-        if (!map.getLayer(GRID_BEFORE)) return;
+        if (!hasLayer(map, GRID_BEFORE)) return;
         map.setPaintProperty(GRID_BEFORE, "fill-color",
             ["case", ["in", ["get", "clip"], ["literal", withDrone]], "#2DD4BF", LIME]);
         // The tint marks "drone data here" in the overview, then fades out as you zoom
@@ -70,7 +71,7 @@ export default function DroneGrid({ getMap }) {
     useEffect(() => { const m = getMap(); if (m && on) paintTint(m); }, [paintTint, on, getMap]);
 
     const add = (map) => {
-        if (map.getSource(GRID_SRC)) return;
+        if (hasSource(map, GRID_SRC)) return;
         map.addSource(GRID_SRC, { type: "geojson", data: grid });
         map.addLayer({ id: GRID_BEFORE, type: "fill", source: GRID_SRC, paint: { "fill-color": LIME, "fill-opacity": 0.03 } });
         map.addLayer({ id: "ongole-grid-glow", type: "line", source: GRID_SRC,
@@ -101,9 +102,9 @@ export default function DroneGrid({ getMap }) {
         map.off("click", GRID_BEFORE, onClick);
         map.off("mouseenter", GRID_BEFORE, onEnter);
         map.off("mouseleave", GRID_BEFORE, onLeave);
-        for (const id of ["ongole-grid-label", "ongole-grid-line", "ongole-grid-glow", GRID_BEFORE]) if (map.getLayer(id)) map.removeLayer(id);
-        if (map.getSource(GRID_SRC)) map.removeSource(GRID_SRC);
-        if (map.getSource(`${GRID_SRC}-pts`)) map.removeSource(`${GRID_SRC}-pts`);
+        for (const id of ["ongole-grid-label", "ongole-grid-line", "ongole-grid-glow", GRID_BEFORE]) if (hasLayer(map, id)) map.removeLayer(id);
+        if (hasSource(map, GRID_SRC)) map.removeSource(GRID_SRC);
+        if (hasSource(map, `${GRID_SRC}-pts`)) map.removeSource(`${GRID_SRC}-pts`);
     };
 
     // Popup: which clip, and whether its drone imagery is on the server.
@@ -134,7 +135,7 @@ export default function DroneGrid({ getMap }) {
     // A map rebuilt by a base-map switch loses its layers: re-add if the grid was on.
     useEffect(() => {
         const map = getMap();
-        if (map && on && grid && !map.getSource(GRID_SRC)) add(map);
+        if (map && on && grid && !hasSource(map, GRID_SRC)) add(map);
     });
 
     const fly = () => {
