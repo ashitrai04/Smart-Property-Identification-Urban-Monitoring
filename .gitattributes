@@ -3,3 +3,30 @@
 # Everything in gpu-server/ runs on Linux: always LF
 gpu-server/** text eol=lf
 gpu-server/weights/** -text
+# ... and nor is anything else under gpu-server/ that is not text.
+#
+# A declared `text` attribute OVERRIDES git's own binary detection, so the
+# blanket rule above was normalising line endings inside binary files. That
+# is not hypothetical: it quietly removed 25 bytes from the CLIP BPE
+# vocabulary below - every CR that happened to precede an LF - and the
+# committed copy failed its gzip CRC. SAM 3.1's text encoder could not load
+# on any fresh clone, and the only symptom was a job message reading
+# "CRC check failed 0x... != 0x...", which looks like a failing disk.
+#
+# Add to this list rather than relying on detection: under gpu-server/ there
+# is none.
+gpu-server/**/*.gz -text
+gpu-server/**/*.zip -text
+gpu-server/**/*.tif -text
+gpu-server/**/*.tiff -text
+gpu-server/**/*.png -text
+gpu-server/**/*.jpg -text
+gpu-server/**/*.jpeg -text
+gpu-server/**/*.pt -text
+gpu-server/**/*.pth -text
+gpu-server/**/*.safetensors -text
+gpu-server/**/*.onnx -text
+gpu-server/**/*.bin -text
+gpu-server/**/*.npy -text
+gpu-server/**/*.gpkg -text
+gpu-server/**/*.sqlite -text
