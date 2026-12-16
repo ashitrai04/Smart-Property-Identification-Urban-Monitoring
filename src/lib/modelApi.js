@@ -43,7 +43,27 @@ const DISCOVER_MS = 60_000;  // re-ask the backend for the current tunnel addres
 const PING_MS = 12_000;
 const FAILS_TO_DOWN = 2;
 
-let state = { base: ENV_GPU, ok: false, checked: 0, info: null, downUntil: 0, discovered: 0, alts: [] };
+/*
+ * How long to stay on a fallback machine once we have moved to it.
+ *
+ * Without this the page oscillates. Moving to the other laptop is decided by
+ * a health probe; moving BACK is decided by rediscovery, which runs every
+ * DISCOVER_MS and always prefers whatever the registry nominates. So a
+ * preferred machine that is merely slow - a loaded quick tunnel answers in
+ * 11 s - gets abandoned on one probe, reinstated a minute later, abandoned
+ * again on the next slow probe, and so on. The visible symptom is the header
+ * flipping between a 6 GB card and a 4 GB one, and layers appearing and
+ * disappearing with it, because the two machines do not have the same
+ * imagery registered.
+ *
+ * Starting a job still re-pins to the preferred machine immediately (see
+ * repinBeforeWork): that check pings it first, so it only moves back to a
+ * machine that is actually answering.
+ */
+const STICKY_MS = 180_000;
+
+let state = { base: ENV_GPU, ok: false, checked: 0, info: null, downUntil: 0,
+               discovered: 0, alts: [], preferred: ENV_GPU, stickyUntil: 0 };
 let fails = 0;
 
 /*
@@ -88,9 +108,21 @@ function discover(force = false) {
             const alts = (Array.isArray(d?.fallbacks) ? d.fallbacks : [])
                 .map((u) => String(u).replace(/\/+$/, ""))
                 .filter((u) => u && u !== base);
+            /*
+             * We are deliberately dwelling on a fallback when it is healthy,
+             * is not the registry's nomination, and the dwell has not
+             * expired. Leave it alone: switching back here is what turned a
+             * single slow probe into a loop.
+             */
+            const dwelling = state.ok && state.base && state.base !== base
+                && Date.now() < state.stickyUntil;
+            if (dwelling) {
+                set({ alts, preferred: base, discovered: Date.now() });
+                return state.base;
+            }
             // A new address means a restarted server: forget the old health verdict.
-            if (base !== state.base) set({ base, alts, ok: false, checked: 0, downUntil: 0, discovered: Date.now() });
-            else set({ alts, discovered: Date.now() });
+            if (base !== state.base) set({ base, alts, preferred: base, ok: false, checked: 0, downUntil: 0, discovered: Date.now() });
+            else set({ alts, preferred: base, discovered: Date.now() });
             return base;
         })
         .finally(() => { clearTimeout(t); discovering = null; });
@@ -131,41 +163,32 @@ export async function probeGpu(force = false) {
 
     probing = (async () => {
         if (base) {
-            const info = await ping(base);
+            let info = await ping(base);
+            if (!info) {
+                /*
+                 * One miss is ordinary. The quick tunnel answers in 1.4-3.0 s
+                 * idle and up to 11 s while the map is pulling overlay tiles,
+                 * so a timeout usually means "loaded", not "gone". Ask twice
+                 * before considering another machine - changing machines is
+                 * far more disruptive than one extra probe, because the two
+                 * do not carry the same imagery.
+                 */
+                info = await ping(base);
+            }
             if (info && info.status === "ok") {
                 fails = 0;
                 set({ ok: true, info, checked: Date.now(), downUntil: 0 });
                 return true;
             }
         }
-        // The published address is unreachable from here. Before declaring the
-        // whole stack offline, check whether it is simply running on this
-        // machine - which it is whenever someone is working at the server -
-        // and try the other machines the registry says are up, best first.
-        for (const alt of [...state.alts, ...LOCAL_FALLBACKS]) {
-            if (alt === base) continue;
-            // 1.5 s is right for a loopback address and far too short for a
-            // Cloudflare tunnel, which answers in 1.4-3.0 s when idle.
-            const local = /^https?:\/\/(127\.0\.0\.1|localhost)\b/.test(alt);
-            const info = await ping(alt, local ? 1500 : PING_MS);
-            if (info && info.status === "ok") {
-                fails = 0;
-                set({ base: alt, ok: true, info, checked: Date.now(), downUntil: 0 });
-                return true;
-            }
-        }
-        // One slow answer is not an outage, and during a job it is expected.
-        // Keep the last good verdict until the server has missed twice.
-        //
-        // A miss while a job is running does not count at all. It used to:
-        // `fails` kept climbing through every probe a busy GPU was too loaded
-        // to answer, and because it is only reset by a SUCCESSFUL ping it was
-        // still above the limit when the job ended. The first probe after that
-        // tripped the limit immediately, set downUntil, and probeGpu then
-        // returned false without even trying - so the Run button went dead and
-        // gpuOnlyFetch threw GPU_OFFLINE straight after a run finished, which
-        // is what "I cannot re-run any model after one run" looked like from
-        // the outside. A loaded server is not a missing one.
+
+        /*
+         * Below here we are deciding to STOP using the preferred machine, so
+         * the same two guards that protect "declare it down" have to protect
+         * "move to another host" - they used to sit after the failover loop,
+         * which made them useless for this. A machine was abandoned on a
+         * single slow probe, even mid-job.
+         */
         if (busy > 0) {
             set({ checked: Date.now() });
             return state.ok;
@@ -175,6 +198,35 @@ export async function probeGpu(force = false) {
             set({ checked: Date.now() });
             return state.ok;
         }
+
+        // Now it has really missed. Check whether the stack is simply running
+        // on this machine - which it is whenever someone is working at the
+        // server - and try the other machines the registry says are up, best
+        // first.
+        /*
+         * The registry's nomination goes first and explicitly. While we are
+         * dwelling on a fallback, `base` is that fallback and `state.alts`
+         * has the nomination filtered out of it (it was the published url
+         * when the list was built), so without naming it here the preferred
+         * machine is simply not reachable from this loop - recovery would
+         * have to wait for the next rediscovery.
+         */
+        const tried = new Set();
+        for (const alt of [state.preferred, ...state.alts, ...LOCAL_FALLBACKS]) {
+            if (!alt || alt === base || tried.has(alt)) continue;
+            tried.add(alt);
+            // 1.5 s is right for a loopback address and far too short for a
+            // Cloudflare tunnel, which answers in 1.4-3.0 s when idle.
+            const local = /^https?:\/\/(127\.0\.0\.1|localhost)\b/.test(alt);
+            const info = await ping(alt, local ? 1500 : PING_MS);
+            if (info && info.status === "ok") {
+                fails = 0;
+                set({ base: alt, ok: true, info, checked: Date.now(), downUntil: 0,
+                      stickyUntil: Date.now() + STICKY_MS });
+                return true;
+            }
+        }
+        // Nothing answered anywhere.
         set({ ok: false, checked: Date.now(), downUntil: Date.now() + DOWN_MS });
         return false;
     })().finally(() => { probing = null; });
@@ -223,7 +275,8 @@ async function repinBeforeWork(path, init) {
     if (!published || published === state.base) return;
     const info = await ping(published);
     if (info && info.status === "ok") {
-        set({ base: published, ok: true, info, checked: Date.now(), downUntil: 0 });
+        set({ base: published, ok: true, info, checked: Date.now(), downUntil: 0,
+              stickyUntil: 0 });
     }
 }
 

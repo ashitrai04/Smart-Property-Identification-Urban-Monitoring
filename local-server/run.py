@@ -188,6 +188,16 @@ def main():
         publish(local, e)
         print("\n  The deployed webapp will use it within a minute,")
         print("  as long as you browse from this machine.")
+    elif not a.no_publish:
+        # We asked for a tunnel and did not get one - quick tunnels are rate
+        # limited and answer 429 once you have churned a few. Say so at once.
+        # Leaving the previous entry to age out over STALE_S means two and a
+        # half minutes of the webapp being sent to an address that is gone,
+        # and this machine wins the registry's choice on GPU size, so it is
+        # sent here in preference to a laptop that is working.
+        print("  ! no public address; marking this machine offline so the")
+        print("    other one serves until a tunnel is available again")
+        publish(None, e, clear=True)
 
     print("\n  Running. Press Ctrl+C to stop.\n")
     stop = threading.Event()
@@ -204,11 +214,31 @@ def main():
     #
     # So the check is made from OUTSIDE, over the public address. That is the
     # only test that matches what a browser does.
-    state = {"url": published, "proc": proc}
+    # `ok` is what the heartbeat publishes. It used to publish nothing of the
+    # sort: the beat asserted online=True every HEARTBEAT_S whatever the
+    # watchdog had found, so a machine whose tunnel was dead went on claiming
+    # the registry's top slot - and because the slot is won by GPU size, the
+    # machine with the better card kept winning it with an address that
+    # answered nothing. The webapp was sent there, failed, fell back to the
+    # other laptop, was sent back on the next rediscovery, and so on. That
+    # flapping is the symptom; this flag is the fix.
+    state = {"url": published, "proc": proc, "ok": bool(published)}
 
     def watch_tunnel():
         import urllib.request
         fails = 0
+        # How long to wait before ASKING CLOUDFLARE for a replacement, which
+        # is a different question from how often to check the address.
+        #
+        # A quick tunnel is rate limited. Retrying the provisioning call every
+        # 60 s does not get one sooner - it is what keeps the limit tripped:
+        # measured here, 32 consecutive replacement attempts each came back
+        # "quick tunnel provisioning failed with status 429", one a minute,
+        # for over half an hour. So back off, and keep backing off, while
+        # still checking the existing address every minute.
+        retry_s = 60
+        RETRY_MAX = 900
+        next_try = 0.0
         while not stop.is_set():
             stop.wait(60)
             if stop.is_set() or not state["url"]:
@@ -222,6 +252,11 @@ def main():
                 ok = False
             if ok:
                 fails = 0
+                if not state["ok"]:
+                    state["ok"] = True
+                    publish(state["url"], e)
+                    print("  public address is answering again")
+                retry_s, next_try = 60, 0.0
                 continue
             fails += 1
             # Three minutes of failure, not one. A blip on the home
@@ -229,6 +264,19 @@ def main():
             # hand every client a new address.
             print("  ! public address did not answer (%d/3)" % fails)
             if fails < 3:
+                continue
+            # Past three minutes, stop claiming to be reachable. The entry
+            # stays in the registry - this machine is still here, and still
+            # has the better card - but marked offline, so the webapp is sent
+            # to the other laptop once and stays there instead of being
+            # handed back to an address that cannot answer.
+            if state["ok"]:
+                state["ok"] = False
+                publish(state["url"], e, clear=True)
+                print("  ! marked offline in the registry; the other machine "
+                      "will serve until a tunnel comes back")
+            now = time.time()
+            if now < next_try:
                 continue
             print("  ! replacing the tunnel")
             try:
@@ -238,12 +286,16 @@ def main():
                 pass
             np_, nu = start_tunnel(a.port)
             if nu:
-                state["proc"], state["url"] = np_, nu
+                state["proc"], state["url"], state["ok"] = np_, nu, True
                 publish(nu, e)
                 print("  public      : %s   (replaced)" % nu)
                 fails = 0
+                retry_s, next_try = 60, 0.0
             else:
-                print("  ! no replacement tunnel yet; will try again")
+                next_try = time.time() + retry_s
+                print("  ! no replacement tunnel yet; next attempt in %ds"
+                      % retry_s)
+                retry_s = min(retry_s * 2, RETRY_MAX)
 
     if url and not url.startswith("http://localhost"):
         threading.Thread(target=watch_tunnel, daemon=True).start()
@@ -264,7 +316,9 @@ def main():
             stop.wait(gpu_registry.HEARTBEAT_S)
             if stop.is_set() or not state["url"]:
                 continue
-            publish(state["url"], e, quiet=True)
+            # online only while the address actually answers from outside;
+            # see `state["ok"]` above for what went wrong without this.
+            publish(state["url"], e, quiet=True, clear=not state["ok"])
 
     if state["url"]:
         threading.Thread(target=heartbeat, daemon=True).start()
