@@ -874,6 +874,108 @@ def result_download(jid: str):
     return FileResponse(p, filename=Path(p).name)
 
 
+# ── seeding a new serving node ───────────────────────────────────
+#
+# A new node needs this laptop's weights, elevation rasters and imagery -
+# about 58 GB - and there is no ssh to it: it is reached through a Jupyter
+# notebook. Pushing was the obvious idea and is the wrong one, because a
+# Cloudflare tunnel caps a proxied REQUEST body at 100 MB, so an upload has
+# to be hand-chunked. A response has no such cap, so the node PULLS instead
+# and `curl -C -` resumes a dropped transfer for free.
+#
+# Gated by a token because the tunnel URL is public: without it, anyone who
+# saw the address could take 46 GB of survey imagery. The token is read from
+# the environment and the routes do not exist at all when it is unset, so
+# this is off unless somebody deliberately turns it on for a transfer.
+RAW_TOKEN = os.environ.get("URBANLY_RAW_TOKEN", "").strip()
+
+# What may be read, by name. A fixed map, not a free path: the node asks for
+# "weights/hisup_ongole.pth", never for a path of its own choosing, so there
+# is no traversal to get wrong.
+RAW_ROOTS = {
+    "geo": DATA_DIR,
+    "weights": Path(__file__).resolve().parent.parent / "gpu-server" / "weights",
+    "elevation": Path(os.environ.get("URBANLY_DSM_DIR", r"D:\DSM\elevation")),
+}
+
+# Not offered, and why. Mirrors push_linux.py: a file that is wrong to copy
+# to one machine is wrong to copy to another.
+RAW_SKIP = {
+    "geo/ongole_2026_sat.tif": "superseded pre-alignment scene",
+    "geo/ongole_2026_sat.tif.aux.xml": "sidecar of the superseded scene",
+    "geo/GEO_SERVE/": "stale duplicate of the folder above it",
+    "weights/hisup_ongole.prev": "previous checkpoint, kept here as a rollback",
+}
+
+
+def _raw_skipped(rel):
+    return any(rel == k or rel.startswith(k) for k in RAW_SKIP)
+
+
+def _raw_resolve(rel):
+    """Map "root/relative/path" to a real file, or raise.
+
+    Resolved and then checked to be inside its root, so a crafted "..",
+    a symlink or an absolute path cannot reach outside the three roots.
+    """
+    root_name, _, tail = rel.partition("/")
+    root = RAW_ROOTS.get(root_name)
+    if root is None or not tail:
+        raise HTTPException(404, "no such root")
+    if _raw_skipped(rel):
+        raise HTTPException(404, "not offered: %s" % RAW_SKIP.get(rel, "skipped"))
+    base = root.resolve()
+    target = (base / tail).resolve()
+    if base != target and base not in target.parents:
+        raise HTTPException(403, "outside the served root")
+    if not target.is_file():
+        raise HTTPException(404, "no such file")
+    return target
+
+
+def _raw_auth(request):
+    if not RAW_TOKEN:
+        raise HTTPException(404, "raw transfer is not enabled on this host")
+    got = (request.headers.get("x-urbanly-token")
+           or request.query_params.get("token") or "")
+    # compare_digest so a wrong token cannot be found a character at a time
+    import hmac
+    if not hmac.compare_digest(got, RAW_TOKEN):
+        raise HTTPException(403, "bad or missing token")
+
+
+@app.get("/raw/manifest")
+def raw_manifest(request: Request):
+    """Every file a new node needs, with its size, so the node can resume."""
+    _raw_auth(request)
+    out, missing = [], []
+    for name, root in RAW_ROOTS.items():
+        if not root.is_dir():
+            missing.append("%s (%s)" % (name, root))
+            continue
+        for f in sorted(root.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = name + "/" + f.relative_to(root).as_posix()
+            if _raw_skipped(rel):
+                continue
+            try:
+                out.append({"path": rel, "bytes": f.stat().st_size})
+            except OSError:
+                pass
+    return {"files": out, "count": len(out),
+            "total_bytes": sum(f["bytes"] for f in out),
+            "roots_missing": missing}
+
+
+@app.get("/raw/file/{rel:path}")
+def raw_file(rel: str, request: Request):
+    """One file. FileResponse answers Range, which is what makes -C - work."""
+    _raw_auth(request)
+    p = _raw_resolve(rel)
+    return FileResponse(p, filename=p.name, media_type="application/octet-stream")
+
+
 # ── ask ──────────────────────────────────────────────────────────
 @app.get("/ask")
 def ask_get(q: str = Query(..., min_length=2, max_length=400)):
