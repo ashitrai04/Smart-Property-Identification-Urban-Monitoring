@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Build the node's isolated Python environment.
+#
+#   bash build_env.sh <proj-dir>
+#
+# Pinned to requirements.lock.txt, not requirements.txt. The committed
+# requirements file asks for numpy 1.26.4, scipy 1.13.1, scikit-image 0.24.0
+# and OpenCV 4.10.0.84 while the laptop that produced every result so far
+# runs numpy 2.3.5, scipy 1.18.0, scikit-image 0.26.0 and OpenCV 4.13 on
+# disk. scipy's watershed, scikit-image's morphology and OpenCV's resize are
+# all in the detection path, so building from the ranges gives a node that
+# returns different building counts for the same imagery and says nothing.
+#
+# A venv, never the system Python: /workspace/proj/jupyterhub is shared with
+# everyone else on this box, and installing these pins into it would change
+# numpy underneath their work.
+set -u
+PROJ="${1:?project dir}"
+cd "$PROJ/gpu-server" || exit 1
+export PATH="$HOME/.local/bin:$PATH"
+
+command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh
+UV="$(command -v uv || echo "$HOME/.local/bin/uv")"
+PY=.venv/bin/python
+
+echo "== venv"
+"$UV" venv .venv --python 3.12 --seed || exit 1
+echo "== torch (cu126 - driver 580 runs CUDA 12.x wheels)"
+"$UV" pip install --python "$PY" torch==2.13.0+cu126 torchvision==0.28.0+cu126 \
+      --index-url https://download.pytorch.org/whl/cu126 || exit 1
+echo "== locked requirements"
+"$UV" pip install --python "$PY" -r requirements.lock.txt || exit 1
+echo "== ultralytics and CLIP (no deps: they would move numpy and pull a GUI opencv)"
+"$UV" pip install --python "$PY" --no-deps "ultralytics>=8.4,<8.5" ultralytics-thop \
+      "clip @ git+https://github.com/ultralytics/CLIP.git@a13192f8cb767260d7dfd98c843b0716593169e7"
+
+echo "== comparing against the laptop that produced the results"
+"$PY" - <<'PY'
+want = {"torch": "2.13.0+cu126", "numpy": "2.3.5", "scipy": "1.18.0",
+        "skimage": "0.26.0", "cv2": "4.10.0", "rasterio": "1.5.0",
+        "transformers": "5.12.1", "shapely": "2.1.2", "timm": "1.0.27"}
+import importlib
+bad = 0
+for mod, exp in want.items():
+    try:
+        got = getattr(importlib.import_module(mod), "__version__", "?")
+    except Exception as e:
+        print("  MISSING %-13s (%s)" % (mod, str(e)[:40])); bad += 1; continue
+    same = got == exp
+    bad += 0 if same else 1
+    print("  %s %-13s %-14s%s" % ("OK  " if same else "DIFF", mod, got,
+                                  "" if same else " (laptop: %s)" % exp))
+import cv2, torch
+print("  contrib opencv :", hasattr(cv2, "ximgproc"))
+print("  cuda available :", torch.cuda.is_available(), "|", torch.cuda.device_count(), "GPU(s)")
+print("\n%s" % ("environment matches the laptop" if not bad
+                else "%d package(s) DIFFER - results may not match" % bad))
+PY
+echo "== build_env done"
