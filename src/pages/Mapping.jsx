@@ -15,6 +15,7 @@ import DroneGrid from "../components/DroneGrid";
 import DroneLayers from "../components/DroneLayers";
 import AskPanel from "../components/AskPanel";
 import AreaModelPanel from "../components/AreaModelPanel";
+import { featurePopupHTML } from "../lib/sopAttributes";
 import { useGpuStatus } from "../lib/modelApi";
 import { addArcGISFeatureLayer, addLocalGeoJSONLayer, reloadVisibleLayers, removeLayerGroup } from "../utils/mapLayers";
 import { parseAOIFile, getFeaturesBounds, computeTotalAreaKm2, unionGeometry, polygonCentroid } from "../utils/aoiUtils";
@@ -1181,14 +1182,34 @@ export default function Mapping() {
                     map.on("click", fillId, (e) => {
                         if (!e.features?.length) return;
                         const p = e.features[0].properties;
-                        let html = `<div class="popup-title">${layer.label}</div>`;
-                        Object.entries(p).slice(0, 8).forEach(([k, v]) => {
-                            if (v != null && v !== "" && k !== "OBJECTID" && k !== "FID") {
-                                if (k === "Shape__Area") v = parseFloat(v).toLocaleString(undefined, { maximumFractionDigits: 2 }) + " m²";
-                                html += `<div class="popup-row"><span class="popup-key">${k}</span><span class="popup-value">${v}</span></div>`;
-                            }
-                        });
-                        new mapboxgl.Popup({ maxWidth: "280px" }).setLngLat(e.lngLat).setHTML(html).addTo(map);
+                        /*
+                         * The same SOP section 6 table a detected feature
+                         * gets, so a delivered layer and a generated one read
+                         * alike - clicking a surveyed building and clicking a
+                         * detected one now answer the same sixteen questions,
+                         * which is what makes the pair comparable at a glance.
+                         *
+                         * `origin: "record"` only changes the heading over the
+                         * unanswered rows: a blank in a delivered layer is a
+                         * gap in the record, not a model that produced nothing.
+                         *
+                         * Shape__Area is the GIS-calculated area these layers
+                         * carry; mapped onto area_m2 so the geometry row reads
+                         * it, rather than being printed as a raw field name.
+                         */
+                        const props = { ...p };
+                        if (props.area_m2 == null && p.Shape__Area != null) {
+                            props.area_m2 = Math.round(parseFloat(p.Shape__Area) * 100) / 100;
+                        }
+                        if (props.length_m == null && p.Shape__Length != null) {
+                            props.length_m = Math.round(parseFloat(p.Shape__Length) * 100) / 100;
+                        }
+                        new mapboxgl.Popup({ maxWidth: "320px", className: "sop-popup" })
+                            .setLngLat(e.lngLat)
+                            .setHTML(featurePopupHTML(props, {
+                                title: layer.label, origin: "record",
+                            }))
+                            .addTo(map);
                     });
                     map.on("mouseenter", fillId, () => { map.getCanvas().style.cursor = "pointer"; });
                     map.on("mouseleave", fillId, () => { map.getCanvas().style.cursor = ""; });

@@ -213,6 +213,15 @@ def _run_segmentation(job, img, out_dir, fusion=False):
         if not cells:
             raise ValueError("the drawn area does not overlap this imagery")
         n, done = len(cells), 0
+        # Read once, before the first window, and handed to every one. A
+        # whole-mosaic run passes no polygon, in which case there is nothing
+        # to bound the survey read by and the place fields stay empty rather
+        # than loading 48,968 records per window.
+        survey_ctx, _est, roads_ctx = _use_context(
+            aoi, src.crs, need=("survey", "roads")) if aoi is not None \
+            else (None, None, None)
+        seg_date = img.get("captured")
+        placed = 0
 
         with rasterio.open(out_dir / "classes.tif", "w", **prof) as dst:
             for (x, y, w, h) in cells:
@@ -225,12 +234,13 @@ def _run_segmentation(job, img, out_dir, fusion=False):
                     _progress(job["id"], done / n)
                     continue
                 def _seg():
-                    p = seg.segment(MODEL_(), rgb).astype(np.uint8)
+                    p, cf = seg.segment(MODEL_(), rgb, with_confidence=True)
+                    p = p.astype(np.uint8)
                     if fusion:
                         import fusion as fu
-                        return p, fu.fuse(rgb, p)
-                    return p, None
-                pred, fz = _on_gpu(job["id"], _seg)
+                        return p, fu.fuse(rgb, p), cf
+                    return p, None, cf
+                pred, fz, conf_px = _on_gpu(job["id"], _seg)
                 pred[~valid] = 0
                 # centre region (overlap trimmed, except at raster edges)
                 cx0 = 0 if x == 0 else OVERLAP
@@ -238,6 +248,7 @@ def _run_segmentation(job, img, out_dir, fusion=False):
                 cx1 = w if x + w >= W else w - OVERLAP
                 cy1 = h if y + h >= H else h - OVERLAP
                 centre = pred[cy0:cy1, cx0:cx1]
+                centre_conf = conf_px[cy0:cy1, cx0:cx1]
                 dst.write(centre, 1, window=Window(x + cx0, y + cy0, cx1 - cx0, cy1 - cy0))
                 wt = T * Affine.translation(x, y)          # window-pixel -> CRS
 
@@ -255,6 +266,11 @@ def _run_segmentation(job, img, out_dir, fusion=False):
                         geoms = [g for g, kk in zip(geoms, k) if kk]
                         geoms = _clip_aoi(geoms, aoi, whole=True)
                         props = [{"area_m2": round(g.area, 2) if px_area else None} for g in geoms]
+                        for pr, c in zip(props, _feature_confidence(
+                                geoms, conf_px, wt)):
+                            pr["confidence"] = c
+                        _place_attrs(geoms, src.crs, survey_ctx, roads_ctx,
+                                     props, source_date=seg_date)
                         sink.add("buildings", geoms, props)
                         totals["buildings"] += len(geoms)
                     layers = {2: "roads", 3: "waterbodies", 4: "openareas"}
@@ -272,10 +288,26 @@ def _run_segmentation(job, img, out_dir, fusion=False):
                     geoms = [g.simplify(abs(T.a) * 0.75) for g in geoms if g.area > 16 * abs(T.a * T.e)]
                     geoms = _clip_aoi(geoms, aoi)
                     if geoms:
-                        sink.add(name, geoms, [{"area_m2": round(g.area, 2) if px_area else None} for g in geoms])
+                        props = [{"area_m2": round(g.area, 2) if px_area else None}
+                                 for g in geoms]
+                        for pr, c in zip(props, _feature_confidence(
+                                geoms, centre_conf, ct)):
+                            pr["confidence"] = c
+                        placed += _place_attrs(geoms, src.crs, survey_ctx,
+                                               roads_ctx, props,
+                                               source_date=seg_date)
+                        sink.add(name, geoms, props)
                         totals[name] += len(geoms)
                 _progress(job["id"], done / n)
-    return {"layers": sink.counts, "stats": {"features": totals, "grid": [W, H], "gsd": abs(T.a)}}
+    return {"layers": sink.counts,
+            "stats": {"features": totals, "grid": [W, H], "gsd": abs(T.a),
+                      "placed": placed,
+                      "place_note": ("Every polygon carries the ULB, ward, "
+                                     "locality and road of the surveyed "
+                                     "buildings around it, the date of the "
+                                     "imagery, and the model's own averaged "
+                                     "probability for the class it was "
+                                     "given.")}}
 
 
 # ── task: hisup (building footprints over an area) ───────────────
@@ -527,6 +559,49 @@ def _detected_attrs(geoms, crs, survey, estates, roads=None,
         return None
 
 
+def _place_attrs(geoms, crs, survey, roads, props, source_date=None):
+    """Merge where-each-feature-is into a layer's props, in place.
+
+    For every model that is not the buildings model. The SOP's attribute
+    table asks each generated polygon for its ULB, ward, locality and source
+    date, and until now only buildings and roads answered - a land-cover
+    patch, a water body, an open plot and a pothole all left here with a
+    class and an area and nothing that places them, even though the ward is
+    the unit anyone acting on the finding works in.
+
+    Fills only the place fields. It cannot mint an id or claim a land use,
+    because the features it is called for are not buildings - see
+    datamodel.attributes_for_place.
+
+    Never raises: the geometry is the job. Returns the number of features
+    that got a ward.
+    """
+    if not geoms or not props:
+        return 0
+    try:
+        import geopandas as gpd
+        import pandas as pd
+        import datamodel as DM
+        g = gpd.GeoDataFrame(geometry=list(geoms), crs=crs)
+        rec = DM.attributes_for_place(g, survey, roads=roads,
+                                      source_date=source_date)
+        placed = 0
+        for pos, pr in enumerate(props):
+            row = rec.iloc[pos]
+            for k, v in row.items():
+                if v is None or (isinstance(v, float) and pd.isna(v)):
+                    continue
+                if isinstance(v, str) and not v.strip():
+                    continue
+                pr[k] = v.item() if hasattr(v, "item") else v
+            if pr.get("WARD_NO") is not None or pr.get("WARD_ID"):
+                placed += 1
+        return placed
+    except Exception as e:                                       # noqa: BLE001
+        print(f"[place] attribution skipped for this layer: {e}", flush=True)
+        return 0
+
+
 def _road_attrs(geoms, crs, roads, props, width_key=None, source_date=None):
     """Merge the recorded road record into a road layer's props, in place.
 
@@ -608,6 +683,85 @@ def _feature_confidence(geoms, prob, transform):
             out[i] = round(float(np.asarray(win)[mask].mean()), 4)
         except Exception:
             continue
+    return out
+
+
+def _instance_confidence(geoms, scored, transform):
+    """The detector's own score for each footprint, 0-1, or None.
+
+    Both building paths produce a per-instance score and both throw it away:
+    the suite scores each SAM mask, HiSup scores each polygon it traces, and
+    `buildings._dedup` - the one funnel they share - returns bare geometry.
+    The SOP asks every detected feature to carry a confidence score, so
+    rather than thread a score through de-duplication, multi-scale voting,
+    regularization and overlap repair (four selection stages, any of which
+    could start choosing differently), the scored polygons are stashed as
+    they are produced and rejoined here, after selection has finished.
+
+    That ordering is the point: nothing in this function can change which
+    buildings a run returns. It reads `scored` - [(pixel polygon, score)] in
+    the window's own frame - maps it with the same window transform the
+    footprints got, and gives each footprint the score of the source polygon
+    it shares most of its area with.
+
+    A footprint that matches nothing gets None, which reads as "not scored"
+    rather than as a low score. Never raises: a missing confidence must not
+    cost a window its geometry.
+    """
+    out = [None] * len(geoms)
+    if not geoms or not scored:
+        return out
+    try:
+        import shapely
+        from shapely.strtree import STRtree
+
+        src, sc = [], []
+        for poly, score in scored:
+            try:
+                ring = np.asarray(poly.exterior.coords, float)
+                if len(ring) < 4:
+                    continue
+                g = shapely.Polygon(_pix_to_map(ring, transform))
+                if not g.is_valid:
+                    g = g.buffer(0)
+                if g.geom_type != "Polygon" or g.is_empty:
+                    continue
+            except Exception:
+                continue
+            src.append(g)
+            sc.append(float(score))
+        if not src:
+            return out
+
+        tree = STRtree(src)
+        for i, g in enumerate(geoms):
+            if g is None or g.is_empty:
+                continue
+            best, best_share = None, 0.0
+            for j in tree.query(g):
+                j = int(j)
+                try:
+                    inter = g.intersection(src[j]).area
+                except Exception:
+                    continue
+                smaller = min(g.area, src[j].area)
+                if smaller <= 0:
+                    continue
+                share = inter / smaller
+                # Tie-break on the score, so a footprint covered equally by
+                # two source masks takes the one the model was surer of.
+                if share > best_share or (share == best_share
+                                          and best is not None
+                                          and sc[j] > best):
+                    best, best_share = sc[j], share
+            # Half in common before a source mask is called this footprint's
+            # own: the same bar the data model uses to call a detection and a
+            # surveyed record the same building.
+            if best is not None and best_share >= 0.5:
+                out[i] = round(min(1.0, max(0.0, best)), 4)
+    except Exception as e:                                       # noqa: BLE001
+        print(f"[conf] instance confidence skipped for this window: {e}",
+              flush=True)
     return out
 
 
@@ -722,6 +876,9 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
     min_votes = int(params.get("min_votes") or B.MIN_VOTES)
     core = float(params.get("core") or B.CORE)
     lo = float(params.get("lo") or B.LO)
+    # HiSup's own polygon-score floor. None leaves the module's swept value.
+    score_min = params.get("score_min")
+    score_min = None if score_min is None else float(score_min)
     # The smallest confident core, and the chip the model is run on. Both
     # belong to the checkpoint, not to the task: the drone floor of 18.6 m2
     # is six times the suite's 35 px2 at 30 cm.
@@ -860,6 +1017,11 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                 _prog(done / n)
                 continue
 
+            # The scored polygons this window's detector produced, in this
+            # window's pixel frame, filled by whichever branch of _one runs.
+            # Read once selection has finished - see _instance_confidence.
+            scored = []
+
             def _one():
                 # The satellite checkpoint is not a stand-alone delineator.
                 # In the suite that trained it, HiSup supplies a *prior* at
@@ -898,15 +1060,21 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                         tile_size=int(tile_px), overlap=int(overlap_px),
                         bldg_thresh=float(bldg_thresh),
                         score_hi=float(score_hi), score_lo=float(score_lo),
-                        min_area_px=int(round(core_m2 / (gsd * gsd))))
-                    # The extractor returns bare polygons; _dedup wants
-                    # (geometry, score) and sorts on the score. They arrive
-                    # already de-duplicated per tile and SAM's own score is
-                    # not carried out, so area stands in as the ranking -
-                    # the larger roof wins an overlap, as it does there.
-                    return B._dedup([(g, g.area) for g in got
-                                     if g is not None and not g.is_empty
-                                     and g.geom_type == "Polygon"])
+                        min_area_px=int(round(core_m2 / (gsd * gsd))),
+                        with_scores=True)
+                    # The extractor returns (polygon, SAM score); _dedup wants
+                    # (geometry, rank) and sorts on the rank. They arrive
+                    # already de-duplicated per tile, so area stays the
+                    # ranking - the larger roof wins an overlap, as it does
+                    # there. Ranking on the score instead would change which
+                    # footprints a run returns, and this change is meant to
+                    # add an attribute, not to re-tune the detector. The
+                    # score is stashed for _instance_confidence instead.
+                    got = [(g, sc) for g, sc in got
+                           if g is not None and not g.is_empty
+                           and g.geom_type == "Polygon"]
+                    scored.extend(got)
+                    return B._dedup([(g, g.area) for g, _sc in got])
                 passes = []
                 for target in scales:
                     f = gsd / target
@@ -918,8 +1086,13 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                     px = B._detect_one(im, target, core, lo, core_m2,
                                        variant=hisup_variant,
                                        tile_px=int(tile_px),
-                                       overlap_px=int(overlap_px))
-                    passes.append(B._dedup(B._to_shapely(px, 1.0 / f if f else 1.0)))
+                                       overlap_px=int(overlap_px),
+                                       score_min=score_min)
+                    sh = B._to_shapely(px, 1.0 / f if f else 1.0)
+                    # HiSup scores every polygon it traces; _dedup drops it.
+                    # Stashed in the common pixel frame, across every scale.
+                    scored.extend(sh)
+                    passes.append(B._dedup(sh))
                 return B._vote(passes, 0.5, min_votes)[0] if len(passes) > 1 else passes[0]
 
             raw = _on_gpu(job["id"], _one)
@@ -1034,6 +1207,11 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
             if geoms:
                 props = [{"area_m2": round(g.area, 2),
                           "n_vertices": len(g.exterior.coords) - 1} for g in geoms]
+                # The SOP's confidence score: the detector's own number for
+                # this footprint, rejoined after selection so that reading it
+                # cannot change what was selected.
+                for pr, c in zip(props, _instance_confidence(geoms, scored, wt)):
+                    pr["confidence"] = c
                 # A footprint with the issued attributes on it is a different
                 # object to a footprint: it has a ward, a use and - where it
                 # matches a surveyed record - a building and parcel id, so it
@@ -1075,7 +1253,7 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                             pr["TFLOR"] = None if n is None else int(round(n))
                     for f in ("record_match", "matched_bld_id", "area_m2_recorded",
                               "area_delta_m2", "lu_class", "lu_source",
-                              "attr_source"):
+                              "attr_source", "ulb_name", "source_date"):
                         v = a[f]
                         pr[f] = None if v is None or v != v else v
                     use_tally[pr.get("lu_class") or "unknown"] = \
@@ -1496,6 +1674,20 @@ def _run_pothole(job, img, out_dir):
         sink = _Sink(out_dir / "results.gpkg", src.crs)
         gsd = abs(src.transform.a) if src.crs.is_projected else (img.get("gsd_m") or 0.05)
         W, H = src.width, src.height
+        # This task has no drawn polygon - it runs the whole orthomosaic - so
+        # the survey read is bounded by the imagery instead. One read for the
+        # job, which a run measured in windows can afford.
+        ctx_aoi = _aoi_in_crs(params.get("aoi"), src.crs)
+        if ctx_aoi is None:
+            try:
+                ctx_aoi = shapely.box(*src.bounds)
+            except Exception:
+                ctx_aoi = None
+        survey_ctx, _est, roads_ctx = _use_context(
+            ctx_aoi, src.crs, need=("survey", "roads")) if ctx_aoi is not None \
+            else (None, None, None)
+        ph_date = img.get("captured")
+        placed = 0
 
         road_polys = None
         if road_filter:
@@ -1570,12 +1762,20 @@ def _run_pothole(job, img, out_dir):
                     totals[lbl] = totals.get(lbl, 0) + 1
                 else:
                     off_n += 1
+            placed += _place_attrs(geoms, src.crs, survey_ctx, roads_ctx,
+                                   props, source_date=ph_date)
             sink.add("road_damage", geoms, props)
             _progress(job["id"], done / n)
 
     return {"layers": sink.counts,
             "stats": {"counts": totals, "on_road": kept_n, "filtered_off_road": off_n, "conf": conf,
-                      "road_filter": bool(road_filter), "min_overlap": min_overlap}}
+                      "road_filter": bool(road_filter), "min_overlap": min_overlap,
+                      "placed": placed,
+                      "place_note": ("Every detection carries the ULB, ward, "
+                                     "locality and road of the surveyed "
+                                     "buildings around it, and the date of "
+                                     "the imagery, so a defect can be issued "
+                                     "to the ward that has to repair it.")}}
 
 
 # ── task: landcover ──────────────────────────────────────────────
@@ -1778,7 +1978,20 @@ def _run_landcover(job, img, out_dir):
             _progress(job["id"], 0.85 * done / n)
 
         lab = acc.argmax(0).astype(np.uint8)
+        # The model's own probability for the class it picked, per pixel.
+        # Taken here because `acc` is freed on the next line and this is the
+        # only confidence this task will ever have - the SOP asks every
+        # generated feature for one. `acc` holds probability times window
+        # weight, so dividing by the weight is what turns it back into a
+        # probability; the argmax above needs no such division, the weight
+        # being the same for every class at a pixel.
+        top = np.take_along_axis(acc, lab[None].astype(np.intp),
+                                 axis=0)[0].astype(np.float32)
         del acc
+        with np.errstate(divide="ignore", invalid="ignore"):
+            conf_px = np.where(wsum > 1e-6, top / np.maximum(wsum, 1e-6),
+                               0.0).astype(np.float32)
+        del top
         lab[wsum <= 1e-6] = 0            # never looked at, or entirely eroded
         del wsum
 
@@ -1808,6 +2021,12 @@ def _run_landcover(job, img, out_dir):
         # Vectorised once, from the finished raster: a shape that used to be
         # split across two windows is now a single polygon.
         sink = _Sink(out_dir / "results.gpkg", src.crs)
+        # Read once for every class, not once per class: the survey is the
+        # expensive load and a land-cover run can write nine layers.
+        survey_ctx, _est, roads_ctx = _use_context(aoi, src.crs,
+                                                   need=("survey", "roads"))
+        lc_date = img.get("captured")
+        placed = 0
         totals = {}
         for name in names:
             cls = lc.CLASSES.index(name)
@@ -1820,8 +2039,13 @@ def _run_landcover(job, img, out_dir):
             geoms = [g.simplify(gsd * 0.75) for g in geoms if g.area >= min_area]
             geoms = [g for g in geoms if not g.is_empty]
             if geoms:
-                sink.add(name, geoms, [{"class": name, "area_m2": round(g.area, 2)}
-                                       for g in geoms])
+                props = [{"class": name, "area_m2": round(g.area, 2)}
+                         for g in geoms]
+                for pr, c in zip(props, _feature_confidence(geoms, conf_px, bt)):
+                    pr["confidence"] = c
+                placed += _place_attrs(geoms, src.crs, survey_ctx, roads_ctx,
+                                       props, source_date=lc_date)
+                sink.add(name, geoms, props)
                 totals[name] = len(geoms)
         _progress(job["id"], 1.0)
 
@@ -1846,6 +2070,13 @@ def _run_landcover(job, img, out_dir):
             "min_area_m2": min_area,
             "edge_drop_px": LANDCOVER_EDGE_PX,
             "blended": True,
+            "placed": placed,
+            "place_note": ("Every patch carries the ULB, ward, locality and "
+                           "road of the surveyed buildings around it, the "
+                           "date of the imagery, and the model's own mean "
+                           "probability for the class it was given. It "
+                           "carries no building or parcel id: a patch of "
+                           "land cover is not a building."),
         },
     }
 
@@ -2037,6 +2268,14 @@ def _run_waterchange(job, img, out_dir, kind="water"):
         dst.write_colormap(1, {i: tuple(cmap[i]) for i in sorted(cmap)})
 
     sink = _Sink(out_dir / "results.gpkg", crs)
+    # Where each change is. A water body someone has built into is acted on by
+    # a ward officer, so the ward and locality are the first thing a reader of
+    # one needs; the layer used to carry a class, an area and a sentence.
+    survey_ctx, _est, roads_ctx = _use_context(aoi, crs,
+                                               need=("survey", "roads"))
+    # The later epoch, because a change is reported as of the date it was seen.
+    wc_date = other.get("captured") or img.get("captured")
+    placed = 0
     totals = {}
     by_name = ({wc.CHANGE[i][0]: i for i in sorted(wc.CHANGE)} if spec is None
                else {v[0]: i for i, v in spec["colours"].items()})
@@ -2067,10 +2306,12 @@ def _run_waterchange(job, img, out_dir, kind="water"):
             geoms = cut
         geoms = [g for g in geoms if not g.is_empty]
         if geoms:
-            sink.add(name, geoms,
-                     [{"change": name, "area_m2": round(g.area, 2),
-                       "note": (wc.CHANGE[k][3] if spec is None
-                                else spec["notes"].get(k, ""))} for g in geoms])
+            props = [{"change": name, "area_m2": round(g.area, 2),
+                      "note": (wc.CHANGE[k][3] if spec is None
+                               else spec["notes"].get(k, ""))} for g in geoms]
+            placed += _place_attrs(geoms, crs, survey_ctx, roads_ctx, props,
+                                   source_date=wc_date)
+            sink.add(name, geoms, props)
             totals[name] = len(geoms)
     _progress(job["id"], 1.0)
 
@@ -2085,6 +2326,13 @@ def _run_waterchange(job, img, out_dir, kind="water"):
         "change_pixels": counts.tolist(),
         "features": totals,
         "min_area_m2": min_area,
+        "placed": placed,
+        "place_note": ("Every change carries the ULB, ward, locality and road "
+                       "of the surveyed buildings around it, and the date of "
+                       "the later scene. It carries no confidence score: this "
+                       "comparison is a threshold on spectral indices, not a "
+                       "model that produces one, and a number invented here "
+                       "would read as the model's."),
     })
     return {"layers": sink.counts, "stats": stats}
 
@@ -2689,7 +2937,8 @@ def _run_buildingchange(job, img, out_dir):
                 pr.update(DM.coerce_record(a.to_dict(), DM.BUILDINGS))
                 for f in ("record_match", "match_overlap", "matched_bld_id",
                           "area_m2_recorded", "area_delta_m2", "lu_class",
-                          "lu_source", "attr_source"):
+                          "lu_source", "attr_source", "ulb_name",
+                          "source_date"):
                     v = a[f]
                     pr[f] = None if v is None or v != v else v
         sink.add(name, list(sub.geometry), props)
@@ -3472,6 +3721,12 @@ def _run_openplot(job, img, out_dir):
                             continue
                         geoms.append(poly)
                         props.append({"score": round(float(s_), 3),
+                                      # The SOP's confidence score. Same
+                                      # number as `score`, under the name the
+                                      # attribute table asks for, so a plot
+                                      # answers that row like every other
+                                      # feature the platform reports.
+                                      "confidence": round(float(s_), 4),
                                       "area_m2": round(poly.area, 1)})
 
     # Plots found twice on overlapping tiles are one plot.
@@ -3528,6 +3783,14 @@ def _run_openplot(job, img, out_dir):
         for p in keep_p:
             p["boundary"] = "traced"
 
+    # Where each plot is. A vacant plot is acted on by a ward officer, so the
+    # ward is the first thing anyone reading one needs, and until now the
+    # layer carried a score and an area and nothing that placed it.
+    survey_ctx, _est, roads_ctx = _use_context(aoi, src.crs,
+                                               need=("survey", "roads"))
+    placed = _place_attrs(keep_g, src.crs, survey_ctx, roads_ctx, keep_p,
+                          source_date=img.get("captured"))
+
     sink = _Sink(out_dir / "results.gpkg", src.crs)
     sink.add("open_plots", keep_g, keep_p)
     _progress(job["id"], 1.0)
@@ -3535,6 +3798,14 @@ def _run_openplot(job, img, out_dir):
     return {"layers": sink.counts,
             "stats": {"model": "openplot", "work_gsd_m": work, "windows": len(cells),
                       "plots": len(keep_g), "area_m2": total,
+                      "placed": placed, "data_model": "place fields only",
+                      "place_note": ("Each plot carries the ULB, ward, "
+                                     "locality and road of the surveyed "
+                                     "buildings around it, and the date of "
+                                     "the imagery it was found on. It carries "
+                                     "no building or parcel id: a plot is not "
+                                     "a building, and an id voted from "
+                                     "neighbours would be invented."),
                       "area_ha": round(total / 1e4, 3), "score_thr": score_thr,
                       "boundary": dict(
                           reg_tally,

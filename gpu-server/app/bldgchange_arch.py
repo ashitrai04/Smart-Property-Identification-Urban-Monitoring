@@ -254,6 +254,7 @@ def extract_epoch_buildings(
     on_tile=None,
     score_hi=0.28,
     score_lo=0.20,
+    with_scores=False,
 ):
     """Building footprints for one epoch of one macro-chunk, tile by tile.
 
@@ -263,6 +264,15 @@ def extract_epoch_buildings(
     caller can only move the bar between passes, which on a single-chunk AOI
     means one dead minute and an "estimate" built by dividing elapsed by a
     number that has not moved since the job began.
+
+    with_scores returns [(polygon, confidence)] instead of [polygon], where
+    the confidence is SAM's own score for the mask the footprint was traced
+    from - the number the model produced, on its own 0-1 scale. It is NOT the
+    composite used to rank candidates below (`score + 0.15 * ov_hisup`),
+    which can exceed 1 and is a sorting key rather than a probability. The
+    SOP asks every detected feature to carry a confidence score; this is the
+    only place one exists for a building, so it has to leave here or it is
+    gone.
     """
     H_full, W_full = rgb.shape[:2]
     step = tile_size - overlap
@@ -375,6 +385,7 @@ def extract_epoch_buildings(
                             raw_polygons.append({
                                 "polygon": p_crisp,
                                 "score": score + 0.15 * ov_hisup,
+                                "sam_score": float(score),
                                 "area": p_crisp.area,
                             })
                 except Exception:
@@ -386,11 +397,13 @@ def extract_epoch_buildings(
     # Spatial NMS deduplication across overlapping tiles
     raw_polygons.sort(key=lambda x: x["score"], reverse=True)
     final_polys = []
+    final_scores = []
     tree = None
     for item in raw_polygons:
         poly = item["polygon"]
         if not final_polys:
             final_polys.append(poly)
+            final_scores.append(item["sam_score"])
             tree = STRtree(final_polys)
             continue
         is_dup = False
@@ -406,5 +419,8 @@ def extract_epoch_buildings(
                 pass
         if not is_dup:
             final_polys.append(poly)
+            final_scores.append(item["sam_score"])
             tree = STRtree(final_polys)
+    if with_scores:
+        return list(zip(final_polys, final_scores))
     return final_polys

@@ -319,8 +319,15 @@ _FEATHER = np.maximum(np.outer(_h, _h), 0.02)
 
 
 # ───────── main entry ─────────
-def segment(model, rgb_u8: np.ndarray) -> np.ndarray:
-    """Return a (H, W) int class map for an RGB uint8 image."""
+def segment(model, rgb_u8: np.ndarray, with_confidence: bool = False):
+    """Return a (H, W) int class map for an RGB uint8 image.
+
+    with_confidence returns (class map, confidence), where the confidence is
+    the averaged probability the model gave the class it picked, per pixel,
+    0-1. It is computed here either way - `maxp` below is what the per-class
+    thresholds are applied against - and was simply not returned, so the SOP's
+    confidence score had nothing to read on any task fed by this function.
+    """
     H0, W0 = rgb_u8.shape[:2]
     scale = 1.0
     if max(H0, W0) > MAX_DIM:
@@ -380,8 +387,22 @@ def segment(model, rgb_u8: np.ndarray) -> np.ndarray:
         except Exception as e:
             print("[heal] skipped:", repr(e)[:120])
 
+    if with_confidence:
+        # Re-read along the FINAL class map rather than keeping the argmax's
+        # own maximum: thresholding and healing both move pixels to another
+        # class, and the confidence has to be the probability of the class the
+        # pixel actually carries, or it describes a class that was discarded.
+        maxp = np.take_along_axis(avg, pred[None].astype(np.intp),
+                                  axis=0)[0].astype(np.float32)
+
     if scale != 1.0:
         pred = cv2.resize(pred.astype(np.uint8), (W0, H0), interpolation=cv2.INTER_NEAREST).astype(np.int32)
+        if with_confidence:
+            # Linear, not nearest: a probability is a continuous quantity, and
+            # the class map beside it is what must not be interpolated.
+            maxp = cv2.resize(maxp, (W0, H0), interpolation=cv2.INTER_LINEAR)
+    if with_confidence:
+        return pred, maxp.astype(np.float32)
     return pred
 
 

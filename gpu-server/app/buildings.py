@@ -318,7 +318,7 @@ def _split(mask, lo, core, min_px):
 
 @torch.no_grad()
 def _detect_one(img_rgb, gsd, core, lo, core_m2, variant=None,
-                tile_px=None, overlap_px=None):
+                tile_px=None, overlap_px=None, score_min=None):
     """Run one resolution over a whole image, returning pixel-space polygons.
 
     `variant` picks the checkpoint, and with it the normalisation: the two
@@ -331,6 +331,15 @@ def _detect_one(img_rgb, gsd, core, lo, core_m2, variant=None,
     spec = VARIANTS[variant]
     model = _load(variant)
     mean, std = spec["mean"], spec["std"]
+    # HiSup's own score for the polygon it traced, as distinct from the mask
+    # thresholds above. Hardcoded at SCORE until a satellite scene showed why
+    # it cannot be: this checkpoint's mask is far flatter than the drone one's
+    # (it clears 0.25 on 0-8 % of 2017 pixels and often peaks at 0.15), and a
+    # polygon traced off a flat mask scores low even where it is a real
+    # building. A floor swept against the drone checkpoint therefore rejects
+    # the satellite one's work for a reason that has nothing to do with
+    # whether a building is there.
+    score_min = SCORE if score_min is None else float(score_min)
     tile_px = int(tile_px or spec.get("tile") or TILE)
     overlap_px = int(overlap_px if overlap_px is not None
                      else spec.get("overlap", OVERLAP))
@@ -366,7 +375,7 @@ def _detect_one(img_rgb, gsd, core, lo, core_m2, variant=None,
                     poly, js, _, sc, _ = generate_polygon(prop, mask, juncs, 0, False)
                 except Exception:
                     continue
-                if js.shape[0] == 0 or float(sc) < SCORE:
+                if js.shape[0] == 0 or float(sc) < score_min:
                     continue
                 p = np.asarray(poly, np.float64).reshape(-1, 2)
                 if len(p) < 3:
@@ -1003,6 +1012,12 @@ async def area_start(payload: dict = Body(...)):
               # Building delineation internals, for sweeps: the
               # smallest confident core and the model chip.
               "core_m2", "tile_px", "overlap_px", "hisup_only",
+              # The polygon-score floor inside the HiSup-native path. See
+              # _detect_one: swept against the drone checkpoint, and the
+              # satellite one's masks are flatter, so a satellite run needs to
+              # be able to move it or a sweep measures this constant rather
+              # than the model.
+              "score_min",
               # Building delineation: which checkpoint, and the resolutions to
               # run it at. Both are for deliberate comparisons - the task
               # picks them from the imagery on its own - but they have to

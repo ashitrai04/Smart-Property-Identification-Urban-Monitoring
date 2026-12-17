@@ -757,6 +757,52 @@ input[type='range']::-moz-range-thumb {
 .popup-key { color: var(--text-mute); }
 .popup-value { color: var(--text); font-family: var(--font-mono); font-size: 11px; }
 
+/* The SOP section 6 attribute table, in a feature popup.
+   See src/lib/sopAttributes.js - one renderer for every model's output. */
+.sop-popup .mapboxgl-popup-content {
+  max-height: 60vh;
+  overflow-y: auto;
+}
+.sop-section {
+  font-family: var(--font-display);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin: 8px 0 3px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.sop-section:first-of-type { margin-top: 2px; }
+/* The SOP's own Source/Method cell, under the attribute name it belongs to.
+   Kept quiet: it says how a value was arrived at, which matters when a
+   reader is checking the table against the document, and not otherwise. */
+.sop-row .popup-key { display: flex; flex-direction: column; line-height: 1.35; }
+.sop-method {
+  font-size: 9px;
+  color: var(--text-dim);
+  opacity: 0.75;
+  font-style: italic;
+}
+/* An attribute this run did not produce, and the reason. Deliberately legible
+   rather than hidden - an evaluator reading section 6 against the popup has to
+   be able to see which rows went unanswered - but set apart from the values,
+   so nothing here can be mistaken for one. */
+.sop-missing { align-items: flex-start; }
+.sop-missing .popup-key { color: var(--text-dim); }
+.sop-missing .popup-value {
+  color: var(--text-dim);
+  font-family: var(--font-sans, inherit);
+  font-size: 10px;
+  font-style: italic;
+  text-align: right;
+  max-width: 62%;
+  white-space: normal;
+  line-height: 1.35;
+}
+.sop-row .popup-value { text-align: right; white-space: normal; max-width: 58%; }
+
 /* Coordinate readout */
 .coords-display {
   font-family: var(--font-mono);

@@ -14,6 +14,7 @@ import { registerTour, unregisterTour } from "../tour/tourBus";
 import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
 import SendReportPanel from "./SendReportPanel";
 import { LAYER_COLOUR as C } from "../lib/layerPalette";
+import { featurePopupHTML, featureTitle } from "../lib/sopAttributes";
 
 /*
  * Run a model over the polygon drawn on the map, and watch it work.
@@ -803,203 +804,28 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         // second is new — a building that is in the ULB's books should say so
         // when you click it, not only in the download.
         if (!map || !(heights?.measured || job?.id)) return;
-        const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
-            ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-        const row = (k, v) =>
-            `<div class="popup-row"><span class="popup-key">${esc(k)}</span>` +
-            `<span class="popup-value">${esc(v ?? "—")}</span></div>`;
-
         /*
-         * A road corridor answers a different question from a building, so it
-         * gets its own popup rather than a building's with the rows blank.
-         * What an operator wants from a clicked road is which recorded
-         * segment it is and whether the surface matches the books.
+         * One table for every model, from the shared SOP module.
+         *
+         * This used to be two hand-written popups - a building one and a road
+         * one - with a row per field the buildings and roads tasks happened
+         * to emit. Everything else the platform detects (land cover, open
+         * plots, water and vegetation change, road damage, segmentation)
+         * landed in the same layer and got the building popup with most of
+         * its rows blank, so an operator clicking a vacant plot was shown
+         * "Height - not measured" and nothing that placed it.
+         *
+         * src/lib/sopAttributes.js renders section 6's sixteen attributes in
+         * the SOP's own order, then the run's own findings, then the
+         * attributes this run did not produce and why. See that file for why
+         * the unanswered rows are listed rather than dropped.
          */
-        const roadRows = (p) => {
-            const rows = [];
-            if (p.RD_NAME) rows.push(row("Road", p.RD_NAME));
-            if (p.RD_ID) rows.push(row("RD_ID", p.RD_ID));
-            if (p.ROAD_CODE) rows.push(row("ROAD_CODE", p.ROAD_CODE));
-            if (p.RD_TYPE) {
-                rows.push(row("Class", `${p.RD_TYPE}${p.rd_type_name ? ` · ${p.rd_type_name}` : ""}`));
-            }
-            if (p.WRD_ID) rows.push(row("Ward", p.WRD_ID));
-            if (p.LOCALITY) rows.push(row("Locality", p.LOCALITY));
-            if (p.MTD_BY) rows.push(row("Maintained by", p.MTD_BY));
-            if (p.CON_MAT) rows.push(row("Surface", p.CON_MAT));
-            if (p.length_m != null) rows.push(row("Length", `${Number(p.length_m).toFixed(1)} m`));
-            if (p.area_m2 != null) rows.push(row("Surface area", `${p.area_m2} m²`));
-            if (p.width_measured_m != null) {
-                rows.push(row("Width measured", `${p.width_measured_m} m`));
-            }
-            if (p.width_recorded_m != null) {
-                rows.push(row("Width recorded",
-                    `${p.width_recorded_m} m${p.width_basis ? ` · ${p.width_basis}` : ""}`));
-            }
-            if (p.width_delta_m != null) {
-                const d = Number(p.width_delta_m);
-                rows.push(row("Difference", `${d > 0 ? "+" : ""}${d.toFixed(2)} m`));
-            }
-            if (p.width_finding) rows.push(row("Finding", p.width_finding));
-            // The model's own mean probability over this feature's pixels -
-            // not a derived score, the number the model produced.
-            if (p.confidence != null) {
-                rows.push(row("Confidence", `${Math.round(Number(p.confidence) * 100)}%`));
-            }
-            if (!p.RD_ID && p.segment_match) rows.push(row("Record", p.segment_match));
-            if (p.segments_touched > 1) {
-                rows.push(row("Crosses", `${p.segments_touched} recorded segments`));
-            }
-            return rows;
-        };
-
         const onClick = (e) => {
             const p = e.features?.[0]?.properties;
             if (!p) return;
-            // A road feature is one that was matched against the road network
-            // or drawn as a centreline; nothing else carries these.
-            const isRoadFeature = p.segment_match != null || p.width_finding != null
-                || String(p.layer || "").toLowerCase().startsWith("road");
-            if (isRoadFeature) {
-                const rows = roadRows(p);
-                if (!rows.length) return;
-                new mapboxgl.Popup({ maxWidth: "280px" }).setLngLat(e.lngLat)
-                    .setHTML(`<div class="popup-title">Road</div>${rows.join("")}`)
-                    .addTo(map);
-                return;
-            }
-            const rows = [];
-            /*
-             * A change feature carries TWO heights, one per date, and the
-             * single `height_m` of a detection run is absent. Read the pair
-             * first: falling through to the single-height block showed
-             * "Height — not measured" on a building whose height had been
-             * measured twice.
-             *
-             * The epoch labels are shown next to each number on purpose. A
-             * bare "6.8 m / 10.2 m" invites the reader to subtract them, and
-             * the figure worth subtracting is `height_delta_m`, which has the
-             * offset between the two surfaces already removed - see
-             * gpu-server/app/heightchange.py.
-             */
-            const hasPair = p.height_t1_m != null || p.height_t2_m != null;
-            if (hasPair) {
-                const ep = (k, fallback) => p[k] || fallback;
-                if (p.height_t1_m != null) {
-                    rows.push(row(`Height ${ep("height_epoch_t1", "earlier")}`,
-                        `${Number(p.height_t1_m).toFixed(2)} m`));
-                }
-                if (p.height_t2_m != null) {
-                    rows.push(row(`Height ${ep("height_epoch_t2", "later")}`,
-                        `${Number(p.height_t2_m).toFixed(2)} m`));
-                }
-                if (p.height_delta_m != null) {
-                    const d = Number(p.height_delta_m);
-                    rows.push(row("Height change",
-                        `${d > 0 ? "+" : ""}${d.toFixed(2)} m`));
-                }
-                if (p.floor_delta_est != null && Number(p.floor_delta_est) !== 0) {
-                    const n = Number(p.floor_delta_est);
-                    rows.push(row("Storeys", `${n > 0 ? "+" : ""}${n}`));
-                }
-                if (p.height_verdict) {
-                    rows.push(row("Height verdict", {
-                        "vertical-growth": "grew taller",
-                        "vertical-reduction": "became shorter",
-                        "height-consistent": "no height change",
-                        "built-up": "new, this is its height",
-                        "height-removed": "this height has gone",
-                        "earlier-surface-empty": "earlier surface read flat here",
-                        "implausible": "the two dates disagree too much to use",
-                        unassessed: "not measurable on both dates",
-                    }[p.height_verdict] || p.height_verdict));
-                }
-                if (p.height_confidence) {
-                    rows.push(row("Confidence in that", p.height_confidence));
-                }
-                /*
-                 * Elevation disagreeing with the footprint pass is a finding
-                 * in its own right, and the one an operator should see before
-                 * going out to the plot.
-                 */
-                if (p.height_contradicts_footprint === true
-                    || p.height_contradicts_footprint === "true") {
-                    rows.push(row("Check", "elevation disagrees with this call"));
-                }
-                if (p.height_note) rows.push(row("Why", p.height_note));
-            } else if (p.height_m != null) {
-                rows.push(row("Height", `${Number(p.height_m).toFixed(2)} m`));
-                /*
-                 * These four come from the separate height pass over a saved
-                 * result, not from the measurement a run makes as it goes, so
-                 * each is shown only when it is there. "Ground from" in
-                 * particular used to fall through to "estimated around it"
-                 * whenever the field was absent, which asserted something we
-                 * had not been told; and "Storeys" showed a dash directly
-                 * above a populated TFLOR, which is the same number by
-                 * another name.
-                 */
-                const storeys = p.floor_label || p.floors;
-                if (storeys != null) rows.push(row("Storeys", storeys));
-                if (p.ground_elev_m != null) rows.push(row("Ground", `${p.ground_elev_m} m`));
-                if (p.roof_elev_m != null) rows.push(row("Roof", `${p.roof_elev_m} m`));
-                if (p.height_source) {
-                    rows.push(row("Ground from", p.height_source === "dtm"
-                        ? "surveyed DTM" : "estimated around it"));
-                }
-            } else {
-                rows.push(row("Height", "not measured"));
-            }
-            if (p.area_m2 != null) rows.push(row("Footprint", `${p.area_m2} m²`));
-
-            /*
-             * The municipal record, in the department's own field names.
-             * Same spelling as the handover file on purpose: an operator who
-             * reads BLD_ID here and BLD_ID in the shapefile never has to ask
-             * whether they are the same attribute.
-             */
-            if (p.BLD_ID) {
-                rows.push(row("BLD_ID", p.BLD_ID));
-                if (p.PCL_ID) rows.push(row("PCL_ID", p.PCL_ID));
-                if (p.OLD_H_NO) rows.push(row("House no.", p.OLD_H_NO));
-                if (p.WARD_NO != null) rows.push(row("Ward", p.WARD_NO));
-                if (p.LOCALITY) rows.push(row("Locality", p.LOCALITY));
-                if (p.ROAD_NAME) rows.push(row("Road", p.ROAD_NAME));
-                if (p.LU_CODE) {
-                    rows.push(row("Land use", `${p.LU_CODE} · ${p.LUSE_DET || ""}`.trim()));
-                }
-                if (p.TFLOR != null) rows.push(row("Floors (TFLOR)", p.TFLOR));
-                if (p.record_match) rows.push(row("Record", p.record_match));
-                // The comparison the SOP asks for, where both numbers exist.
-                if (p.area_m2_recorded != null) {
-                    rows.push(row("Recorded footprint", `${p.area_m2_recorded} m²`));
-                    if (p.area_delta_m2 != null) {
-                        const d = Number(p.area_delta_m2);
-                        rows.push(row("Difference",
-                            `${d > 0 ? "+" : ""}${d.toFixed(1)} m²`));
-                    }
-                }
-                if (p.lu_source && p.lu_source !== "none") {
-                    rows.push(row("Use from", p.lu_source));
-                }
-            }
-
-            // The height pass calls it `quality`; a height measured inside the
-            // run calls it `measurement_quality`. Reading only the first meant
-            // a footprint the server had flagged as rough said nothing at all.
-            const q = p.quality || p.measurement_quality;
-            if (q && q !== "good") {
-                const why = {
-                    no_dsm: "outside the DSM coverage",
-                    low_pixels: "too few pixels to measure",
-                    below_min_height: "below the minimum building height",
-                    rough: "uneven roof — tree overhang, or two buildings merged",
-                    no_ground: "no ground level could be established",
-                }[q] || q;
-                rows.push(row("Note", why));
-            }
-            new mapboxgl.Popup({ maxWidth: "260px" }).setLngLat(e.lngLat)
-                .setHTML(`<div class="popup-title">Building</div>${rows.join("")}`)
+            new mapboxgl.Popup({ maxWidth: "320px", className: "sop-popup" })
+                .setLngLat(e.lngLat)
+                .setHTML(featurePopupHTML(p, { title: featureTitle(p) }))
                 .addTo(map);
         };
         const enter = () => { map.getCanvas().style.cursor = "pointer"; };

@@ -539,15 +539,24 @@ def attributes_for_detected(new_gdf, survey, radius_m=60.0, estates=None,
     cols = (list(FIELDS[BUILDINGS]) +
             ["record_match", "match_overlap", "matched_bld_id",
              "area_m2_recorded", "area_delta_m2", "lu_class", "lu_source",
-             "attr_source", "road_distance_m"])
+             "attr_source", "road_distance_m", "ulb_name", "source_date"])
     out = pd.DataFrame(index=new_gdf.index, columns=cols, dtype=object)
     out["ULB_CODE"] = ULB_CODE
+    out["ulb_name"] = TOWN_NAME
     out["record_match"] = UNRECORDED
     out["lu_class"] = "unknown"
     out["lu_source"] = "none"
     out["attr_source"] = "none"
     if source_date is not None:
         out["TIME_ST"] = fmt_date(source_date)
+        # The date of the imagery this footprint was found on, kept apart
+        # from TIME_ST on purpose. TIME_ST is the issued field "date of
+        # survey", and for a footprint that matches a surveyed record it is
+        # overwritten below with that record's survey date - which is correct
+        # for the issued field and wrong for the SOP's "Source Date / imagery
+        # metadata" row. Read as the source date, TIME_ST said a change seen
+        # between 2017 and 2026 was sourced from February 2018.
+        out["source_date"] = fmt_date(source_date)
     if not len(new_gdf):
         return out
 
@@ -724,6 +733,115 @@ def _estate_use(out, new_gdf, estates):
         out.at[i, "lu_source"] = "inside a notified industrial estate"
 
 
+# ── attributing anything else the models find ─────────────────────
+#
+# The SOP's attribute table (section 6, "Automated Geometry Attribute
+# Assignment") is written for a building, but five of its sixteen rows are
+# true of *any* feature at a location: ULB, Ward, Locality, Source Date and
+# the Parcel the feature sits on. A land-cover patch, a water body, an open
+# plot and a stretch of road damage each sit in a ward and a locality, and
+# the platform knew all four and said none of them, because the only
+# attributor here was the building one - and a building attributor cannot be
+# pointed at a pond: it would mint it a BLD_ID.
+#
+# So this is the building attributor with the identity half removed. It fills
+# where-it-is and nothing else. Nothing here invents an id.
+
+#: The "where is this" fields: true of any feature at this location, whatever
+#: the feature is. Deliberately NEIGHBOURHOOD, the same set the building
+#: attributor is willing to vote from neighbours - these are exactly the
+#: fields that describe a place rather than a building.
+PLACE_FIELDS = NEIGHBOURHOOD
+
+
+def attributes_for_place(gdf, survey, radius_m=60.0, roads=None,
+                         source_date=None):
+    """Where each feature is, in the department's field names.
+
+    Returns a DataFrame indexed like `gdf` carrying ULB_CODE, the ward,
+    locality and road fields, TIME_ST, and `place_source` saying how the ward
+    was arrived at - so a reader can tell a ward read off a boundary from one
+    voted among neighbours.
+
+    Never BLD_ID, never PCL_ID, never a land use. Those name a building or
+    make a claim about a parcel, and this function is called for features
+    that are not buildings: a minted id on a pond would be a fabricated
+    record, and the whole point of the data model here is that a detected
+    feature can be checked against the books.
+
+    `survey` is the surveyed buildings layer, used only as a gazetteer: the
+    ward and locality of the buildings nearest a feature are the ward and
+    locality of that feature. That is a weaker statement than a ward boundary
+    would give, and `place_source` says so rather than implying otherwise.
+
+    Never raises - a missing ward must not cost a job its geometry.
+    """
+    from collections import Counter
+
+    import pandas as pd
+
+    cols = list(PLACE_FIELDS) + ["ULB_CODE", "TIME_ST", "ulb_name",
+                                 "source_date", "place_source"]
+    out = pd.DataFrame(index=gdf.index, columns=cols, dtype=object)
+    out["ULB_CODE"] = ULB_CODE
+    out["ulb_name"] = TOWN_NAME
+    out["place_source"] = "not established"
+    if source_date is not None:
+        out["TIME_ST"] = fmt_date(source_date)
+        out["source_date"] = fmt_date(source_date)
+    if not len(gdf):
+        return out
+
+    try:
+        if survey is not None and len(survey):
+            sv = survey
+            if (sv.crs is not None and gdf.crs is not None
+                    and sv.crs != gdf.crs):
+                sv = sv.to_crs(gdf.crs)
+            lower = {str(c).lower(): c for c in sv.columns}
+            tree = sv.sindex
+            pts = gdf.geometry.representative_point()
+            for i in gdf.index:
+                near = list(tree.query(pts.loc[i].buffer(radius_m),
+                                       predicate="intersects"))
+                if not near:
+                    out.at[i, "place_source"] = (
+                        "no surveyed building within %.0f m to read a ward from"
+                        % radius_m)
+                    continue
+                rows = sv.iloc[near]
+                for f in PLACE_FIELDS:
+                    src = lower.get(f.lower())
+                    if src is None:
+                        continue
+                    vals = [v for v in rows[src].tolist()
+                            if v is not None and str(v).strip()
+                            and str(v) != "nan"]
+                    if vals:
+                        out.at[i, f] = Counter(vals).most_common(1)[0][0]
+                out.at[i, "place_source"] = (
+                    "ward and locality of the %d surveyed building(s) within "
+                    "%.0f m" % (len(near), radius_m))
+    except Exception as e:                                       # noqa: BLE001
+        print("[place] ward lookup skipped: %s" % e, flush=True)
+
+    # The road fields, from the road layer, wherever the vote left them empty.
+    # Same precedence as the building attributor: geometry speaks only where
+    # the record is silent.
+    try:
+        if roads is not None and len(roads):
+            r = assign_roads(gdf, roads)
+            for i in gdf.index:
+                for dst in ROAD_TO_BUILDING.values():
+                    if dst in out.columns and out.at[i, dst] in (None, ""):
+                        if r.at[i, dst] is not None:
+                            out.at[i, dst] = r.at[i, dst]
+    except Exception as e:                                       # noqa: BLE001
+        print("[place] road lookup skipped: %s" % e, flush=True)
+
+    return out
+
+
 # ── road alignment: a detected corridor against the delivered network ──
 #
 # The buildings model names the road layer as an authority ("ROAD_ID: as per
@@ -746,6 +864,17 @@ def _estate_use(out, new_gdf, estates):
 # includes the margins), while a surface narrower than its recorded
 # carriageway is a finding.
 #: Fields copied from the matched segment onto a detected road.
+#:
+#: Thirteen of the delivered layer's seventeen. ULB_CODE and TIME_ST are set
+#: by this module rather than copied. The remaining two, RD_LEN and REMARKS,
+#: are deliberately NOT copied: the road task writes the length it measured
+#: into RD_LEN and its own provenance into REMARKS, and those describe the
+#: geometry actually being delivered, which is what the issued field means.
+#: Overwriting them with the record's values would replace a measurement with
+#: a different road's figure under the same name. The record's own length and
+#: remark leave here as `length_recorded_m` and `remarks_recorded`, beside a
+#: `length_delta_m` - the same shape as the width comparison below, where the
+#: measured and the recorded are two named fields and never one.
 ROAD_CARRY = ("RD_ID", "ROAD_CODE", "RD_NAME", "RD_TYPE", "WRD_ID",
               "LOCALITY", "LOC_CODE", "MTD_BY", "CON_MAT",
               "CW_WD", "ROW_WD", "FPAT_STAT", "MDN_STAT")
@@ -842,7 +971,9 @@ def attributes_for_roads(det, roads, snap_m=None, width_col=None,
                                 "segment_match", "segment_distance_m",
                                 "segments_touched", "width_measured_m",
                                 "width_recorded_m", "width_basis",
-                                "width_delta_m", "width_finding"])
+                                "width_delta_m", "width_finding",
+                                "length_recorded_m", "length_delta_m",
+                                "remarks_recorded"])
     out = pd.DataFrame(index=det.index, columns=cols, dtype=object)
     if not len(det):
         return out
@@ -932,9 +1063,43 @@ def attributes_for_roads(det, roads, snap_m=None, width_col=None,
             out.at[i, f] = v
         out.at[i, "rd_type_name"] = RD_TYPE_NAME.get(
             str(out.at[i, "RD_TYPE"] or "").strip(), "")
+        # The last two of the delivered layer's fields, under names that say
+        # whose figure they are. RD_LEN is the recorded length of the one
+        # segment RD_ID names - not of the corridor we drew, which may run
+        # along several - so it is reported, never compared silently.
+        for src_f, dst_f in (("rd_len", "length_recorded_m"),
+                             ("remarks", "remarks_recorded")):
+            col = rlower.get(src_f)
+            if col is None:
+                continue
+            v = best[col]
+            if v is None or (isinstance(v, float) and v != v):
+                continue
+            if isinstance(v, str) and not v.strip():
+                continue
+            out.at[i, dst_f] = (round(float(v), 2) if src_f == "rd_len"
+                                else str(v))
         out.at[i, "segment_match"] = SEG_MATCHED
         out.at[i, "segment_distance_m"] = round(near[1], 2)
         out.at[i, "segments_touched"] = len(set(s for s, _ in hits))
+
+        # Measured against recorded length, but ONLY where the comparison is
+        # between two of the same thing: one recorded segment, and a
+        # centreline rather than a corridor polygon (whose .length is its
+        # perimeter). A corridor running along four records has no single
+        # recorded length to be longer or shorter than, so it gets none -
+        # `length_recorded_m` is still reported for the segment RD_ID names.
+        try:
+            rec_len = out.at[i, "length_recorded_m"]
+            geom = det.geometry.loc[i]
+            if (rec_len is not None
+                    and out.at[i, "segments_touched"] == 1
+                    and geom is not None
+                    and geom.geom_type in ("LineString", "MultiLineString")):
+                out.at[i, "length_delta_m"] = round(
+                    float(geom.length) - float(rec_len), 2)
+        except Exception:
+            pass
 
         # The recorded width: the carriageway where the ULB recorded one,
         # otherwise the right of way, named so a reader is never comparing a
