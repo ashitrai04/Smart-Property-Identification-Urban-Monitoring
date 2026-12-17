@@ -38,13 +38,26 @@ import urllib.request
 TARGETS = {
     "weights": "Smart-Property-Identification-Urban-Monitoring/gpu-server/weights",
     "elevation": "DSM/elevation",
+    "cogs": "Smart-Property-Identification-Urban-Monitoring/gpu-server/data/cogs",
     "geo": "GEO_SERVE",
 }
 
 # Smallest-useful-first. Anything not matched keeps manifest order, and the
 # single huge drone orthophoto is forced last by name.
-PRIORITY = ("weights/", "elevation/", "geo/ongole_2017", "geo/ongole_2026")
-LAST = "Ongole_ORI_V3"
+PRIORITY = ("weights/", "elevation/", "cogs/img_499cb7ed73", "cogs/img_c37ce2892f",
+            "cogs/img_8e76417cf3", "geo/")
+LAST = "img_00a4297fbc"
+
+# Files at or above this are fetched as several concurrent byte ranges.
+#
+# Running two pullers side by side lifted this link from 5.7 to 7.8 Mbit/s,
+# so the limit is partly per-connection rather than the uplink itself. That
+# only helps while there are several files left: the Ongole orthophoto is a
+# single 45.9 GB file, and one file is one stream, which is eighteen hours on
+# its own. The server answers Range (that is what makes -C - work at all), so
+# the same trick applies within one file.
+PART_THRESHOLD = 2 * 1024**3
+
 
 
 def human(n):
@@ -69,6 +82,101 @@ def manifest(base_url, token, timeout=120):
                                  headers={"x-urbanly-token": token})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
+
+
+def fetch_ranged(base_url, token, rel, dest, want, parts, tries=6):
+    """Fetch one big file as `parts` concurrent byte ranges.
+
+    Each range goes to its own .partN beside the destination and is opened in
+    append mode, so a dropped part resumes from its own length exactly as the
+    whole-file path does. They are joined only once every part is the length
+    it should be, so an interrupted run never leaves a short file that looks
+    complete.
+
+    No shell: curl is spawned as an argument list and its output handed an
+    already-open file. The first version built a `curl ... >> part` string and
+    ran it with shell=True, which works on the node and silently transfers
+    nothing on Windows, where shell=True means cmd.exe and POSIX quoting is
+    not understood. A transfer helper that cannot be tested where it is
+    written is not worth the few characters it saves.
+    """
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    url = base_url.rstrip("/") + "/raw/file/" + rel
+    step = want // parts
+    spans = [(i * step, (want - 1) if i == parts - 1 else (i + 1) * step - 1)
+             for i in range(parts)]
+
+    def part_path(i):
+        return "%s.part%d" % (dest, i)
+
+    def part_have(i):
+        return os.path.getsize(part_path(i)) if os.path.exists(part_path(i)) else 0
+
+    def short():
+        return [i for i, (lo, hi) in enumerate(spans)
+                if part_have(i) < hi - lo + 1]
+
+    for attempt in range(1, tries + 1):
+        running, handles = [], []
+        for i in short():
+            lo, hi = spans[i]
+            have = part_have(i)
+            fh = open(part_path(i), "ab")
+            handles.append(fh)
+            running.append((i, subprocess.Popen(
+                ["curl", "-sS", "--fail",
+                 "-H", "x-urbanly-token: " + token,
+                 "-r", "%d-%d" % (lo + have, hi),
+                 "--connect-timeout", "30", "--max-time", "0",
+                 "--retry", "3", "--retry-delay", "5", url],
+                stdout=fh, stderr=subprocess.PIPE)))
+        if not running:
+            break
+        t0, errs = time.time(), []
+        before = sum(part_have(i) for i in range(parts))
+        for i, pr in running:
+            _, e = pr.communicate()
+            if pr.returncode != 0 and e:
+                errs.append("part %d: %s" % (i, e.decode(errors="replace").strip()[:70]))
+        for fh in handles:
+            fh.close()
+        got = sum(part_have(i) for i in range(parts)) - before
+        dt = max(time.time() - t0, 0.001)
+        left = short()
+        print("      attempt %d: +%s in %.0fs (%.1f Mbit/s), %s of %s%s"
+              % (attempt, human(got), dt, got * 8 / dt / 1e6,
+                 human(sum(part_have(i) for i in range(parts))), human(want),
+                 "" if not left else " - %d part(s) short" % len(left)))
+        for e in errs[:3]:
+            print("        %s" % e)
+        if not left:
+            break
+        if got <= 0 and attempt >= 3:
+            return False, sum(part_have(i) for i in range(parts))
+        time.sleep(min(5 * attempt, 30))
+    if short():
+        return False, sum(part_have(i) for i in range(parts))
+
+    print("      joining %d parts..." % parts, flush=True)
+    with open(dest, "wb") as out:
+        for i in range(parts):
+            with open(part_path(i), "rb") as fh:
+                while True:
+                    b = fh.read(8 * 1024 * 1024)
+                    if not b:
+                        break
+                    out.write(b)
+    now = os.path.getsize(dest)
+    if now != want:
+        print("      ! joined to %s, expected %s - parts kept"
+              % (human(now), human(want)))
+        return False, now
+    for i in range(parts):
+        try:
+            os.remove(part_path(i))
+        except OSError:
+            pass
+    return True, now
 
 
 def fetch(base_url, token, rel, dest, want, tries=6):
@@ -120,6 +228,10 @@ def main():
     ap.add_argument("--base", default="/workspace/proj/users/mokshda_tbi/urbanly")
     ap.add_argument("--only", default="", help="comma list: weights,elevation,geo")
     ap.add_argument("--plan", action="store_true")
+    ap.add_argument("--skip", default="",
+                    help="comma list of substrings; matching files are left")
+    ap.add_argument("--parts", type=int, default=1,
+                    help="concurrent byte ranges for files over 2 GB")
     a = ap.parse_args()
 
     only = {x.strip() for x in a.only.split(",") if x.strip()}
@@ -130,8 +242,10 @@ def main():
         print("is the laptop's data server up, and is the token right?")
         return 2
 
+    skips = [x.strip() for x in a.skip.split(",") if x.strip()]
     files = [f for f in m["files"]
-             if not only or f["path"].split("/")[0] in only]
+             if (not only or f["path"].split("/")[0] in only)
+             and not any(k in f["path"] for k in skips)]
     files.sort(key=lambda f: rank(f["path"]))
 
     todo, done, total_todo = [], 0, 0
@@ -164,7 +278,10 @@ def main():
         print("[%d/%d] %s  (%s%s)"
               % (i, len(todo), rel, human(want - have),
                  ", resuming from " + human(have) if have else ""), flush=True)
-        ok, now = fetch(a.src, a.token, rel, dest, want)
+        if a.parts > 1 and want >= PART_THRESHOLD:
+            ok, now = fetch_ranged(a.src, a.token, rel, dest, want, a.parts)
+        else:
+            ok, now = fetch(a.src, a.token, rel, dest, want)
         if ok:
             moved += want - have
         else:

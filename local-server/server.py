@@ -893,6 +893,11 @@ RAW_TOKEN = os.environ.get("URBANLY_RAW_TOKEN", "").strip()
 # "weights/hisup_ongole.pth", never for a path of its own choosing, so there
 # is no traversal to get wrong.
 RAW_ROOTS = {
+    # The COGs are what detection actually opens: every row in the
+    # imagery catalogue points at gpu-server/data/cogs, not at the data
+    # folder. A node given only GEO_SERVE downloads 46 GB and still
+    # cannot run a single job.
+    "cogs": Path(__file__).resolve().parent.parent / "gpu-server" / "data" / "cogs",
     "geo": DATA_DIR,
     "weights": Path(__file__).resolve().parent.parent / "gpu-server" / "weights",
     "elevation": Path(os.environ.get("URBANLY_DSM_DIR", r"D:\DSM\elevation")),
@@ -905,6 +910,11 @@ RAW_SKIP = {
     "geo/ongole_2026_sat.tif.aux.xml": "sidecar of the superseded scene",
     "geo/GEO_SERVE/": "stale duplicate of the folder above it",
     "weights/hisup_ongole.prev": "previous checkpoint, kept here as a rollback",
+    # 45.9 GB, and the same survey as cogs/img_00a4297fbc.tif, which is
+    # the copy every job reads. Sending both is 92 GB and 26 hours on
+    # this uplink, to end up holding the scene twice.
+    "geo/Ongole_ORI_V3_jpeg92.tif": "superseded by the COG of the same survey",
+    "cogs/img_c37ce2892f.tif.superseded": "the pre-alignment 2026 COG",
 }
 
 

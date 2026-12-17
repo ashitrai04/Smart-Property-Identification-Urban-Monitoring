@@ -1,0 +1,62 @@
+[
+ {
+  "id": "img_00a4297fbc",
+  "name": "Ongole drone survey",
+  "kind": "drone",
+  "district": "Prakasam",
+  "captured": null,
+  "status": "ready",
+  "bounds": "[79.9649936, 15.4324986, 80.1078381, 15.5725476]",
+  "crs": "EPSG:32644",
+  "gsd_m": 0.03,
+  "width": 508441,
+  "height": 514146,
+  "bands": 3,
+  "cog_file": "img_00a4297fbc.tif"
+ },
+ {
+  "id": "img_8e76417cf3",
+  "name": "Guntur drone survey",
+  "kind": "drone",
+  "district": "Guntur",
+  "captured": null,
+  "status": "ready",
+  "bounds": "[80.4266467, 16.2993083, 80.447522, 16.3150527]",
+  "crs": "EPSG:32644",
+  "gsd_m": 0.04,
+  "width": 55634,
+  "height": 43389,
+  "bands": 4,
+  "cog_file": "img_8e76417cf3.tif"
+ },
+ {
+  "id": "img_499cb7ed73",
+  "name": "Ongole 2017 satellite",
+  "kind": "satellite",
+  "district": "Prakasam",
+  "captured": null,
+  "status": "ready",
+  "bounds": "[79.932369, 15.4076907, 80.1260373, 15.5907133]",
+  "crs": "EPSG:32644",
+  "gsd_m": 0.2792,
+  "width": 74094,
+  "height": 72195,
+  "bands": 3,
+  "cog_file": "img_499cb7ed73.tif"
+ },
+ {
+  "id": "img_c37ce2892f",
+  "name": "Ongole 2026 satellite",
+  "kind": "satellite",
+  "district": "ongole",
+  "captured": null,
+  "status": "ready",
+  "bounds": "[79.96500371926753, 15.432661393925043, 80.10760052685582, 15.572431119085026]",
+  "crs": "EPSG:32644",
+  "gsd_m": 0.3000116237768667,
+  "width": 50754,
+  "height": 51310,
+  "bands": 3,
+  "cog_file": "img_c37ce2892f.tif"
+ }
+]
