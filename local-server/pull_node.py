@@ -77,6 +77,35 @@ def rank(path):
     return (len(PRIORITY), path)
 
 
+# Where the laptop announces its own address. Quick tunnels are rate limited
+# and short-lived: five were minted in a few minutes here and Cloudflare then
+# handed out a hostname that resolved nowhere, with cloudflared holding zero
+# connections. Any URL baked into an overnight run is a URL that will be
+# wrong by morning, so the node asks the registry each time instead.
+REGISTRY = ("https://asashit-smart-property-backend.hf.space/api/gpu-server")
+
+
+def resolve_source(src, timeout=60):
+    """Return a usable base URL. "auto" means ask the registry."""
+    if src and src != "auto":
+        return src
+    try:
+        with urllib.request.urlopen(REGISTRY, timeout=timeout) as r:
+            doc = json.load(r)
+    except Exception as e:
+        print("  registry unreachable (%s)" % str(e)[:70])
+        return None
+    url = (doc or {}).get("url")
+    if url and (doc or {}).get("online"):
+        return url.rstrip("/")
+    # The headline entry may be offline while another host still serves.
+    for srv in (doc or {}).get("servers") or []:
+        if srv.get("online") and srv.get("url"):
+            return srv["url"].rstrip("/")
+    print("  registry lists no host that is online")
+    return None
+
+
 def manifest(base_url, token, timeout=120):
     req = urllib.request.Request(base_url.rstrip("/") + "/raw/manifest",
                                  headers={"x-urbanly-token": token})
@@ -223,7 +252,8 @@ def fetch(base_url, token, rel, dest, want, tries=6):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--from", dest="src", required=True, help="laptop tunnel URL")
+    ap.add_argument("--from", dest="src", default="auto",
+                    help="laptop URL, or 'auto' to read it from the registry")
     ap.add_argument("--token", required=True)
     ap.add_argument("--base", default="/workspace/proj/users/mokshda_tbi/urbanly")
     ap.add_argument("--only", default="", help="comma list: weights,elevation,geo")
@@ -235,6 +265,13 @@ def main():
     a = ap.parse_args()
 
     only = {x.strip() for x in a.only.split(",") if x.strip()}
+    src = resolve_source(a.src)
+    if not src:
+        print("no source address available yet - try again shortly")
+        return 2
+    if src != a.src:
+        print("laptop is at %s (from the registry)" % src)
+    a.src = src
     try:
         m = manifest(a.src, a.token)
     except Exception as e:

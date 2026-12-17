@@ -222,7 +222,17 @@ def main():
     # answered nothing. The webapp was sent there, failed, fell back to the
     # other laptop, was sent back on the next rediscovery, and so on. That
     # flapping is the symptom; this flag is the fix.
-    state = {"url": published, "proc": proc, "ok": bool(published)}
+    state = {"url": published, "proc": proc, "ok": bool(published),
+             # A brand-new quick tunnel is not reachable the moment
+             # cloudflared prints its hostname: DNS for a fresh
+             # *.trycloudflare.com name took 3.5 minutes to resolve here,
+             # and the watchdog gave up at 3. It then replaced the tunnel,
+             # which minted another new name that also needed minutes - so
+             # it replaced that one too, and the address changed every few
+             # minutes forever while the origin sat there answering fine on
+             # localhost. Until an address has answered ONCE, a failure
+             # means "not propagated yet", not "broken".
+             "ever_ok": False, "born": time.time()}
 
     def watch_tunnel():
         import urllib.request
@@ -252,11 +262,19 @@ def main():
                 ok = False
             if ok:
                 fails = 0
+                state["ever_ok"] = True
                 if not state["ok"]:
                     state["ok"] = True
                     publish(state["url"], e)
                     print("  public address is answering again")
                 retry_s, next_try = 60, 0.0
+                continue
+            # See state["ever_ok"]: a tunnel that has never once answered is
+            # waiting for DNS, not failing. Ten minutes is comfortably past
+            # the worst propagation seen; after that it really is broken.
+            if not state["ever_ok"] and time.time() - state["born"] < 600:
+                print("  . waiting for DNS on the new address (%ds)"
+                      % int(time.time() - state["born"]))
                 continue
             fails += 1
             # Three minutes of failure, not one. A blip on the home
@@ -287,6 +305,7 @@ def main():
             np_, nu = start_tunnel(a.port)
             if nu:
                 state["proc"], state["url"], state["ok"] = np_, nu, True
+                state["ever_ok"], state["born"] = False, time.time()
                 publish(nu, e)
                 print("  public      : %s   (replaced)" % nu)
                 fails = 0
