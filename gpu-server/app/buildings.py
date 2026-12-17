@@ -1100,30 +1100,63 @@ def area_status(jid: str):
             stats = json.loads(stats)
         except ValueError:
             stats = None
-    # Whether a footprint from this job may be measured against the DSM.
+    # Whether a footprint from this job may be measured, and against which
+    # elevation survey. The webapp asks this endpoint before it measures
+    # anything, so this answer decides whether a run gets heights at all.
     #
-    # The DSM and DTM are the Ongole 2022 DRONE survey - one flight, one
-    # epoch, the flight's own footprint. The webapp measures each detection
-    # window as it arrives, and it was doing that for satellite runs too, so a
-    # 2017 or 2026 satellite footprint came back with a height read off a 2022
-    # drone surface: a different epoch, and outside the flight nothing at all.
-    # It looks measured, which is worse than being blank.
+    # This used to read `variant_for(kind) != "satellite"` - the drone-only
+    # rule. That was right when the host served one surface, the 2022 drone
+    # flight, and measuring a satellite footprint against it would have
+    # returned a 2022 height under a 2017 label. It became wrong the moment
+    # the host gained a 2017 and a 2026 satellite nDSM: that single line then
+    # made every satellite run report "Heights come from the 2022 drone
+    # survey ... only measured on drone imagery" while a surface of exactly
+    # that run's own vintage sat on disk, registered and ready, unused.
     #
-    # The job knows its imagery even when the caller let the server choose it,
-    # so the answer is settled here rather than guessed in the browser.
+    # The webapp had the same rule and gave it up for this reason - a rule in
+    # two places drifts. It was left behind here, which put it back in two
+    # places with the stale copy answering. So it is now asked of the one
+    # thing that knows: the height server's epoch table.
     img = db.get_imagery(j.get("imagery_id"))
-    kind = (dict(img).get("kind") if img else "") or ""
-    apply_h = variant_for(kind) != "satellite"
+    imgd = dict(img) if img else {}
+    kind = imgd.get("kind") or ""
+    jparams = j.get("params")
+    if isinstance(jparams, str):
+        try:
+            jparams = json.loads(jparams)
+        except ValueError:
+            jparams = {}
+    epoch = (jparams or {}).get("height_epoch")
+    label, why = None, ""
+    try:
+        import height as H
+        # _epoch_year rather than a second copy of the date rule here; the
+        # detection path resolves the epoch with exactly these two inputs.
+        import jobs as J
+        if not epoch:
+            epoch = H.epoch_for(year=J._epoch_year(imgd), platform=kind)
+        if epoch:
+            # epochs() returns a LIST of epoch dicts, not a wrapper object.
+            for e in (H.epochs() or []):
+                if e.get("key") == epoch:
+                    label = e.get("label")
+                    break
+    except Exception as e:                                       # noqa: BLE001
+        epoch = None
+        why = "the height server could not be reached (%s)" % e
+    apply_h = bool(epoch)
+    if not apply_h and not why:
+        why = ("No elevation survey on this host covers %s imagery of %s, so "
+               "a height here would be read off a surface of the wrong date."
+               % (kind or "this", J._epoch_year(imgd) or "this vintage"))
     return {"id": jid, "status": j.get("status"), "progress": round(p, 4),
             "percent": round(p * 100, 1), "elapsed_s": round(elapsed),
             "eta_s": eta, "message": j.get("message"),
             "buildings": ((stats or {}).get("features") or {}).get("buildings"),
             "windows": (stats or {}).get("windows"), "stats": stats,
             "imagery_kind": kind,
-            "heights": {"apply": apply_h,
-                        "why": "" if apply_h else
-                        "Heights come from the 2022 drone survey's DSM and DTM, "
-                        "so they are only measured on drone imagery"}}
+            "heights": {"apply": apply_h, "epoch": epoch, "label": label,
+                        "why": "" if apply_h else why}}
 
 
 @area_router.post("/{jid}/cancel")

@@ -80,6 +80,17 @@ def _norm_epoch(raw):
         # that a 3.4 m "difference" is one quantisation step.
         "quantised_step_m": (float(raw["quantised_step_m"])
                              if raw.get("quantised_step_m") else None),
+        # How a height off this surface should be PRESENTED: "floors" or
+        # "metres". Separate from quantised_step_m, which says what the
+        # surface is. A synthesised surface must be read as floors because a
+        # metre figure off it is a storey count wearing a unit it did not
+        # earn; but an operator may also want floors from a genuinely
+        # measured surface, which is a presentation choice and not a fact
+        # about the raster. Unset, a quantised surface reports as floors and
+        # a continuous one in metres.
+        "report_as": ((str(raw["report_as"]).strip().lower())
+                      if raw.get("report_as") else
+                      ("floors" if raw.get("quantised_step_m") else "metres")),
     }
     if kind == "ndsm":
         if not raw.get("ndsm"):

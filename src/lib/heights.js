@@ -126,7 +126,19 @@ export async function heightEpochFor(imageryId) {
                          ? "the model server has no height route — restart it"
                          : `the height service answered HTTP ${r.status}` };
         }
-        return await r.json();
+        const j = await r.json();
+        // The chosen epoch's own presentation rule, lifted to the top level.
+        // The route reports `report_as` only inside its `epochs` list, and the
+        // caller wants the one surface it is about to measure against - not a
+        // list to search. Flattened here so there is still exactly one place
+        // that decides storeys-or-metres: the epoch's metadata on the server.
+        const chosen = (j.epochs || []).find((e) => e.key === j.epoch);
+        if (chosen) {
+            j.report_as = chosen.report_as || null;
+            j.quantised_step_m = chosen.quantised_step_m ?? null;
+            j.kind = chosen.kind || null;
+        }
+        return j;
     } catch (e) {
         return { epoch: null, reason: readable(e) };
     }
@@ -213,6 +225,7 @@ export function floorBin(floors) {
  */
 export function summarise(propsList) {
     const hs = [];
+    const fl = [];
     const bins = [0, 0, 0, 0, 0, 0];
     const quality = {};
     let measured = 0;
@@ -222,6 +235,11 @@ export function summarise(propsList) {
         if (p.height_m == null) continue;
         measured++;
         hs.push(p.height_m);
+        // Storeys as well as metres, because on a surface that reports floors
+        // a mean in metres is a mean of storey counts times a constant - a
+        // figure to two decimals that no building was ever measured to.
+        const st = p.storeys ?? p.floors;
+        if (st != null && Number.isFinite(Number(st))) fl.push(Number(st));
         const b = floorBin(p.floors);
         if (b) bins[b - 1]++;
     }
@@ -235,5 +253,9 @@ export function summarise(propsList) {
         mean_height_m: Math.round((hs.reduce((a, b) => a + b, 0) / hs.length) * 100) / 100,
         median_height_m: hs[Math.floor(hs.length / 2)],
         max_height_m: hs[hs.length - 1],
+        ...(fl.length ? {
+            median_floors: fl.slice().sort((a, b) => a - b)[Math.floor(fl.length / 2)],
+            max_floors: Math.max(...fl),
+        } : {}),
     };
 }

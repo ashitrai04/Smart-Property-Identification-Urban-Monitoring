@@ -950,6 +950,44 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
     if want_height is None:
         want_height = height_epoch is not None
     want_height = bool(want_height)
+    # How this surface's heights should be PRESENTED, decided here from the
+    # epoch's own metadata and written onto every footprint - not left to the
+    # webapp. A rule about elevation data that lives in the browser is how the
+    # drone-only height rule came to be stated in two places and answered by
+    # the stale one; see buildings.area_status. The 2017 nDSM takes twelve
+    # distinct values, all multiples of 3.4 m, so a height off it is a storey
+    # count in metres' clothing and is reported as storeys.
+    height_meta = {}
+    if height_epoch:
+        try:
+            import height as _H2
+            for _e in (_H2.epochs() or []):
+                if _e.get("key") == height_epoch:
+                    height_meta = _e
+                    break
+        except Exception as e:                                   # noqa: BLE001
+            print("[height] epoch metadata unavailable: %s" % e, flush=True)
+    h_step = height_meta.get("quantised_step_m")
+    # The epoch says how to present itself; the fallbacks are for a host still
+    # running an older height server, which declares no report_as. A quantised
+    # surface is a floor count already. An nDSM is normalised to height above
+    # ground with no DTM to check it against, and on satellite imagery a storey
+    # count is the figure that survives that - so those are floors too, and
+    # only the surveyed DSM/DTM pair reports metres on its own.
+    h_report = (height_meta.get("report_as")
+                or ("floors" if (h_step or height_meta.get("kind") == "ndsm")
+                    else "metres"))
+    if h_step:
+        h_basis = ("synthesised from a storey count at %.1f m per floor, so "
+                   "it is a floor count and not a measurement" % h_step)
+    elif height_meta.get("kind") == "ndsm":
+        h_basis = ("a genuinely measured surface, normalised to height above "
+                   "ground - so the metre figure is real, but there is no "
+                   "separate ground model to check it against")
+    elif height_epoch:
+        h_basis = "measured against the surveyed ground model"
+    else:
+        h_basis = None
     clip_aoi = bool(params.get("clip_aoi", False))
     # `hisup_only` forces the plain HiSup path on satellite too, for
     # comparing the two; it is not what a normal run wants.
@@ -1232,6 +1270,21 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                         pr["height_m"] = h.get("height_m")
                         pr["mean_height_m"] = h.get("mean_height_m")
                         pr["measurement_quality"] = h.get("quality")
+                        # Which surface answered, and how to read it. Every
+                        # footprint carries both, so a reader never has to
+                        # know which run produced it to know what the number
+                        # means.
+                        pr["height_epoch"] = height_epoch
+                        pr["height_report_as"] = h_report
+                        if h_basis:
+                            pr["height_basis"] = h_basis
+                        if h_step:
+                            pr["height_step_m"] = h_step
+                        n_st = FC.floors_from_height(h.get("height_m"))
+                        if (n_st is not None
+                                and h.get("quality") not in (None, "error",
+                                                             "low_pixels")):
+                            pr["storeys"] = int(round(n_st))
                     if attrs is None:
                         continue
                     a = attrs.iloc[k]
@@ -1330,15 +1383,22 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
         }
     elif total:
         # Say why, rather than leaving the panel to infer it from silence.
-        # "No surface of this vintage is served" and "the DSM machine is off"
-        # need different things done about them.
+        # "No surface of this vintage is served", "the caller turned heights
+        # off" and "the DSM machine is off" need different things done about
+        # them, and reporting the first for all three sent me hunting a
+        # missing 2017 surface that was registered and ready the whole time.
+        if height_epoch:
+            note = ("No heights: this run did not ask for them. A surface "
+                    "matching this imagery (%s) is available - re-run with "
+                    "height: true to measure against it." % height_epoch)
+        else:
+            note = ("No heights: this host serves no elevation survey "
+                    "matching %s imagery of %s. Register one in the height "
+                    "server's epochs.json, or pass height_epoch to measure "
+                    "against a survey of another date deliberately."
+                    % (img.get("kind") or "this", _epoch_year(img) or "this date"))
         stats["height"] = {
-            "measured": 0, "of": total, "epoch": None,
-            "note": ("No heights: this host serves no elevation survey "
-                     "matching %s imagery of %s. Register one in the height "
-                     "server's epochs.json, or pass height_epoch to measure "
-                     "against a survey of another date deliberately."
-                     % (img.get("kind") or "this", _epoch_year(img) or "this date")),
+            "measured": 0, "of": total, "epoch": height_epoch, "note": note,
         }
     return {"layers": sink.counts, "stats": stats, "crs": out_crs}
 

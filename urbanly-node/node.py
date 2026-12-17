@@ -160,6 +160,48 @@ def sniff_height_server():
     return None
 
 
+def start_height_server(py):
+    """Start the height server on this machine, if this machine holds the DSMs.
+
+    `sniff_height_server` only ever looked for one. That was right when the
+    elevation data lived on a second laptop that this script had no business
+    starting - but the DSMs are on this machine now, and "run everything" was
+    starting six services and then reporting that the seventh, sitting right
+    here, could not be found. Every satellite run then came back with no
+    heights until somebody remembered to run start.bat by hand.
+
+    Returns (base URL or None, whether this call started it). Never raises: a
+    missing height server costs heights, and must not cost the whole bring-up.
+    """
+    if port_open(HEIGHT_PORT):
+        return f"http://127.0.0.1:{HEIGHT_PORT}", False
+    hs = Path(__file__).resolve().parent.parent / "height-server"
+    if not (hs / "app" / "main.py").exists():
+        return None, False
+    # epochs.json is machine-specific and untracked: its presence is what says
+    # this host actually holds elevation data, rather than just a copy of the
+    # package that would start and serve nothing.
+    if not (hs / "epochs.json").exists():
+        # Quiet: this is now tried on every host, and a peer may still answer.
+        return None, False
+    runner = hs / ".venv" / "Scripts" / "python.exe"
+    exe = str(runner) if runner.exists() else py
+    try:
+        spawn("Urbanly - height", hs,
+              [exe, "-m", "uvicorn", "app.main:app",
+               "--host", "0.0.0.0", "--port", str(HEIGHT_PORT)])
+    except Exception as e:                                       # noqa: BLE001
+        print(f"      could not start it: {e}")
+        return None, False
+    for _ in range(40):
+        if port_open(HEIGHT_PORT):
+            return f"http://127.0.0.1:{HEIGHT_PORT}", True
+        time.sleep(1)
+    print("      did not answer in 40s - see "
+          f"{LOG_DIR / 'Urbanly__height.log'}")
+    return None, False
+
+
 def sniff_data_dir():
     """The survey folder, preferring one that actually has survey data in it."""
     best, best_score = None, -1
@@ -723,10 +765,17 @@ def start_ask_service(py):
         return
     try:
         rq = _requests()
+        # keep_alive 0 releases the card the moment the answer is back.
+        # Without it ollama pins the model in VRAM for five minutes, and on a
+        # 6 GB card that left 288 MiB free - every detection queued in that
+        # window died with "CUDA error: out of memory". Detection is what this
+        # machine is for; the chat box comes second. The warm is still worth
+        # doing, because the several GB it reads stay in the OS page cache, so
+        # the next question reloads from memory instead of from disk.
         rq.post(f"http://127.0.0.1:{OLLAMA_PORT}/api/chat", timeout=90,
-                json={"model": ASK_MODEL, "stream": False,
+                json={"model": ASK_MODEL, "stream": False, "keep_alive": 0,
                       "messages": [{"role": "user", "content": "ok"}]})
-        print(f"      {ASK_MODEL} warmed")
+        print(f"      {ASK_MODEL} warmed, card released")
     except Exception:
         # Loading several GB can outlast the wait. The model keeps loading in
         # the background, so this is a note, not a failure.
@@ -965,10 +1014,32 @@ def bring_up(skip_sync=False, no_tunnel=False, no_ask=False):
     start_ask_service(py)
 
     print("\n[2b]  height server")
-    height = sniff_height_server()
+    # This machine's own elevation data comes first. A peer's height server
+    # does work - that is how this began - but then every DSM clip a job reads
+    # crosses Tailscale, and the sniff was finding the peer before this host's
+    # own server had been given the chance to start. See start_height_server.
+    height = os.environ.get("UN_HEIGHT_SERVER", "").strip().rstrip("/")
+    started_here = False
+    if not height:
+        height, started_here = start_height_server(py)
+        if not height:
+            height = sniff_height_server()
     env, carried = server_env({"HEIGHT_SERVER": height} if height else None)
     if height:
-        print(f"      height server found at {height}")
+        where = ("started on this machine" if started_here
+                 else "already running here" if height.startswith("http://127.")
+                 else "found at")
+        print(f"      height server {where} - {height}")
+        try:
+            eps = _requests().get(f"{height}/epochs", timeout=6).json()
+            got = [e for e in (eps.get("epochs") or []) if e.get("key")]
+            if got:
+                print("      elevation surveys: "
+                      + ", ".join(f"{e['key']}"
+                                  f"{'' if e.get('ready', True) else ' (NOT ready)'}"
+                                  for e in got))
+        except Exception:
+            pass
     else:
         print("      no height server found - buildings will have no heights")
         print("      (start height-server\\start.bat on the machine with the DSM)")

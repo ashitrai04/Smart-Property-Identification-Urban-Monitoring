@@ -49,6 +49,24 @@ const num = (v) => {
 const flag = (v) => v === true || v === "true" || v === 1 || v === "1";
 
 /*
+ * `true` when the elevation surface produced nothing usable for this footprint,
+ * whatever the height fields happen to hold.
+ *
+ * Three footprints in the 2026 run came back at 0.0 m with quality
+ * `below_min_height` and still carried a storey count of 1 - the estimator's
+ * floor, not a reading. Rendered as "1 storey", "0.00 m", or "1 floor derived
+ * from the measured height", that is a guess wearing a measurement's clothes.
+ * One predicate so the height row, the floor count and the findings all agree
+ * about it rather than each deciding separately.
+ *
+ * `rough` is deliberately not here: an uneven roof still produced a real
+ * height, and the findings flag the roughness on its own.
+ */
+const unmeasured = (p) => num(p.height_m) === 0
+    || ["below_min_height", "no_dsm", "low_pixels"]
+        .includes(p.quality || p.measurement_quality);
+
+/*
  * The epoch keys the elevation surveys and imagery are labelled with, in
  * words. A popup saying "sat17" is naming a file; one saying "2017 satellite"
  * is naming a survey, which is what the Source Date row is for.
@@ -242,7 +260,31 @@ export const SOP_ATTRIBUTES = [
         method: "DSM/LiDAR/3D source",
         read: (p) => {
             const h = num(p.height_m);
-            if (h !== null) {
+            // An unmeasured footprint falls through to absent(), which names
+            // the reason, instead of reporting the estimator's floor as a fact.
+            if (h !== null && !unmeasured(p)) {
+                /*
+                 * Floors, not metres, where the surface says so.
+                 *
+                 * The 2017 satellite nDSM takes twelve distinct values, every
+                 * one a multiple of 3.4 m, because it was synthesised from a
+                 * storey count rather than derived from stereo. "6.80 m" off
+                 * that surface is not a measurement to two decimals - it is
+                 * "2 storeys" with a unit it did not earn, and shown to a
+                 * reviewer it invites a precision the data cannot support.
+                 *
+                 * Which surfaces read as floors is the server's call, carried
+                 * on the feature as `height_report_as`. Deciding it here
+                 * would put a rule about elevation data back in the browser,
+                 * which is exactly the mistake that made every satellite run
+                 * report "no heights" while the surface sat on disk.
+                 */
+                const st = num(p.storeys) ?? num(p.TFLOR) ?? num(p.floors);
+                if (p.height_report_as === "floors" && st !== null) {
+                    const word = st === 1 ? "storey" : "storeys";
+                    const ep = epochLabel(p.height_epoch);
+                    return `${st} ${word}${ep ? ` · from the ${ep}` : ""}`;
+                }
                 const src = p.height_source === "dtm"
                     ? "ground from the surveyed DTM"
                     : (has(p.height_source) ? "ground estimated around it" : null);
@@ -282,9 +324,15 @@ export const SOP_ATTRIBUTES = [
         read: (p) => {
             // The issued count first: for a matched footprint it is the
             // surveyed figure, which outranks anything derived.
-            if (has(p.TFLOR)) {
-                const authoritative = has(p.matched_bld_id);
-                return `${p.TFLOR}${authoritative ? " · as surveyed" : " · derived from the measured height"}`;
+            if (has(p.TFLOR) && !(unmeasured(p) && !has(p.matched_bld_id))) {
+                // Don't call a quantised nDSM's height "measured": on the 2017
+                // surface the storey count IS the source, not a derivation.
+                const how = has(p.matched_bld_id)
+                    ? " · as surveyed"
+                    : has(p.height_step_m)
+                        ? ` · read off a surface built in ${p.height_step_m} m steps`
+                        : " · derived from the measured height";
+                return `${p.TFLOR}${how}`;
             }
             if (has(p.floor_label)) return String(p.floor_label);
             if (has(p.floors)) return String(p.floors);
@@ -455,8 +503,12 @@ export function findingRows(props) {
     const push = (k, v) => { if (has(v)) out.push({ label: k, value: String(v) }); };
 
     // Against the books: footprint, width, length.
+    // A footprint that matched no record has no recorded area, and the field
+    // carries 0 rather than nothing. "Recorded footprint: 0 m²" next to
+    // "Difference: 0.0 m²" reads as a building the books say has no area, so
+    // the two are shown only where a record was actually matched.
     const rec = num(p.area_m2_recorded);
-    if (rec !== null) {
+    if (rec !== null && rec > 0) {
         push("Recorded footprint", `${rec.toLocaleString()} m²`);
         const d = num(p.area_delta_m2);
         if (d !== null) push("Difference", `${d > 0 ? "+" : ""}${d.toFixed(1)} m²`);
@@ -519,6 +571,44 @@ export function findingRows(props) {
     const ge = num(p.ground_elev_m), re = num(p.roof_elev_m);
     if (ge !== null) push("Ground", `${ge.toFixed(2)} m`);
     if (re !== null) push("Roof", `${re.toFixed(2)} m`);
+    /*
+     * Where the SOP row above reported storeys, the metre figure still goes
+     * here - but only when it means something. On a synthesised surface it
+     * is storeys times a constant and repeating it would re-assert the
+     * precision the row above deliberately dropped, so that case gets the
+     * caveat instead of the number.
+     */
+    if (p.height_report_as === "floors" && num(p.height_m) !== null
+            && !unmeasured(p)) {
+        if (has(p.height_step_m)) {
+            push("How that was derived", p.height_basis
+                || `the surface steps in ${p.height_step_m} m units`);
+        } else {
+            push("Measured height", `${num(p.height_m).toFixed(2)} m`);
+            if (has(p.height_basis)) push("Surface", p.height_basis);
+        }
+    }
+    /*
+     * Two floor counts that disagree, said out loud.
+     *
+     * The row above reports what the surface read; the Floors row reports the
+     * ULB's surveyed count, which outranks it. On a matched footprint those
+     * can differ - 23 of 82 did on the 2026 run - and two different numbers in
+     * one popup with nothing joining them reads as a fault in the tool rather
+     * than as what it is: the record and the imagery disagreeing, which is
+     * itself worth someone's attention.
+     */
+    const surveyed = num(p.TFLOR), measured = num(p.storeys) ?? num(p.floors);
+    if (has(p.matched_bld_id) && surveyed !== null && measured !== null
+            && surveyed !== measured) {
+        const d = Math.abs(surveyed - measured);
+        push("Floor count disagrees",
+            `the record says ${surveyed}, this surface reads ${measured}`
+            + ` - ${d === 1 ? "one storey" : `${d} storeys`} apart`
+            + (measured > surveyed
+                ? ", so it may have been built on since the survey"
+                : ", so check the record or the roof"));
+    }
 
     // What the run says about its own answer.
     if (has(p.boundary)) {

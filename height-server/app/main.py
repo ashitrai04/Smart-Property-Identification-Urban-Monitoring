@@ -206,6 +206,7 @@ def epochs(full: bool = Depends(trusted)):
             "kind": ix.kind,
             "note": ix.epoch.get("note"),
             "quantised_step_m": ix.epoch.get("quantised_step_m"),
+            "report_as": ix.epoch.get("report_as"),
             "rasters": st["dsm"].get("count", 0),
             "gsd_m": st["dsm"].get("gsd_m", {}).get("median"),
             "has_dtm": bool(st["dtm"].get("count")),

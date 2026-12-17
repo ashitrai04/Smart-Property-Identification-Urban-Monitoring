@@ -220,8 +220,20 @@ function nextColour() {
  */
 function heightLabel(p) {
     if (p?.height_m == null) return undefined;
-    const h = `${Number(p.height_m).toFixed(1)} m`;
     const f = p.floors == null ? null : (p.floors === 1 ? "G" : `G+${p.floors - 1}`);
+    // On a surface that reports storeys, the metre figure is not the headline.
+    // The 2017 nDSM takes twelve values, all multiples of 3.4 m, so "10.2 m"
+    // is a storey count wearing a decimal point; and the 2026 nDSM has no
+    // ground model to check its metres against. Both are read as floors, so
+    // the roof says the floors. Which surface answered is in the popup.
+    if (p.height_report_as === "floors") {
+        const st = p.storeys ?? p.floors;
+        // One line, not two: "3 fl" above "G+2" is the same fact twice, and a
+        // single short line is what survives collision detection on a small
+        // roof. G+N is the form the rest of the platform already uses.
+        if (st != null) return st === 1 ? "G" : `G+${st - 1}`;
+    }
+    const h = `${Number(p.height_m).toFixed(1)} m`;
     return f ? `${h}\n${f}` : h;
 }
 
@@ -617,6 +629,14 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     // handler. null means the server's own default, which is only safe
     // when the server also chose the imagery.
     const heightEpochRef = useRef(null);
+    // How the chosen surface reports itself: "floors" or "metres", plus the
+    // step and basis that explain it. Resolved once per run beside the epoch
+    // and stamped onto every measured footprint, so the popup and the roof
+    // label read the server's rule rather than each guessing from the year.
+    const heightReportRef = useRef(null);
+    // Same value as the ref, for the summary line to render from. The ref is
+    // read inside callbacks that must not re-render; this is read in JSX.
+    const [heightReport, setHeightReport] = useState(null);
     const measuringRef = useRef(0);                   // batches still in flight
 
     const featsRef = useRef([]);          // every feature drawn so far
@@ -1004,8 +1024,11 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             props.forEach((p, i) => {
                 if (!p) return;
                 Object.assign(feats[i].properties, p);
+                if (heightReportRef.current) {
+                    Object.assign(feats[i].properties, heightReportRef.current);
+                }
                 feats[i].properties.floorBin = floorBin(p.floors);
-                const lbl = heightLabel(p);
+                const lbl = heightLabel(feats[i].properties);
                 // `has` is the layer's filter, so an absent key means no label —
                 // setting it to undefined would still count as present.
                 if (lbl) feats[i].properties.hlabel = lbl;
@@ -1044,8 +1067,12 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             // rasters, so there is no imagery kind to judge by and the
             // drone-only rule cannot be applied. Cleared explicitly so a
             // satellite area run earlier in the session does not leave this
-            // path silently refusing to measure.
+            // path silently refusing to measure. The presentation rule goes
+            // with it: an uploaded picture names no epoch, so the default
+            // surface answers and its own metres are what to show.
             heightsApplyRef.current = true;
+            heightReportRef.current = null;
+            setHeightReport(null);
             heightsAvailable().then((hp) => {
                 heightOkRef.current = hp.ok;
                 if (hp.ok) measureBatch(featsRef.current);
@@ -1320,10 +1347,26 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
          */
         const picked = imageryId ? imagery.find((x) => x.id === imageryId) : null;
         heightEpochRef.current = null;
+        // Cleared with the epoch: a presentation rule left over from the last
+        // run would label this one's footprints off the wrong surface.
+        heightReportRef.current = null;
+        setHeightReport(null);
         if (picked) {
             const he = await heightEpochFor(picked.id);
             heightEpochRef.current = he.epoch || null;
             heightsApplyRef.current = !!he.epoch;
+            heightReportRef.current = he.epoch ? {
+                height_report_as: he.report_as || "metres",
+                ...(he.quantised_step_m != null
+                    ? { height_step_m: he.quantised_step_m }
+                    : {}),
+                height_basis: he.quantised_step_m != null
+                    ? `synthesised from a storey count at ${he.quantised_step_m} m per floor, so it is a floor count and not a measurement`
+                    : he.kind === "ndsm"
+                        ? "a genuinely measured surface, normalised to height above ground - so the metre figure is real, but there is no separate ground model to check it against"
+                        : "measured against the surveyed ground model",
+            } : null;
+            setHeightReport(heightReportRef.current);
             if (!he.epoch) {
                 heightOkRef.current = false;
                 setHeightNote(he.reason || NO_MATCHING_SURFACE);
@@ -2019,11 +2062,32 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                         <div className="space-y-2 border-t pt-2" style={{ borderColor: "var(--line)" }}>
                             <div className="flex items-center justify-between text-[11px]">
                                 <span style={{ color: "var(--text-primary)" }}>
-                                    <span className="mono">{heights.mean_height_m ?? "—"}</span> m mean
-                                    {heights.max_height_m != null && (
-                                        <span style={{ color: "var(--text-dim)" }}>
-                                            {" · "}<span className="mono">{heights.max_height_m}</span> m tallest
-                                        </span>
+                                    {/*
+                                      * Storeys where the surface reports storeys.
+                                      * A "6.94 m mean" off the 2017 nDSM is the
+                                      * mean of a storey count times 3.4, printed
+                                      * to a precision nothing was measured to.
+                                      */}
+                                    {heightReport?.height_report_as === "floors"
+                                     && heights.median_floors != null ? (
+                                        <>
+                                            <span className="mono">{heights.median_floors}</span>
+                                            {heights.median_floors === 1 ? " storey" : " storeys"} median
+                                            {heights.max_floors != null && (
+                                                <span style={{ color: "var(--text-dim)" }}>
+                                                    {" · "}<span className="mono">{heights.max_floors}</span> tallest
+                                                </span>
+                                            )}
+                                        </>
+                                    ) : (
+                                        <>
+                                            <span className="mono">{heights.mean_height_m ?? "—"}</span> m mean
+                                            {heights.max_height_m != null && (
+                                                <span style={{ color: "var(--text-dim)" }}>
+                                                    {" · "}<span className="mono">{heights.max_height_m}</span> m tallest
+                                                </span>
+                                            )}
+                                        </>
                                     )}
                                 </span>
                                 <Pill colour="var(--signal)" mono>
