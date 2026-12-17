@@ -86,9 +86,23 @@ REGISTRY = ("https://asashit-smart-property-backend.hf.space/api/gpu-server")
 
 
 def resolve_source(src, timeout=60):
-    """Return a usable base URL. "auto" means ask the registry."""
+    """Return a usable base URL. "auto" means find one.
+
+    A direct address is tried first when URBANLY_LAPTOP names one - a
+    Tailscale address, say, which is point to point and subject to no quick
+    tunnel rate limit. It is read from the environment rather than written
+    here because this repo is public and such an address names a machine.
+    """
     if src and src != "auto":
         return src
+    direct = os.environ.get("URBANLY_LAPTOP", "").strip().rstrip("/")
+    if direct:
+        try:
+            with urllib.request.urlopen(direct + "/health", timeout=10) as r:
+                if r.status == 200:
+                    return direct
+        except Exception:
+            print("  %s did not answer; falling back to the registry" % direct)
     try:
         with urllib.request.urlopen(REGISTRY, timeout=timeout) as r:
             doc = json.load(r)
