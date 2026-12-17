@@ -40,7 +40,21 @@ const esc = (s) =>
 /** A field that is present and not blank. Zero and false are values. */
 const has = (v) => v !== undefined && v !== null && v !== "" && v !== "nan";
 
+/*
+ * A number, or null when there isn't one.
+ *
+ * The null check is not redundant: Number(null) is 0, Number("") is 0 and
+ * Number(false) is 0, so without it every absent numeric field arrived here
+ * as a real zero. That is how a footprint the height server returned
+ * ground_elev_m: null for showed "Ground: 0.00 m" - a reading at sea level,
+ * invented out of a missing value - and how an unmatched building reported a
+ * recorded footprint of 0 m². Caught by measuring a real 2017 footprint,
+ * which has no ground elevation because an nDSM has no separate ground model.
+ */
 const num = (v) => {
+    if (v === null || v === undefined || v === "" || typeof v === "boolean") {
+        return null;
+    }
     const n = Number(v);
     return Number.isFinite(n) ? n : null;
 };
