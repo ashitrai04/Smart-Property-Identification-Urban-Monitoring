@@ -905,6 +905,38 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
      * reason: a key written in this file is a second copy of the palette that
      * can drift out of step with the pixels under it.
      */
+    /*
+     * This job's key, straight from the server's own palette.
+     *
+     * Shared by the raster overlay and by the vector change layers, which are
+     * coloured from the very same rows - a key written here would be a second
+     * copy of the palette, free to drift out of step with the pixels and the
+     * polygons under it.
+     */
+    const loadLegend = useCallback(async (id) => {
+        try {
+            const r = await gpuOnlyFetch(`/results/${id}/legend`);
+            if (!r.ok) return null;
+            const d = await r.json();
+            // Land cover reports a SHARE of the area; water change reports
+            // an AREA, because "12% of the drawn box is encroachment" is
+            // not the sentence anyone wants. Filtering on percent alone
+            // discarded every water-change row, which took the key and the
+            // opacity slider with it and left a map of unexplained colour.
+            // The background class is the one the server draws fully
+            // transparent - "no water", "no building", "no green". Test
+            // the alpha rather than the name: naming them meant each new
+            // change model added a row for ground where nothing happened.
+            const rows = (d.classes || [])
+                .filter((c) => c.name !== "unknown" && c.alpha !== 0)
+                .filter((c) => (c.percent ?? 0) > 0.05 || (c.area_m2 ?? 0) > 0)
+                .sort((a, b) => (b.percent ?? b.area_m2 ?? 0) - (a.percent ?? a.area_m2 ?? 0));
+            setLcLegend(rows);
+            return rows;
+        } catch { /* the result is drawn; only the key is missing */ }
+        return null;
+    }, []);
+
     const showLandcover = useCallback(async (id) => {
         if (!map) return;
         const base = gpuBase();
@@ -934,27 +966,8 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         // of one, so it starts strong enough to read as colour. The vector
         // overlays can sit at 55 % because what matters there is the outline.
         setOpacity((v) => Math.max(v, LC_MIN_OPACITY));
-        try {
-            const r = await gpuOnlyFetch(`/results/${id}/legend`);
-            if (r.ok) {
-                const d = await r.json();
-                // Land cover reports a SHARE of the area; water change reports
-                // an AREA, because "12% of the drawn box is encroachment" is
-                // not the sentence anyone wants. Filtering on percent alone
-                // discarded every water-change row, which took the key and the
-                // opacity slider with it and left a map of unexplained colour.
-                // The background class is the one the server draws fully
-                // transparent - "no water", "no building", "no green". Test
-                // the alpha rather than the name: naming them meant each new
-                // change model added a row for ground where nothing happened.
-                const rows = (d.classes || [])
-                    .filter((c) => c.name !== "unknown" && c.alpha !== 0)
-                    .filter((c) => (c.percent ?? 0) > 0.05 || (c.area_m2 ?? 0) > 0)
-                    .sort((a, b) => (b.percent ?? b.area_m2 ?? 0) - (a.percent ?? a.area_m2 ?? 0));
-                setLcLegend(rows);
-            }
-        } catch { /* the tiles are drawn; only the key is missing */ }
-    }, [map, opacity]);
+        await loadLegend(id);
+    }, [map, opacity, loadLegend]);
 
     // The opacity slider drives the raster the same way it drives the fills.
     useEffect(() => {
@@ -1098,10 +1111,10 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
      * empty map for a job that had in fact succeeded. Measured: segment and
      * fusion produced 0 live items against 319 and 499 saved features.
      */
-    const loadResult = useCallback(async (id) => {
+    const loadResult = useCallback(async (id, colours = null) => {
         try {
             const r = await gpuOnlyFetch(`/area/${id}/result.geojson`);
-            if (!r.ok) return;
+            if (!r.ok) return 0;
             const d = await r.json();
             featsRef.current = (d.features || []).map((f, i) => {
                 const layer = String(f.properties?.layer || "").toLowerCase();
@@ -1110,15 +1123,47 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     geometry: f.geometry,
                     properties: {
                         ...f.properties,
-                        colour: LAYER_COLOURS[layer] || nextColour(),
+                        // `colours` is the server's own key for this job, when
+                        // the caller has it. A change class has no entry in
+                        // the shared palette - it is a verdict, not a thing on
+                        // the ground - so without it each polygon took the next
+                        // colour off the ring and the map disagreed with its
+                        // own legend.
+                        colour: colours?.[layer] || LAYER_COLOURS[layer] || nextColour(),
                         stage: "reg", t: 0, id: i, floorBin: 0,
                     },
                 };
             });
             setCount(featsRef.current.length);
             push();
+            return featsRef.current.length;
         } catch { /* the job still finished; this only costs the overlay */ }
+        return 0;
     }, [push]);
+
+    /*
+     * A change result that is vectors rather than a class raster.
+     *
+     * The delineation method - the default for building change - differences
+     * two finished footprint layers, so what it writes is polygons and a
+     * GeoPackage, and no classes.tif. The panel used to add the class tile
+     * layer for every two-epoch model regardless: every tile request came
+     * back 404, and the operator was left with a legend reporting real
+     * hectares over an empty map. Measured on job_9c8118e75f - nine new
+     * buildings, five redeveloped plots, and nothing drawn.
+     *
+     * The legend is still the server's, and it now also supplies the fill
+     * colours, so a polygon on the map and its row in the key cannot
+     * disagree. The polygons carry the full change record - both heights,
+     * both storey counts, the match score, the SOP fields - which is the
+     * other reason to prefer them: a raster answers no questions on click.
+     */
+    const showChangeVectors = useCallback(async (id) => {
+        const rows = await loadLegend(id);
+        const colours = {};
+        for (const c of rows || []) if (c.name && c.color) colours[c.name] = c.color;
+        return loadResult(id, colours);
+    }, [loadLegend, loadResult]);
 
     /*
      * Replay a run that was done once and saved, for the guided tour.
@@ -1205,8 +1250,15 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     gpuOnlyFetch(`/area/${id}/live?since=${sinceRef.current}`),
                     gpuOnlyFetch(`/area/${id}`),
                 ]);
+                // The job row, kept for the end of this tick. The live feed
+                // carries `status` but no `stats`, and what a finished job
+                // wrote is only in the row - reading it off the feed is how
+                // the class tile layer came to be added to a run that wrote
+                // no raster.
+                let row = null;
                 if (statRes.ok) {
                     const js = await statRes.json();
+                    row = js;
                     setJob(js);
                     // The job's own verdict on whether its imagery may be
                     // measured. This is the one that counts: the server knows
@@ -1255,11 +1307,36 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 if (["done", "failed", "cancelled"].includes(d.status)) {
                     clearInterval(pollRef.current); pollRef.current = null;
                     if (d.status === "done") {
+                        /*
+                         * What this job actually wrote, as the job itself
+                         * reports it. `class_raster` is written by the server;
+                         * `method` covers runs finished before that field
+                         * existed, where the delineation path is the one that
+                         * leaves no raster behind.
+                         */
+                        let st = row?.stats || null;
+                        if (!st) {
+                            // The status request failed on this tick - over a
+                            // tunnel that happens. Ask once more rather than
+                            // guess: guessing wrong puts a tile layer with no
+                            // tiles on the map, which is the fault this
+                            // replaced.
+                            try {
+                                const r = await gpuOnlyFetch(`/area/${id}`);
+                                if (r.ok) st = (await r.json()).stats;
+                            } catch { /* fall through to the default */ }
+                        }
+                        st = st || {};
+                        const hasRaster = st.class_raster ?? st.method !== "vector";
                         // Land cover's result is the class raster, not vectors:
                         // loadResult would fetch an empty collection and the
                         // panel would report a finished job with nothing drawn.
-                        if (rasterIdsRef.current.has(taskRef.current))
+                        if (rasterIdsRef.current.has(taskRef.current) && hasRaster)
                             await showLandcover(id);
+                        // A two-epoch model that wrote no raster: its polygons
+                        // and the server's key, which is the whole result.
+                        else if (rasterIdsRef.current.has(taskRef.current))
+                            await showChangeVectors(id);
                         // Nothing streamed means this task writes its result at
                         // the end rather than per window. Fetch it.
                         else if (!featsRef.current.length) await loadResult(id);
@@ -1275,7 +1352,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             } catch { /* transient; the next tick retries */ }
             finally { inFlightRef.current = false; }
         }, 1200);
-    }, [push, measureBatch, loadResult, showLandcover]);
+    }, [push, measureBatch, loadResult, showLandcover, showChangeVectors]);
 
     /*
      * Let the guided tour operate this panel.
@@ -1878,8 +1955,13 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             {legendTitle(tasks, lcTask || task)}
                         </span>
                         <div className="flex items-center gap-1.5">
-                            <a className="text-[10px] underline" style={{ color: "var(--text-dim)" }}
-                               href={`${gpuBase()}/results/${job?.id}/classes.tif`}>GeoTIFF</a>
+                            {/* Only when a class raster was actually drawn. A
+                                delineation change run writes vectors alone, and
+                                this link handed the operator a 404. */}
+                            {lcShown && (
+                                <a className="text-[10px] underline" style={{ color: "var(--text-dim)" }}
+                                   href={`${gpuBase()}/results/${job?.id}/classes.tif`}>GeoTIFF</a>
+                            )}
                             <a className="text-[10px] underline" style={{ color: "var(--text-dim)" }}
                                href={`${gpuBase()}/results/${job?.id}/download`}>GeoPackage</a>
                         </div>

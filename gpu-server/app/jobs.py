@@ -864,7 +864,7 @@ def _measure_heights(geoms, crs, want=True, epoch=None):
 
 
 def _run_hisup(job, img, out_dir, *, params_override=None,
-               progress_span=None, collect=None):
+               progress_span=None, collect=None, phase=None):
     """Delineate buildings over an area of a registered orthomosaic.
 
     The same four-resolution pipeline as /hisup/predict, but reading windows
@@ -1093,6 +1093,11 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
             done += 1
             if progress_span is None:
                 _phase(job["id"], "detecting - window %d of %d" % (done, n))
+            elif phase:
+                # One pass of several, inside a bigger job. Without the stage
+                # named, a change run spent minutes on its second epoch saying
+                # nothing, which reads as stalled.
+                _phase(job["id"], "%s - window %d of %d" % (phase, done, n))
             if valid.mean() < 0.02:
                 _prog(done / n)
                 continue
@@ -2707,13 +2712,17 @@ def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
     d2.mkdir(parents=True, exist_ok=True)
 
     print("[bldgchange] delineating T1 (%s)" % t1["name"], flush=True)
+    _phase(job["id"], "finding the buildings on the earlier date")
     r1 = _run_hisup(job, t1, d1, params_override=dict(base),
-                    progress_span=(0.05, 0.48), collect=geoms_a)
+                    progress_span=(0.05, 0.48), collect=geoms_a,
+                    phase="earlier date (%s)" % (_epoch_year(t1) or t1["name"]))
     if r1 is None:
         return None
     print("[bldgchange] delineating T2 (%s)" % t2["name"], flush=True)
+    _phase(job["id"], "finding the buildings on the later date")
     r2 = _run_hisup(job, t2, d2, params_override=dict(base),
-                    progress_span=(0.48, 0.90), collect=geoms_b)
+                    progress_span=(0.48, 0.90), collect=geoms_b,
+                    phase="later date (%s)" % (_epoch_year(t2) or t2["name"]))
     if r2 is None:
         return None
 
@@ -2753,8 +2762,10 @@ def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
         rt1 = out_dir / "recall_t1"
         rt1.mkdir(parents=True, exist_ok=True)
         print("[bldgchange] recall pass over T1", flush=True)
+        _phase(job["id"], "second look at the earlier date")
         if _run_hisup(job, t1, rt1, params_override=rc,
-                      progress_span=(0.90, 0.95), collect=pa) is None:
+                      progress_span=(0.90, 0.95), collect=pa,
+                      phase="second look at the earlier date") is None:
             return None
         if crs_a is not None and crs_b is not None and crs_a != crs_b:
             pa = [_shp_transform(tf, g) for g in pa]
@@ -2767,14 +2778,17 @@ def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
         rt2 = out_dir / "recall_t2"
         rt2.mkdir(parents=True, exist_ok=True)
         print("[bldgchange] recall pass over T2", flush=True)
+        _phase(job["id"], "second look at the later date")
         if _run_hisup(job, t2, rt2, params_override=rc,
-                      progress_span=(0.95, 0.97), collect=pb) is None:
+                      progress_span=(0.95, 0.97), collect=pb,
+                      phase="second look at the later date") is None:
             return None
         present_b = pb
         print("[bldgchange] recall T2 found %d" % len(pb), flush=True)
 
     print("[bldgchange] differencing %d footprints (T1) against %d (T2)"
           % (len(geoms_a), len(geoms_b)), flush=True)
+    _phase(job["id"], "matching the two dates building by building")
     aoi_b = _aoi_in_crs(params.get("aoi"), crs_b)
     out = CH.detect(geoms_a, geoms_b, clip=aoi_b,
                     present_a=present_a, present_b=present_b)
@@ -2911,6 +2925,7 @@ def _run_buildingchange(job, img, out_dir):
 
         rows, calib, meta = {}, None, {"state": "off"}
         if want_heights and len(gdf_in):
+            _phase(job["id"], "measuring each finding on both dates")
             try:
                 rows, calib, meta = _heightchange(job, gdf_in, t1, t2, ya, yb)
             except Exception as e:
@@ -2923,6 +2938,7 @@ def _run_buildingchange(job, img, out_dir):
                       % (meta.get("state"), meta.get("detail", "")), flush=True)
 
         if want_filter and len(gdf_in):
+            _phase(job["id"], "checking each finding is really a building")
             kept, kept_idx, report = CF.apply(gdf_in, heights=rows)
             hc["filter"] = report
             print("[bldgchange] filter dropped %d of %d findings: %s"
@@ -2982,6 +2998,7 @@ def _run_buildingchange(job, img, out_dir):
     gdf = res["changes"]
     hc_rows, hc_stats = hc["rows"], hc["stats"]
     min_area = float(params.get("min_area_m2") or 0)
+    _phase(job["id"], "writing the record for each finding")
     sink = _Sink(out_dir / "results.gpkg", res["crs"])
     totals = {}
     # Read once, not once per change class. A missing survey is not fatal:
@@ -3089,6 +3106,13 @@ def _run_buildingchange(job, img, out_dir):
         "min_area_m2": min_area,
         "applied": res.get("applied", "change_detection_suite"),
         "method": method,
+        # Whether a class raster was written. The delineation path writes
+        # vectors only, and a panel that added the class tile layer whatever
+        # the method answered every tile request with a 404 and left the map
+        # empty under a legend full of real areas. Read off the disk rather
+        # than inferred from `method`, so it stays true if either path
+        # changes what it writes.
+        "class_raster": (out_dir / "classes.tif").exists(),
         "elapsed_s": res["elapsed_s"],
     }
     if res.get("epoch_delineation"):
