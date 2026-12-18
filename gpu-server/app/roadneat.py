@@ -491,7 +491,7 @@ def build_surface(roads, widths, caps="flat", fillet=FILLET):
 # ── the whole thing ──────────────────────────────────────────────────
 def neaten(L, crs=None, window_m=None, width_scale=0.0, caps="flat",
            smooth=False, snap=False, min_width=MIN_WIDTH, stub=STUB,
-           junction=JUNCTION, clean=True, verbose=True):
+           junction=JUNCTION, clean=True, verbose=True, long_gap=0.0):
     """Centrelines with `width_m` -> (roads, surface), both GeoDataFrames.
 
     `L` is the first stage's output: a GeoDataFrame of LineStrings in a metric
@@ -502,6 +502,14 @@ def neaten(L, crs=None, window_m=None, width_scale=0.0, caps="flat",
     `clean=False` skips steps 0a-0c for a caller whose input has already been
     through `roadnet_post.tidy_network`, so the same rules are not applied
     twice. Step 0 (noding) always runs: steps 1 onwards need a real network.
+
+    `long_gap` is OFF here, where the script defaults it to 150 m. That step
+    invents a straight line between two dead ends pointing at each other and
+    then draws it, at road width, as carriageway - so the output asserts a
+    road across ground the model never saw one on, and up to 150 m of it. It
+    is a reasonable repair for a road broken by tree cover when a human is
+    reviewing the result, and the wrong default for a published surface that
+    is measured and reported on. Pass the metres back in to restore it.
     """
     import geopandas as gpd
     from shapely.geometry import LineString
@@ -520,7 +528,8 @@ def neaten(L, crs=None, window_m=None, width_scale=0.0, caps="flat",
 
     geoms, ws = node_t(src, ws)
     if clean:
-        geoms, ws, cs = clean_network(geoms, ws, window_m=window_m)
+        geoms, ws, cs = clean_network(geoms, ws, window_m=window_m,
+                                      long_gap=long_gap)
         stats.update(cs)
     if not geoms:
         return empty, gpd.GeoDataFrame({"area_m2": []}, geometry=[], crs=crs)
