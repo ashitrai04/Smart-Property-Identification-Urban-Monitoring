@@ -130,6 +130,44 @@ def seed_catalog(proj, cogs_dir):
     return placed, missing
 
 
+def link_for_serving(cogs_dir, geo_dir, spec):
+    """Give the data server the same filenames the laptop serves.
+
+    One raster, two catalogues. Detection opens
+    gpu-server/data/cogs/img_<id>.tif; the map's layer list is built from the
+    names under GEO_SERVE. On the laptop those are two hardlinks to one set of
+    bytes - `Ongole_ORI_V3_jpeg92.tif` and `img_00a4297fbc.tif` are the same
+    45 GB file.
+
+    The transfer carries the COG only, because sending the mosaic twice would
+    be 45 GB of identical bytes, so a node that copied nothing else ends up
+    able to RUN on the drone survey while the drone layer is missing from the
+    map - which is exactly how it looked: four layers where the laptop has
+    five. Linked, not copied: a copy would cost the 45 GB this avoided.
+    """
+    made = []
+    if not os.path.isdir(geo_dir):
+        os.makedirs(geo_dir, exist_ok=True)
+    for row in spec:
+        name = row.get("serve_as")
+        if not name:
+            continue
+        dest = os.path.join(geo_dir, name)
+        src = os.path.join(cogs_dir, row["cog_file"])
+        if os.path.exists(dest) or not os.path.isfile(src):
+            continue
+        try:
+            os.link(src, dest)                       # same bytes, no copy
+            made.append(name)
+        except OSError:
+            try:
+                os.symlink(src, dest)                # different filesystem
+                made.append(name + " (symlink)")
+            except OSError as e:
+                print("   ! could not link %s: %s" % (name, e))
+    return made
+
+
 def seed_epochs(proj, dsm_dir):
     out, ready = [], 0
     for e in EPOCHS:
@@ -229,6 +267,13 @@ def main():
     print("   registered %d COG(s) from %s" % (placed, cogs))
     for m in missing:
         print("   ! not here yet: %s" % m)
+
+    links = link_for_serving(cogs, os.path.join(a.base, "GEO_SERVE"),
+                             json.load(open(os.path.join(HERE, "node_imagery.json"),
+                                            encoding="utf-8")))
+    if links:
+        print("   linked into GEO_SERVE so the map lists them: %s"
+              % ", ".join(links))
 
     print("== elevation")
     ready, path = seed_epochs(proj, dsm)

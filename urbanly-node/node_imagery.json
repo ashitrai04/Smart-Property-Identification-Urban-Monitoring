@@ -12,7 +12,8 @@
   "width": 508441,
   "height": 514146,
   "bands": 3,
-  "cog_file": "img_00a4297fbc.tif"
+  "cog_file": "img_00a4297fbc.tif",
+  "serve_as": "Ongole_ORI_V3_jpeg92.tif"
  },
  {
   "id": "img_8e76417cf3",
@@ -27,7 +28,8 @@
   "width": 55634,
   "height": 43389,
   "bands": 4,
-  "cog_file": "img_8e76417cf3.tif"
+  "cog_file": "img_8e76417cf3.tif",
+  "serve_as": "GUNTUR_DRONE_cog.tif"
  },
  {
   "id": "img_499cb7ed73",
@@ -42,7 +44,8 @@
   "width": 74094,
   "height": 72195,
   "bands": 3,
-  "cog_file": "img_499cb7ed73.tif"
+  "cog_file": "img_499cb7ed73.tif",
+  "serve_as": "ongole_2017_sat.tif"
  },
  {
   "id": "img_c37ce2892f",
@@ -57,6 +60,7 @@
   "width": 50754,
   "height": 51310,
   "bands": 3,
-  "cog_file": "img_c37ce2892f.tif"
+  "cog_file": "img_c37ce2892f.tif",
+  "serve_as": "ongole_2026_sat_aligned.tif"
  }
 ]
