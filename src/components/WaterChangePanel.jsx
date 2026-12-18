@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Eye, EyeOff, ImagePlus, Play, RotateCcw, X } from "lucide-react";
 import { logActivity } from "../lib/activityLog";
-import { gpuOnlyFetch, useGpuStatus } from "../lib/modelApi";
+import {
+    gpuOnlyFetch,
+    offlineMessage,
+    useGpuStatus,
+} from "../lib/modelApi";
 import { Button, Card, Pill, SectionHeader, Spinner } from "./ui";
 
 /*
@@ -118,7 +122,7 @@ export default function WaterChangePanel({
         } catch (e) {
             if (e.name !== "AbortError") {
                 setErr(e.message === "GPU_OFFLINE"
-                    ? "The GPU server is offline. Start it with start_everything.bat."
+                    ? offlineMessage()
                     : e.message);
             }
         } finally { setBusy(false); }

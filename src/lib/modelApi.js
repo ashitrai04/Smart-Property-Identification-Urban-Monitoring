@@ -53,6 +53,18 @@ function readPin() {
 const RECHECK_MS = 30_000;   // re-probe a healthy server this often
 const DOWN_MS = 15_000;      // after a failure, skip the GPU server this long
 const DISCOVER_MS = 60_000;  // re-ask the backend for the current tunnel address
+/*
+ * How soon to re-probe after a miss that is NOT yet believed.
+ *
+ * RECHECK_MS is the interval for a server that is answering. Applying it to a
+ * miss as well made failover far slower than it reads: the first miss only
+ * increments the counter, so the move to another machine waits for the SECOND
+ * probe, and that probe was held off for a full 30 s. The page therefore said
+ * offline for 30-55 s with two healthy laptops in the registry the whole
+ * time. A miss should be retried promptly - it costs one request, and it is
+ * the only thing standing between the operator and a working machine.
+ */
+const RETRY_MS = 3_000;
 
 /*
  * How long to wait for /api/health, and how many failures mean "down".
@@ -96,7 +108,7 @@ const STICKY_MS = 180_000;
 
 let state = { base: ENV_GPU, ok: false, checked: 0, info: null, downUntil: 0,
                discovered: 0, alts: [], preferred: ENV_GPU, stickyUntil: 0,
-               nodes: [], pin: readPin(), pinOffline: false };
+               nodes: [], pin: readPin(), pinOffline: false, reason: "" };
 let fails = 0;
 
 /*
@@ -170,6 +182,28 @@ function discover(force = false) {
             const pinOffline = pin !== AUTO && !(picked && picked.online);
             if (picked && picked.online) base = picked.url;
             /*
+             * A job the user is waiting on is running on ONE machine, and
+             * only that machine can answer for it. Moving the address while
+             * it runs is how a building-change run came to "quit": it was
+             * started on this laptop during a dwell, the dwell expired after
+             * STICKY_MS, the next rediscovery moved the address back to the
+             * registry's nomination, and from then on /area/<id> answered 404
+             * from a machine that had never heard of the job. The panel does
+             * not treat a 404 as an error - there is nothing it could usefully
+             * do - so the progress bar simply stopped where it was, for a run
+             * that was in fact still going and finished normally minutes
+             * later. Change detection is the one that suffers, because it is
+             * the only task that routinely runs far longer than the dwell:
+             * 14 minutes over 9 windows, 56 over 32.
+             *
+             * So while work is in flight the address is frozen. The node list
+             * and the bar still update, so the operator sees what else is up.
+             */
+            if (busy > 0 && state.base) {
+                set({ alts, nodes, pinOffline, preferred: base, discovered: Date.now() });
+                return state.base;
+            }
+            /*
              * We are deliberately dwelling on a fallback when it is healthy,
              * is not the registry's nomination, and the dwell has not
              * expired. Leave it alone: switching back here is what turned a
@@ -238,7 +272,7 @@ export async function probeGpu(force = false) {
             }
             if (info && info.status === "ok") {
                 fails = 0;
-                set({ ok: true, info, checked: Date.now(), downUntil: 0 });
+                set({ ok: true, info, checked: Date.now(), downUntil: 0, reason: "" });
                 return true;
             }
         }
@@ -256,7 +290,9 @@ export async function probeGpu(force = false) {
         }
         fails += 1;
         if (fails < FAILS_TO_DOWN) {
-            set({ checked: Date.now() });
+            // Not believed yet, so do not change the verdict - but come back
+            // in seconds, not in RECHECK_MS. See RETRY_MS.
+            set({ checked: Date.now() - (RECHECK_MS - RETRY_MS) });
             return state.ok;
         }
 
@@ -279,7 +315,8 @@ export async function probeGpu(force = false) {
          * so, instead of moving the work somewhere they did not pick.
          */
         if (state.pin !== AUTO) {
-            set({ ok: false, checked: Date.now(), downUntil: Date.now() + DOWN_MS });
+            set({ ok: false, checked: Date.now(), downUntil: Date.now() + DOWN_MS,
+                  reason: "pin" });
             return false;
         }
 
@@ -294,12 +331,13 @@ export async function probeGpu(force = false) {
             if (info && info.status === "ok") {
                 fails = 0;
                 set({ base: alt, ok: true, info, checked: Date.now(), downUntil: 0,
-                      stickyUntil: Date.now() + STICKY_MS });
+                      stickyUntil: Date.now() + STICKY_MS, reason: "" });
                 return true;
             }
         }
         // Nothing answered anywhere.
-        set({ ok: false, checked: Date.now(), downUntil: Date.now() + DOWN_MS });
+        set({ ok: false, checked: Date.now(), downUntil: Date.now() + DOWN_MS,
+              reason: "all" });
         return false;
     })().finally(() => { probing = null; });
 
@@ -448,8 +486,38 @@ export function setGpuNode(host) {
     // Drop every cached verdict about the old machine, including the dwell,
     // then look the new one up immediately rather than at the next tick.
     set({ pin: next, ok: false, checked: 0, downUntil: 0, discovered: 0,
-          stickyUntil: 0, pinOffline: false });
+          stickyUntil: 0, pinOffline: false, reason: "" });
     return probeGpu(true);
+}
+
+/**
+ * Why the models are unreachable, in words the operator can act on.
+ *
+ * Every panel used to print the same sentence - "start it with
+ * start_everything.bat" - whatever had actually happened. That is right for
+ * exactly one case: nothing is serving and the operator is sitting at the
+ * machine. It is wrong and misleading when a machine has been PINNED from
+ * the menu and that one machine is unreachable, which is the common case now
+ * that three machines serve: the fix there is to pick another one, and a
+ * fresh Cloudflare hostname that this browser's resolver has not caught up
+ * with yet needs nothing but a few seconds. Telling someone to start a server
+ * that is already running sends them to the wrong machine entirely.
+ */
+export function offlineMessage() {
+    if (state.reason === "pin") {
+        const live = (state.nodes || []).filter((n) => n.online && n.host !== state.pin);
+        const heard = (state.nodes || []).find((n) => n.host === state.pin)?.online;
+        const why = heard
+            ? `${state.pin} is running but this browser cannot reach it right now`
+            : `${state.pin} is not reporting in`;
+        const what = live.length
+            ? ` Pick ${live.map((n) => n.host).join(" or ")} from the AI menu at the top,`
+              + " or choose Automatic."
+            : " Choose Automatic in the AI menu at the top to use whichever machine is up.";
+        return `${why}, and it is the machine you pinned.${what}`;
+    }
+    return "No machine is serving the models. Start the stack with"
+         + " start_everything.bat, or pick a machine from the AI menu at the top.";
 }
 
 export const AUTO_NODE = AUTO;

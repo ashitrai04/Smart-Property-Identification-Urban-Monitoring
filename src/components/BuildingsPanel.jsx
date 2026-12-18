@@ -6,7 +6,12 @@ import {
     heightsAvailable, lastHeightProbe, measureFeatures, summarise,
 } from "../lib/heights";
 import { sendToMap } from "../lib/mapHandoff";
-import { gpuOnlyFetch, probeGpu, useGpuStatus } from "../lib/modelApi";
+import {
+    gpuOnlyFetch,
+    offlineMessage,
+    probeGpu,
+    useGpuStatus,
+} from "../lib/modelApi";
 import { Button, Card, Pill, SectionHeader, Spinner } from "./ui";
 
 /*
@@ -375,7 +380,7 @@ export default function BuildingsPanel() {
             } catch (e) {
                 if (e.name === "AbortError") break;
                 const msg = e.message === "GPU_OFFLINE"
-                    ? "The GPU server is offline. Start it with start_everything.bat."
+                    ? offlineMessage()
                     : e.message;
                 setItems((prev) => prev.map((it, j) => (j === i ? { ...it, state: "error", err: msg } : it)));
             }

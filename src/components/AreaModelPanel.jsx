@@ -2,7 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import mapboxgl from "mapbox-gl";
 import { Download, Play, Ruler, Square } from "lucide-react";
 import { Button, Pill } from "./ui";
-import { beginGpuWork, gpuBase, gpuOnlyFetch, useGpuStatus } from "../lib/modelApi";
+import {
+    beginGpuWork,
+    gpuBase,
+    gpuOnlyFetch,
+    offlineMessage,
+    useGpuStatus,
+} from "../lib/modelApi";
 import {
     floorBin, heightEpochFor, heightFetch, heightsAvailable, lastHeightProbe,
     measureFeatures,
@@ -689,6 +695,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const settleRef = useRef(null);
     const sinceRef = useRef(0);
     const inFlightRef = useRef(false);    // a poll is out; do not start another
+    const lostRef = useRef(0);            // consecutive 404s for this job row
     const gpu = useGpuStatus();
 
     const hasAoi = Array.isArray(aoiFeatures) && aoiFeatures.length > 0;
@@ -1262,6 +1269,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         if (pollRef.current) clearInterval(pollRef.current);
         const mine = runRef.current;
         inFlightRef.current = false;
+        lostRef.current = 0;
         pollRef.current = setInterval(async () => {
             if (runRef.current !== mine) return;   // a newer run owns the layer
             /*
@@ -1310,6 +1318,31 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             heightOkRef.current = false;
                             setHeightNote(js.heights.why || NO_MATCHING_SURFACE);
                         }
+                    }
+                    lostRef.current = 0;
+                } else if (statRes.status === 404) {
+                    /*
+                     * The machine we are talking to has never heard of this
+                     * job. That means the address moved after the run began -
+                     * the run itself is very likely still going on the machine
+                     * that accepted it. Freezing the address while work is in
+                     * flight should stop this happening at all; this is here
+                     * so that if it ever does, the panel says so instead of
+                     * leaving the progress bar parked at whatever percent it
+                     * last saw, which reads as the run having quit.
+                     *
+                     * Three ticks, not one: a machine that restarts mid-job
+                     * requeues the row, and one 404 during that window is not
+                     * a lost run.
+                     */
+                    lostRef.current += 1;
+                    if (lostRef.current >= 3) {
+                        clearInterval(pollRef.current); pollRef.current = null;
+                        setErr("Lost track of this run: the machine now serving"
+                             + " has no record of it. It may still be running on"
+                             + " the machine that started it - pick that machine"
+                             + " from the AI menu at the top to follow it again.");
+                        return;
                     }
                 }
                 if (!liveRes.ok) return;
@@ -1533,7 +1566,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             poll(d.id);
         } catch (e) {
             setErr(e.message === "GPU_OFFLINE"
-                ? "The GPU server is offline. Start it with start_everything.bat."
+                ? offlineMessage()
                 : e.message);
         } finally {
             submitRef.current = false;
@@ -1574,7 +1607,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             }
         } catch (e) {
             setErr(e.message === "GPU_OFFLINE"
-                ? "The GPU server is offline. Start it with start_everything.bat."
+                ? offlineMessage()
                 : e.message);
         } finally {
             setSaving(false);

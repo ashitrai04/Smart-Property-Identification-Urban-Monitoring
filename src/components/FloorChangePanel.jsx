@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Building2, Download, Play, Upload as UploadIcon, X } from "lucide-react";
 import { Button, Card, Pill, SectionHeader, Spinner } from "./ui";
-import { gpuOnlyFetch, probeGpu, useGpuStatus } from "../lib/modelApi";
+import {
+    gpuOnlyFetch,
+    offlineMessage,
+    probeGpu,
+    useGpuStatus,
+} from "../lib/modelApi";
 import { computeTotalAreaKm2, parseAOIFile, unionGeometry } from "../utils/aoiUtils";
 import { logActivity } from "../lib/activityLog";
 
@@ -112,7 +117,7 @@ export default function FloorChangePanel() {
         } catch (e) {
             setBusy(false);
             setErr(e.message === "GPU_OFFLINE"
-                ? "The GPU server is offline. Start it with start_everything.bat."
+                ? offlineMessage()
                 : e.message);
         }
     };
