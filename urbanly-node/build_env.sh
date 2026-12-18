@@ -43,7 +43,17 @@ echo "== torch (cu126 - driver 580 runs CUDA 12.x wheels)"
 "$UV" pip install --python "$PY" torch==2.13.0+cu126 torchvision==0.28.0+cu126 \
       --index-url https://download.pytorch.org/whl/cu126 || exit 1
 echo "== locked requirements"
-"$UV" pip install --python "$PY" -r requirements.lock.txt || exit 1
+# The lock is a pip freeze off a Windows laptop, so a handful of entries are
+# wheels that only exist for win_amd64 and make the whole resolve fail on
+# Linux ("no wheels with a matching platform tag"). Drop exactly those and
+# say which, rather than editing the lock, which has to keep describing the
+# machine the results came from. triton-windows is the one that bites: on
+# Linux the same role is filled by triton, which torch pulls in itself.
+LOCK=.venv/requirements.lock.linux.txt
+WINONLY='^(triton-windows|pywin32|pywin32-ctypes|pywinpty|windows-curses|wmi|comtypes|winrt[-a-z0-9]*)=='
+grep -nEi "$WINONLY" requirements.lock.txt | sed 's/^/  dropping (Windows-only wheel): /'
+grep -vEi "$WINONLY" requirements.lock.txt > "$LOCK" || exit 1
+"$UV" pip install --python "$PY" -r "$LOCK" || exit 1
 echo "== ultralytics and CLIP (no deps: they would move numpy and pull a GUI opencv)"
 "$UV" pip install --python "$PY" --no-deps "ultralytics>=8.4,<8.5" ultralytics-thop \
       "clip @ git+https://github.com/ultralytics/CLIP.git@a13192f8cb767260d7dfd98c843b0716593169e7"
@@ -66,6 +76,11 @@ for mod, exp in want.items():
                                   "" if same else " (laptop: %s)" % exp))
 import cv2, torch
 print("  contrib opencv :", hasattr(cv2, "ximgproc"))
+try:
+    import triton
+    print("  triton         :", triton.__version__, "(laptop: triton-windows 3.9.0.post30)")
+except Exception:
+    print("  triton         : absent - torch.compile paths would fall back")
 print("  cuda available :", torch.cuda.is_available(), "|", torch.cuda.device_count(), "GPU(s)")
 print("\n%s" % ("environment matches the laptop" if not bad
                 else "%d package(s) DIFFER - results may not match" % bad))

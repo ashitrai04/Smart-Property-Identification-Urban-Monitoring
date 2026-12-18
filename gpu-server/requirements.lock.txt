@@ -1,12 +1,13 @@
 # Exactly what the main laptop runs, captured with pip freeze.
 #
 # gpu-server/requirements.txt states RANGES and some stale pins: it asks
-# for numpy 1.26.4, scipy 1.13.1, scikit-image 0.24.0 and OpenCV 4.10
-# while the laptop that produced every result so far actually runs numpy
-# 2.3.5, scipy 1.18.0, scikit-image 0.26.0 and OpenCV 4.13. Installing
-# from that file on a second machine therefore builds a DIFFERENT
-# numerical stack - and scipy's watershed, scikit-image's morphology and
-# OpenCV's resize all sit directly in the detection path, so the same
+# for numpy 1.26.4, scipy 1.13.1 and scikit-image 0.24.0 while the laptop
+# that produced every result so far actually runs numpy 2.3.5, scipy
+# 1.18.0 and scikit-image 0.26.0. (On OpenCV the version matches and the
+# BUILD does not - see below.) Installing from that file on a second
+# machine therefore builds a DIFFERENT numerical stack - and scipy's
+# watershed, scikit-image's morphology and OpenCV's resize all sit
+# directly in the detection path, so the same
 # imagery would come back with a different building count and nothing
 # would say why.
 #
@@ -30,6 +31,11 @@
 # torch and torchvision are deliberately absent: they come from the CUDA
 # wheel index, not PyPI. Install them first, at these versions:
 #   torch==2.13.0+cu126  torchvision==0.28.0+cu126
+#
+# This is a Windows freeze, so triton-windows is pinned below. On Linux
+# that wheel does not exist and the resolve fails on it; the equivalent
+# there is triton, which torch installs as its own dependency.
+# urbanly-node/build_env.sh drops the Windows-only lines and reports them.
 #   --index-url https://download.pytorch.org/whl/cu126
 affine==2.4.0
 aiohappyeyeballs==2.7.1
