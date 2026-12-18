@@ -23,6 +23,7 @@ decision: run local-server/run.py by hand when that check has passed.
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -60,13 +61,50 @@ EPOCHS = [
 ]
 
 
+def canonical_schema(proj):
+    """The model server's own CREATE TABLE text, read from db.py.
+
+    Not a second copy kept here: a catalogue built to a schema of this
+    file's own invention is a catalogue the server cannot use.
+    """
+    try:
+        src = open(os.path.join(proj, "gpu-server", "app", "db.py"),
+                   encoding="utf-8").read()
+    except OSError:
+        return None
+    m = re.search(r'SCHEMA = """(.*?)"""', src, re.S)
+    return m.group(1) if m else None
+
+
 def seed_catalog(proj, cogs_dir):
     db = os.path.join(proj, "gpu-server", "data", "catalog.sqlite")
     os.makedirs(os.path.dirname(db), exist_ok=True)
     spec = json.load(open(os.path.join(HERE, "node_imagery.json"), encoding="utf-8"))
     con = sqlite3.connect(db)
-    con.execute("CREATE TABLE IF NOT EXISTS imagery (%s)"
-                % ", ".join("%s TEXT" % c for c in IMAGERY_COLS))
+    schema = canonical_schema(proj)
+    if schema:
+        con.executescript(schema)
+    else:
+        print("   ! could not read db.py's schema - falling back to TEXT columns")
+        con.execute("CREATE TABLE IF NOT EXISTS imagery (%s)"
+                    % ", ".join("%s TEXT" % c for c in IMAGERY_COLS))
+
+    # Repair a catalogue made by the old version of this function, which
+    # declared every column TEXT and gave `imagery` no primary key. SQLite
+    # rejects a foreign key whose parent column is not uniquely indexed, so
+    # `jobs.imagery_id REFERENCES imagery(id)` raised "foreign key mismatch"
+    # on EVERY job insert - the server answered 500 to every run while
+    # serving its imagery list quite happily. Without the key, INSERT OR
+    # REPLACE also had nothing to replace, so each run of this script added
+    # another copy of every raster.
+    info = list(con.execute("PRAGMA table_info(imagery)"))
+    if schema and info and not any(r[1] == "id" and r[5] for r in info):
+        n = con.execute("SELECT COUNT(*) FROM imagery").fetchone()[0]
+        print("   rebuilding the imagery table (id was not a primary key, "
+              "%d row(s) discarded and re-registered below)" % n)
+        con.execute("DROP TABLE imagery")
+        con.executescript(schema)
+
     cols = {r[1] for r in con.execute("PRAGMA table_info(imagery)")}
     placed, missing = 0, []
     for row in spec:
@@ -79,6 +117,9 @@ def seed_catalog(proj, cogs_dir):
         rec["source_path"] = cog
         rec["status"] = "ready"
         rec["cog_bytes"] = os.path.getsize(cog)
+        # The real schema declares `created` NOT NULL. The old all-TEXT
+        # table declared nothing, so this was never needed and never set.
+        rec.setdefault("created", time.time())
         keys = [k for k in rec if k in cols]
         con.execute("INSERT OR REPLACE INTO imagery (%s) VALUES (%s)"
                     % (", ".join(keys), ", ".join("?" * len(keys))),
