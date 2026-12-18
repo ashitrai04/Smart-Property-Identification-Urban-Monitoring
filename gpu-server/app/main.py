@@ -503,8 +503,22 @@ def job_create(payload: dict = Body(...)):
 
 
 @app.get("/jobs")
-def job_list(imagery_id: str = Query(None)):
-    return db.list_jobs(imagery_id)
+def job_list(imagery_id: str = Query(None), status: str = Query(None),
+             limit: int = Query(0)):
+    """Jobs, newest first. `status` takes a comma-separated list.
+
+    The filter exists for the webapp's "what is still pending?" check. This
+    table holds every run ever made on the host - 648 of them on the main
+    laptop - and shipping all of it through a Cloudflare quick tunnel to find
+    the two queued rows took longer than the cancel it was there to offer.
+    """
+    rows = db.list_jobs(imagery_id)
+    if status:
+        want = {w.strip() for w in status.split(",") if w.strip()}
+        rows = [r for r in rows if r.get("status") in want]
+    if limit > 0:
+        rows = rows[:limit]
+    return rows
 
 
 @app.get("/jobs/{jid}")

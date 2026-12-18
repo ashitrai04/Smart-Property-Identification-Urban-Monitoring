@@ -4,8 +4,9 @@ import { motion } from "framer-motion";
 import { BarChart2, Box, Video, ChevronDown, Compass, Database, Globe, Layers, LayoutDashboard, Map as MapIcon, Moon, Mountain, Satellite, Shield, Sun, Upload } from "lucide-react";
 import { API_BASE } from "../utils/apiBase";
 import { Button, Pill } from "./ui";
+import GpuNodesMenu from "./GpuNodesMenu";
 import { useBreakpoint } from "../lib/useBreakpoint";
-import { probeGpu, useGpuStatus } from "../lib/modelApi";
+import { probeGpu } from "../lib/modelApi";
 import { BASE_MAPS, useBaseMap } from "../lib/mapPrefs";
 
 const BASEMAP_ICON = {
@@ -108,7 +109,6 @@ export default function CommandBar() {
     const tight = bp !== "wide";
     const tiny = bp === "narrow";
     const status = useBackendStatus();
-    const gpu = useGpuStatus();
     useEffect(() => {
         probeGpu(true);
         const iv = setInterval(() => probeGpu(true), 45_000);
@@ -183,13 +183,10 @@ export default function CommandBar() {
 
             <div className="flex-1" />
 
-            {/* Where the AI runs: GPU server, or the Hugging Face fallback */}
-            {!tiny && gpu.base && (
-                <Pill colour={gpu.ok ? "var(--ok)" : "var(--alert)"}>
-                    <span className={`live-dot ${gpu.ok ? "" : "warn"}`} />
-                    {!tight && (gpu.ok ? `AI · GPU${gpu.info?.gpu?.free_gb != null ? ` ${gpu.info.gpu.free_gb} GB free` : ""}` : "AI · HF fallback")}
-                </Pill>
-            )}
+            {/* Where the AI runs - and a way to choose, since more than one
+                machine serves and the registry's pick is not always the one
+                the operator wants. Also carries the queue and its cancel. */}
+            {!tiny && <GpuNodesMenu tight={tight} tiny={tiny} />}
 
             {/* District data backend reachability */}
             {!tiny && (

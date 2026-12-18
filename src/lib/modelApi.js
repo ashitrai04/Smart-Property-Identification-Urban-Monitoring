@@ -18,6 +18,38 @@ import { API_BASE } from "../utils/apiBase";
 export const HF_MODEL_BASE = "https://asashit-smart-property-segformer.hf.space";
 const ENV_GPU = (import.meta.env.VITE_GPU_API || "").replace(/\/+$/, "");
 
+/*
+ * Which machine the operator has chosen to run on.
+ *
+ * The registry nominates by priority (100 - VRAM), so the biggest card wins
+ * by itself. That is the right default and the wrong answer twice over: when
+ * somebody else's job already holds that card, and when the operator wants
+ * the run on the machine in front of them because that is where the imagery
+ * and the screen are.
+ *
+ * The pin is a HOST NAME, never a URL. Every address in the registry is a
+ * Cloudflare quick tunnel and changes on each restart, so a pinned URL would
+ * be stale by the next morning while a pinned name keeps resolving.
+ *
+ * AUTO means "let the registry decide", which is what the app did before this
+ * existed. A key that was never written falls back to VITE_HOME_NODE, so a
+ * deployment can open on its own machine without that machine's name being
+ * committed to a public repository.
+ */
+const PIN_KEY = "urbanly.gpu.node";
+const AUTO = "auto";
+const HOME_NODE = (import.meta.env.VITE_HOME_NODE || "").trim();
+
+function readPin() {
+    try {
+        const v = localStorage.getItem(PIN_KEY);
+        if (v === null) return HOME_NODE || AUTO;
+        return v || AUTO;
+    } catch {
+        return HOME_NODE || AUTO;      // private mode, or storage disabled
+    }
+}
+
 const RECHECK_MS = 30_000;   // re-probe a healthy server this often
 const DOWN_MS = 15_000;      // after a failure, skip the GPU server this long
 const DISCOVER_MS = 60_000;  // re-ask the backend for the current tunnel address
@@ -63,7 +95,8 @@ const FAILS_TO_DOWN = 2;
 const STICKY_MS = 180_000;
 
 let state = { base: ENV_GPU, ok: false, checked: 0, info: null, downUntil: 0,
-               discovered: 0, alts: [], preferred: ENV_GPU, stickyUntil: 0 };
+               discovered: 0, alts: [], preferred: ENV_GPU, stickyUntil: 0,
+               nodes: [], pin: readPin(), pinOffline: false };
 let fails = 0;
 
 /*
@@ -95,7 +128,7 @@ function discover(force = false) {
         .catch(() => null)
         .then((d) => {
             const url = d?.online && d?.url ? String(d.url).replace(/\/+$/, "") : "";
-            const base = url || ENV_GPU;
+            let base = url || ENV_GPU;
             /*
              * More than one machine can serve, and the backend hands us the
              * best one it knows is alive plus the rest in priority order.
@@ -109,20 +142,48 @@ function discover(force = false) {
                 .map((u) => String(u).replace(/\/+$/, ""))
                 .filter((u) => u && u !== base);
             /*
+             * The same answer also names every machine that has heartbeated,
+             * with its card size and priority. The bar needs that to say how
+             * many nodes are live and to let the operator pick one, so keep
+             * it rather than reducing it to a list of URLs.
+             */
+            const nodes = Object.entries(
+                d?.servers && typeof d.servers === "object" ? d.servers : {})
+                .map(([host, sv]) => ({
+                    host,
+                    url: String(sv?.url || "").replace(/\/+$/, ""),
+                    gpu_gb: typeof sv?.gpu_gb === "number" ? sv.gpu_gb : null,
+                    priority: typeof sv?.priority === "number" ? sv.priority : null,
+                    online: !!sv?.online,
+                    heartbeat: typeof sv?.heartbeat === "number" ? sv.heartbeat : null,
+                }))
+                .filter((n) => n.url)
+                .sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999));
+            /*
+             * A pinned machine overrides the nomination outright. If it is
+             * not heartbeating we do NOT quietly use another one - that is
+             * the behaviour the pin exists to stop - we keep the address we
+             * had and let the bar report that the choice is unreachable.
+             */
+            const pin = state.pin;
+            const picked = pin !== AUTO ? nodes.find((n) => n.host === pin) : null;
+            const pinOffline = pin !== AUTO && !(picked && picked.online);
+            if (picked && picked.online) base = picked.url;
+            /*
              * We are deliberately dwelling on a fallback when it is healthy,
              * is not the registry's nomination, and the dwell has not
              * expired. Leave it alone: switching back here is what turned a
              * single slow probe into a loop.
              */
-            const dwelling = state.ok && state.base && state.base !== base
+            const dwelling = pin === AUTO && state.ok && state.base && state.base !== base
                 && Date.now() < state.stickyUntil;
             if (dwelling) {
-                set({ alts, preferred: base, discovered: Date.now() });
+                set({ alts, nodes, pinOffline, preferred: base, discovered: Date.now() });
                 return state.base;
             }
             // A new address means a restarted server: forget the old health verdict.
-            if (base !== state.base) set({ base, alts, preferred: base, ok: false, checked: 0, downUntil: 0, discovered: Date.now() });
-            else set({ alts, preferred: base, discovered: Date.now() });
+            if (base !== state.base) set({ base, alts, nodes, pinOffline, preferred: base, ok: false, checked: 0, downUntil: 0, discovered: Date.now() });
+            else set({ alts, nodes, pinOffline, preferred: base, discovered: Date.now() });
             return base;
         })
         .finally(() => { clearTimeout(t); discovering = null; });
@@ -211,6 +272,17 @@ export async function probeGpu(force = false) {
          * machine is simply not reachable from this loop - recovery would
          * have to wait for the next rediscovery.
          */
+        /*
+         * Pinned means pinned. Walking the alternatives here is exactly the
+         * silent machine-change the pin is meant to prevent, so when the
+         * operator has chosen a host we stop at "it is not answering" and say
+         * so, instead of moving the work somewhere they did not pick.
+         */
+        if (state.pin !== AUTO) {
+            set({ ok: false, checked: Date.now(), downUntil: Date.now() + DOWN_MS });
+            return false;
+        }
+
         const tried = new Set();
         for (const alt of [state.preferred, ...state.alts, ...LOCAL_FALLBACKS]) {
             if (!alt || alt === base || tried.has(alt)) continue;
@@ -266,6 +338,20 @@ const STARTS_WORK = /^\/(area|jobs)(\?|$|\/)/;
 async function repinBeforeWork(path, init) {
     if (String(init?.method || "GET").toUpperCase() !== "POST") return;
     if (!STARTS_WORK.test(path)) return;
+    /*
+     * A cancel is addressed to a job id that exists on one machine only. It
+     * matches STARTS_WORK because it is a POST under /area, so without this
+     * the lookup below could move us to another host between listing the
+     * pending jobs and cancelling them - and the cancels would 404 there
+     * while the real jobs carried on running.
+     */
+    if (/\/cancel$/.test(path)) return;
+    /*
+     * An explicit choice outranks the registry's nomination. Re-pinning to
+     * the published address here would hand the job to the biggest card
+     * moments after the operator asked for a different machine.
+     */
+    if (state.pin !== AUTO) return;
     let published;
     try {
         published = await discover(true);
@@ -333,6 +419,73 @@ export function gpuBase() {
 /** The base URL currently serving models (for links / GPU-only features). */
 export function activeModelBase() {
     return state.ok ? state.base : HF_MODEL_BASE;
+}
+
+/* ── choosing a machine ─────────────────────────────────────────── */
+
+/** Every machine the registry has heard from, best priority first. */
+export function gpuNodes() {
+    return state.nodes;
+}
+
+/** The host name currently pinned, or "auto". */
+export function gpuPin() {
+    return state.pin;
+}
+
+/**
+ * Run on this machine from now on. Pass AUTO (or nothing) to hand the choice
+ * back to the registry. Persists, so it survives a reload - an operator who
+ * moved the work to their own laptop expects it to still be there tomorrow.
+ */
+export function setGpuNode(host) {
+    const next = host && host !== AUTO ? String(host) : AUTO;
+    try {
+        localStorage.setItem(PIN_KEY, next);
+    } catch {
+        /* private mode: the choice holds for this tab only */
+    }
+    // Drop every cached verdict about the old machine, including the dwell,
+    // then look the new one up immediately rather than at the next tick.
+    set({ pin: next, ok: false, checked: 0, downUntil: 0, discovered: 0,
+          stickyUntil: 0, pinOffline: false });
+    return probeGpu(true);
+}
+
+export const AUTO_NODE = AUTO;
+
+/* ── pending work ───────────────────────────────────────────────── */
+
+/** Jobs the serving machine has queued or running right now. */
+export async function pendingJobs() {
+    const r = await gpuOnlyFetch("/jobs?status=queued,running");
+    if (!r.ok) throw new Error("jobs listing failed: " + r.status);
+    const rows = await r.json();
+    return Array.isArray(rows) ? rows : [];
+}
+
+/**
+ * Cancel everything queued or running on the serving machine.
+ *
+ * For when a run was started from another browser or another person's
+ * session: the queue is server-side, so an area drawn here sits behind work
+ * nobody in this room can see. The runner checks the cancelled flag between
+ * windows, so a job already inside one finishes that window first - seconds,
+ * not minutes.
+ */
+export async function cancelPendingJobs() {
+    const jobs = await pendingJobs();
+    const out = [];
+    for (const j of jobs) {
+        try {
+            const r = await gpuOnlyFetch(`/area/${encodeURIComponent(j.id)}/cancel`,
+                                         { method: "POST" });
+            out.push({ id: j.id, task: j.task, ok: r.ok });
+        } catch {
+            out.push({ id: j.id, task: j.task, ok: false });
+        }
+    }
+    return out;
 }
 
 /** React hook: { base, ok, info } for the GPU server, live. */
