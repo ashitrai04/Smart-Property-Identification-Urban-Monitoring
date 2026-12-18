@@ -308,6 +308,7 @@ def _run_segmentation(job, img, out_dir, fusion=False):
                                      props, source_date=seg_date)
                         sink.add("buildings", geoms, props)
                         totals["buildings"] += len(geoms)
+                        _live_geoms(out_dir, geoms, src.crs, "buildings", done)
                     layers = {2: "roads", 3: "waterbodies", 4: "openareas"}
                 else:
                     layers = SEG_LAYERS
@@ -333,6 +334,8 @@ def _run_segmentation(job, img, out_dir, fusion=False):
                                                source_date=seg_date)
                         sink.add(name, geoms, props)
                         totals[name] += len(geoms)
+                        _live_geoms(out_dir, geoms, src.crs, name, done,
+                                    simplify_m=abs(T.a))
                 _progress(job["id"], done / n)
     return {"layers": sink.counts,
             "stats": {"features": totals, "grid": [W, H], "gsd": abs(T.a),
@@ -357,7 +360,7 @@ def _aoi_in_crs(aoi, crs):
     return s.iloc[0]
 
 
-def _emit_live(out_dir, geoms, raws, src_crs, window, props=None):
+def _emit_live(out_dir, geoms, raws, src_crs, window, props=None, live=None):
     """Append this window's buildings to the job's live feed.
 
     A line of JSON per building, appended and flushed as each window finishes,
@@ -368,15 +371,32 @@ def _emit_live(out_dir, geoms, raws, src_crs, window, props=None):
 
     Both outlines go out together - what the detector found and what the
     regularizer made of it - because those are the two stages worth watching.
+
+    `live` redirects the feed, and is how a building-change run shows its
+    work. That run delineates each epoch by calling this task, so each epoch
+    writes its own feed under its own directory - which no one reads, the map
+    following the change job. Pointed at the change job's feed instead, and
+    marked provisional, the same footprints become the preview of the epoch
+    being read. They are a preview and not a result because a change run's
+    result is the verdict, not either epoch's footprints: see livefeed.py.
     """
+    kind = (live or {}).get("kind", "final")
+    feed = (live or {}).get("dir") or out_dir
+    if kind == "preview":
+        import livefeed
+        livefeed.preview_from_geoms(
+            feed, geoms, src_crs, layer=(live or {}).get("layer", "buildings"),
+            window=window, group=(live or {}).get("group", "main"))
+        return
     try:
         gs = gpd.GeoSeries(list(geoms) + list(raws), crs=src_crs).to_crs(4326)
         half = len(geoms)
-        with open(out_dir / "live.jsonl", "a", encoding="utf-8") as fh:
+        with open(feed / "live.jsonl", "a", encoding="utf-8") as fh:
             for i in range(half):
                 reg_ll = [[round(x, 7), round(y, 7)] for x, y in gs.iloc[i].exterior.coords]
                 raw_ll = [[round(x, 7), round(y, 7)] for x, y in gs.iloc[half + i].exterior.coords]
-                rec = {"w": window, "reg": reg_ll, "raw": raw_ll,
+                rec = {"kind": "final", "layer": "buildings", "group": "main",
+                       "w": window, "reg": reg_ll, "raw": raw_ll,
                        "area_m2": round(geoms[i].area, 2)}
                 # Whatever the window worked out about this building travels
                 # with it. The saved GeoPackage is not fetched for a task that
@@ -864,7 +884,7 @@ def _measure_heights(geoms, crs, want=True, epoch=None):
 
 
 def _run_hisup(job, img, out_dir, *, params_override=None,
-               progress_span=None, collect=None, phase=None):
+               progress_span=None, collect=None, phase=None, live=None):
     """Delineate buildings over an area of a registered orthomosaic.
 
     The same four-resolution pipeline as /hisup/predict, but reading windows
@@ -1368,7 +1388,7 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                 sink.add("buildings", geoms, props)
                 if collect is not None:
                     collect.extend(geoms)
-                _emit_live(out_dir, geoms, raws, src.crs, done, props)
+                _emit_live(out_dir, geoms, raws, src.crs, done, props, live)
                 total += len(geoms)
             _prog(done / n)
 
@@ -1540,6 +1560,15 @@ def _run_roadnet(job, img, out_dir, version=None):
             prob = _on_gpu(job["id"], lambda: R.probability(rgb, version, gsd=gsd))
             prob = np.asarray(prob, np.float32)
             prob[~valid] = 0.0
+            # What this window saw, drawn while the rest of the area is read.
+            #
+            # A preview and not a result: the surface this task publishes is
+            # rebuilt at the end from the measured centreline network over the
+            # whole AOI, which no single window can anticipate. This is the
+            # raw mask at the operator's own threshold - useful to watch, and
+            # replaced the moment the real geometry exists.
+            _live_mask(out_dir, prob >= thr, T * Affine.translation(x, y),
+                       src.crs, "roads", done, aoi)
             # Feather the window edges so neighbouring windows blend instead of
             # meeting at a step that would survive thresholding as a notch.
             fy = np.minimum(np.arange(h), h - 1 - np.arange(h)).astype(np.float32)
@@ -1884,6 +1913,13 @@ def _run_pothole(job, img, out_dir):
             placed += _place_attrs(geoms, src.crs, survey_ctx, roads_ctx,
                                    props, source_date=ph_date)
             sink.add("road_damage", geoms, props)
+            # Only the defects that passed the road filter are drawn. The
+            # rejected ones are kept in the GeoPackage for audit, which is a
+            # different purpose from showing an operator where to send a
+            # crew, and a preview that drew both would be read as a count.
+            _live_geoms(out_dir, [g for g, pr in zip(geoms, props)
+                                  if pr.get("on_road")],
+                        src.crs, "road_damage", done)
             _progress(job["id"], done / n)
 
     return {"layers": sink.counts,
@@ -1913,6 +1949,35 @@ def _run_pothole(job, img, out_dir):
 # Pass vectorize: ["building", "road"] (or any class names) on the job to get a
 # GeoPackage as well; the raster is written either way.
 LANDCOVER_VECTOR = ()
+
+
+def _lc_preview_colours():
+    """The land-cover palette, as the server itself writes it."""
+    try:
+        import landcover as lc
+        return {c: lc.PALETTE_HEX[c][0] for c in lc.CLASSES}
+    except Exception:
+        return {}
+
+
+class _Lazy(dict):
+    """The palette is wanted inside a window loop and the module that holds it
+    is imported by the task, not at start-up - so it is read on first use and
+    kept."""
+
+    def __init__(self, load):
+        super().__init__()
+        self._load = load
+        self._done = False
+
+    def get(self, k, default=None):
+        if not self._done:
+            self._done = True
+            self.update(self._load() or {})
+        return dict.get(self, k, default)
+
+
+LC_PREVIEW_COLOURS = _Lazy(_lc_preview_colours)
 # Below this a polygon is a speck of class noise, not a feature. 20 m^2 is a
 # small shed at this resolution; dropping it keeps the GeoPackage usable
 # instead of carrying tens of thousands of single-blob artefacts.
@@ -2091,6 +2156,20 @@ def _run_landcover(job, img, out_dir):
             wgt = np.outer(np.clip(fy / edge, 0.02, 1.0), np.clip(fx / edge, 0.02, 1.0))
             wgt = wgt * v
 
+            # This window's own argmax, drawn while the rest of the area is
+            # classified.
+            #
+            # Provisional by construction: the published map is the argmax of
+            # probabilities accumulated across every window with feathered
+            # edges, taken once at the end, which is the whole reason this task
+            # is built the way it is. A per-window argmax shows seams that the
+            # finished raster does not have, and can disagree with it near a
+            # window boundary. It is a view of progress, replaced by the
+            # server's own tiles the moment the job is done.
+            _live_classes(out_dir, p.argmax(0).astype(np.uint8) * v,
+                          lc.CLASSES, LC_PREVIEW_COLOURS,
+                          T * Affine.translation(x, y), src.crs, done, aoi)
+
             sy, sx = y - by0, x - bx0
             acc[:, sy:sy + h, sx:sx + w] += (p * wgt).astype(np.float16)
             wsum[sy:sy + h, sx:sx + w] += wgt
@@ -2207,7 +2286,7 @@ WATERCHANGE_VECTOR = ("encroached", "receded", "gained")
 
 
 def _epoch_labels(path, crs, transform, W, H, cells, job, lc, weight_of, phase,
-                  gsd=None):
+                  gsd=None, live=None):
     """Land-cover labels for one epoch, on a grid that is NOT its own.
 
     The two epochs have different CRSs and resolutions, so each is warped
@@ -2259,6 +2338,17 @@ def _epoch_labels(path, crs, transform, W, H, cells, job, lc, weight_of, phase,
                 v = cv2.erode(valid.astype(np.uint8), np.ones((3, 3), np.uint8),
                               iterations=LANDCOVER_EDGE_PX).astype(bool)
             wgt = weight_of(h, w) * v
+            if live is not None:
+                # The subject class as this window sees it, for the epoch
+                # being read. Provisional for the same reason land cover's is -
+                # the comparison is made from two whole-area argmaxes - and
+                # grouped per epoch, so the later date's water replaces the
+                # earlier date's on the map instead of being drawn over it.
+                _live_classes(live["dir"], p.argmax(0).astype(np.uint8) * v,
+                              lc.CLASSES, LC_PREVIEW_COLOURS,
+                              transform * Affine.translation(x, y), crs, done,
+                              live.get("aoi"), group=live["group"],
+                              only=live.get("only"))
             acc[:, y:y + h, x:x + w] += (p * wgt).astype(np.float16)
             wsum[y:y + h, x:x + w] += wgt
             _progress(job["id"], phase(done / n))
@@ -2355,12 +2445,20 @@ def _run_waterchange(job, img, out_dir, kind="water"):
             edge = max(1.0, OVERLAP / 2.0)
             return np.outer(np.clip(fy / edge, 0.02, 1.0), np.clip(fx / edge, 0.02, 1.0))
 
+        # Which classes are worth drawing while the epochs are read: the
+        # subject of this comparison, and nothing else. Showing all nine would
+        # bury the one the operator is asking about.
+        subject = ("water",) if spec is None else tuple(spec["target"])
         lab_a = _epoch_labels(img["cog_path"], crs, T, W, H, cells, job, lc,
-                              weight_of, lambda f: 0.45 * f, gsd=target)
+                              weight_of, lambda f: 0.45 * f, gsd=target,
+                              live={"dir": out_dir, "group": "epoch_t1",
+                                    "aoi": aoi, "only": subject})
         if lab_a is None:
             return None
         lab_b = _epoch_labels(other["cog_path"], crs, T, W, H, cells, job, lc,
-                              weight_of, lambda f: 0.45 + 0.45 * f, gsd=target)
+                              weight_of, lambda f: 0.45 + 0.45 * f, gsd=target,
+                              live={"dir": out_dir, "group": "epoch_t2",
+                                    "aoi": aoi, "only": subject})
         if lab_b is None:
             return None
 
@@ -2690,6 +2788,109 @@ LABEL_TO_TYPE = {
 }
 
 
+def _live_geoms(out_dir, geoms, crs, layer, window, group="main",
+                simplify_m=0.0):
+    """Sketch finished geometry into the job's live feed.
+
+    Sent as a preview even where the window's polygons are the result and
+    will not change - segmentation's are. The panel reloads the saved layers
+    when the job finishes and draws those, so what is on the map at the end
+    is always the GeoPackage rather than whatever the feed happened to carry.
+    Treating these as results instead would make the drawn count depend on
+    the feed arriving intact, and a feed is allowed to fail: it is a view of
+    the job, never the job.
+    """
+    try:
+        import livefeed
+        livefeed.preview_from_geoms(out_dir, geoms, crs, layer=layer,
+                                    window=window, group=group,
+                                    simplify_m=simplify_m)
+    except Exception as e:
+        print(f"[live] geometry preview skipped: {e}", flush=True)
+
+
+def _live_mask(out_dir, mask, transform, crs, layer, window, aoi=None,
+               group="main"):
+    """Sketch one window's mask into the job's live feed.
+
+    Clipped to the drawn area first. A preview that spilled past the polygon
+    the operator drew would be read as the model answering about ground nobody
+    asked about - the finished result is cut to the AOI, and a preview that is
+    not cut disagrees with it for no reason anyone can see.
+    """
+    try:
+        m = np.asarray(mask)
+        if not m.any():
+            return
+        if aoi is not None:
+            h, w = m.shape
+            inside = geometry_mask([aoi], out_shape=(h, w), transform=transform,
+                                   invert=True, all_touched=True)
+            m = m & inside
+            if not m.any():
+                return
+        import livefeed
+        livefeed.preview_from_mask(out_dir, m, transform, crs, layer=layer,
+                                   window=window, group=group)
+    except Exception as e:
+        print(f"[live] window preview skipped: {e}", flush=True)
+
+
+# A class preview is a sketch of a sketch: eight classes at once, every
+# window, so it is drawn much coarser than a single-layer mask. The final
+# raster is the answer; this is only so the operator can see the area filling
+# in and tell a working run from a stuck one.
+LIVE_CLASS_SCALE = 8
+LIVE_CLASS_MIN_PX = 16
+LIVE_CLASS_MAX = 40
+
+
+def _live_classes(out_dir, lab, classes, colours, transform, crs, window,
+                  aoi=None, group="main", only=None):
+    """Sketch one window's class map, one layer per class.
+
+    `colours` travels with the records because land cover's palette is the
+    server's own - the same table the class raster is written with. A colour
+    chosen in the browser instead would be a second copy of that palette, free
+    to drift, and the preview would then disagree with the finished tiles it
+    is replaced by.
+    """
+    try:
+        m0 = np.asarray(lab)
+        inside = None
+        if aoi is not None:
+            h, w = m0.shape
+            inside = geometry_mask([aoi], out_shape=(h, w), transform=transform,
+                                   invert=True, all_touched=True)
+        import livefeed
+        for i, name in enumerate(classes):
+            if i == 0 or (only is not None and name not in only):
+                continue
+            m = (m0 == i)
+            if inside is not None:
+                m = m & inside
+            if not m.any():
+                continue
+            livefeed.preview_from_mask(
+                out_dir, m, transform, crs, layer=name, window=window,
+                group=group, props={"colour": colours.get(name)},
+                scale=LIVE_CLASS_SCALE, min_px=LIVE_CLASS_MIN_PX,
+                max_shapes=LIVE_CLASS_MAX)
+    except Exception as e:
+        print(f"[live] class preview skipped: {e}", flush=True)
+
+
+def _live_epoch(out_dir, group):
+    """Point one epoch's delineation at the change job's own live feed.
+
+    `group` is what tells the map that these footprints replace the previous
+    epoch's rather than piling on top of them: the second date's buildings are
+    not more buildings, they are the same ground read again.
+    """
+    return {"dir": out_dir, "kind": "preview", "group": group,
+            "layer": group}
+
+
 def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
     """Delineate both epochs the way the map does, then difference them."""
     import geopandas as gpd
@@ -2715,14 +2916,16 @@ def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
     _phase(job["id"], "finding the buildings on the earlier date")
     r1 = _run_hisup(job, t1, d1, params_override=dict(base),
                     progress_span=(0.05, 0.48), collect=geoms_a,
-                    phase="earlier date (%s)" % (_epoch_year(t1) or t1["name"]))
+                    phase="earlier date (%s)" % (_epoch_year(t1) or t1["name"]),
+                    live=_live_epoch(out_dir, "epoch_t1"))
     if r1 is None:
         return None
     print("[bldgchange] delineating T2 (%s)" % t2["name"], flush=True)
     _phase(job["id"], "finding the buildings on the later date")
     r2 = _run_hisup(job, t2, d2, params_override=dict(base),
                     progress_span=(0.48, 0.90), collect=geoms_b,
-                    phase="later date (%s)" % (_epoch_year(t2) or t2["name"]))
+                    phase="later date (%s)" % (_epoch_year(t2) or t2["name"]),
+                    live=_live_epoch(out_dir, "epoch_t2"))
     if r2 is None:
         return None
 
@@ -2765,7 +2968,8 @@ def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
         _phase(job["id"], "second look at the earlier date")
         if _run_hisup(job, t1, rt1, params_override=rc,
                       progress_span=(0.90, 0.95), collect=pa,
-                      phase="second look at the earlier date") is None:
+                      phase="second look at the earlier date",
+                      live=_live_epoch(out_dir, "recall_t1")) is None:
             return None
         if crs_a is not None and crs_b is not None and crs_a != crs_b:
             pa = [_shp_transform(tf, g) for g in pa]
@@ -2781,7 +2985,8 @@ def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
         _phase(job["id"], "second look at the later date")
         if _run_hisup(job, t2, rt2, params_override=rc,
                       progress_span=(0.95, 0.97), collect=pb,
-                      phase="second look at the later date") is None:
+                      phase="second look at the later date",
+                      live=_live_epoch(out_dir, "recall_t2")) is None:
             return None
         present_b = pb
         print("[bldgchange] recall T2 found %d" % len(pb), flush=True)
@@ -3180,6 +3385,22 @@ def run_job(job):
         # dead weight. Free it before this task loads, or a 6 GB card runs out
         # the first time someone picks a second model.
         free_vram(keep=_KEEPS.get(job["task"], ()))
+        # A TASK ADDED HERE SHOULD SHOW ITS WORK.
+        #
+        # Every task below streams what it has found into the job's live feed
+        # as it goes, so the map fills in while the bar moves instead of
+        # staying empty until the run ends. For a new task that is one call
+        # per window, from inside its own loop:
+        #
+        #     _live_mask(out_dir, mask, window_transform, crs, "roads", i, aoi)
+        #     _live_classes(out_dir, labels, CLASSES, colours, tf, crs, i, aoi)
+        #     livefeed.preview_from_geoms(out_dir, geoms, crs, layer=..., window=i)
+        #
+        # Everything streamed is a preview, and that is deliberate: the
+        # panel reloads the saved layers when a job finishes, so the map ends
+        # up showing the GeoPackage rather than the feed. The one exception
+        # is building delineation, whose windows ARE the result and have been
+        # drawn that way since it was written. livefeed.py has the reasoning.
         if job["task"] in ("segment", "fusion"):
             res = _run_segmentation(job, img, out_dir, fusion=job["task"] == "fusion")
         elif job["task"] == "hisup":
@@ -3496,6 +3717,23 @@ def _run_floorchange(job, img, out_dir):
                                         "features": {}, "classes": {},
                                         "note": "no surveyed 2017 buildings in that area"}}
     db.update_job(job["id"], stats={"model": "floorchange", "surveyed": int(len(gdf))})
+
+    # The buildings about to be assessed, drawn now rather than at the end.
+    #
+    # This task reads no imagery and has no window loop: it hands every
+    # footprint in the area to the height server in one request and waits,
+    # which on a few hundred buildings is the bulk of the run. Until now that
+    # wait showed a moving bar over an empty map. These are the surveyed
+    # footprints as recorded - not a detection and not a verdict, so they go
+    # out as a preview and are replaced by the classified polygons the moment
+    # the job finishes.
+    try:
+        import livefeed
+        livefeed.preview_from_geoms(out_dir, list(gdf.geometry), gdf.crs,
+                                    layer="buildings", window=1,
+                                    max_shapes=1500)
+    except Exception as e:
+        print(f"[floorchange] live preview skipped: {e}", flush=True)
 
     industrial = municipal = None
     if os.path.exists(ctx_path):
@@ -3862,6 +4100,7 @@ def _run_openplot(job, img, out_dir):
                 if len(scores) == 0:
                     continue
                 sx, sy = w_ / OP.TILE, h_ / OP.TILE
+                first = len(geoms)
                 for s_, m_ in zip(scores.tolist(), (masks > OP.MASK_THR).cpu().numpy()):
                     mm = m_.astype(np.uint8)
                     if not mm.any():
@@ -3885,6 +4124,19 @@ def _run_openplot(job, img, out_dir):
                                       # feature the platform reports.
                                       "confidence": round(float(s_), 4),
                                       "area_m2": round(poly.area, 1)})
+                # This tile's plots, while the next tiles are read.
+                #
+                # Provisional: tiles overlap by 128 px so that a plot on a
+                # seam survives, which means the same plot is found twice and
+                # one copy is dropped afterwards - and every boundary here is
+                # a 19.5 cm staircase off the segmenter, squared up only at
+                # the end. What is drawn now is therefore more plots, and
+                # rougher ones, than the result will contain.
+                if len(geoms) > first:
+                    import livefeed
+                    livefeed.preview_from_geoms(
+                        out_dir, geoms[first:], src.crs, layer="openareas",
+                        window=n + 1, simplify_m=work)
 
     # Plots found twice on overlapping tiles are one plot.
     keep_g, keep_p = [], []

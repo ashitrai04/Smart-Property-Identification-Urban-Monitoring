@@ -48,6 +48,35 @@ const CENTRE = "area-model-centreline";
 // the server from the same palette the legend is built from.
 const LC_SRC = "area-landcover-src";
 const LC_LAYER = "area-landcover-raster";
+/*
+ * The preview layer: what a run has found so far, while it is still running.
+ *
+ * Building delineation has always filled the map window by window, because
+ * each of its windows produces finished footprints. Nothing else does. Road
+ * extraction and land cover accumulate class probabilities over the whole
+ * area and take one argmax at the end, exactly so that no seam appears where
+ * two windows meet; open plot finds the same plot on two overlapping tiles
+ * and keeps one; a change run cannot judge anything until both dates have
+ * been read. For those the server now streams a provisional sketch of each
+ * window, and it lands here.
+ *
+ * Its own source, and never `featsRef`. A preview is drawn and nothing else:
+ * it is not counted, not measured, not exported, and it is removed the moment
+ * the real result arrives. Keeping it in a separate collection is what makes
+ * that guarantee structural rather than a rule someone has to remember - the
+ * count, the statistics and the download read `featsRef`, which a preview
+ * never enters.
+ */
+const PREV_SRC = "area-model-preview-src";
+const PREV_FILL = "area-model-preview-fill";
+const PREV_LINE = "area-model-preview-line";
+// For a preview whose layer is not in the palette - an epoch of a change run,
+// say, where the footprints are neither a class nor a verdict yet.
+const PREVIEW_COLOUR = "#E2E8F0";
+// A ceiling, so a long run over broken ground cannot grow the preview without
+// limit. The oldest sketches go first; they are the ones furthest from where
+// the job is working now.
+const MAX_PREVIEW = 20000;
 // How strongly a class raster is drawn over the imagery. A class map IS the
 // answer rather than an annotation on top of one, so it starts strong - but
 // at 0.8 the ground underneath disappears, and the first thing anyone asks of
@@ -671,6 +700,15 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const measuringRef = useRef(0);                   // batches still in flight
 
     const featsRef = useRef([]);          // every feature drawn so far
+    // Provisional sketches from the running job. Deliberately apart from
+    // `featsRef`: see PREV_SRC above.
+    const prevRef = useRef([]);
+    // Which batch of previews is on screen. A change run reads the earlier
+    // date, then the later one, then takes a second look at the earlier - the
+    // same ground three times. Without this the three would pile up and the
+    // map would show every building three times over, which is exactly the
+    // misreading a preview must not create.
+    const prevGroupRef = useRef(null);
     const pollRef = useRef(null);
     const submitRef = useRef(false);   // true between click and job id
 
@@ -843,6 +881,18 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         }
     }, [map, opacity, hasLayers]);
 
+    // The preview follows the same slider, kept below the result so the two
+    // never read as one layer. Its own effect because it exists at times the
+    // result layers do not - which is the whole point of it.
+    useEffect(() => {
+        if (!map || !hasLayer(map, PREV_FILL)) return;
+        map.setPaintProperty(PREV_FILL, "fill-opacity", opacity * 0.45);
+        if (hasLayer(map, PREV_LINE)) {
+            map.setPaintProperty(PREV_LINE, "line-opacity",
+                                 Math.min(1, opacity * 0.6 + 0.25));
+        }
+    }, [map, opacity]);
+
     // Switching between "a colour per building" and "colour by storeys" repaints
     // the existing layer rather than rebuilding it, so the map does not flicker.
     useEffect(() => {
@@ -914,9 +964,60 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         };
     }, [map, heights, job]);
 
-    const clearLayer = useCallback(() => {
+    /*
+     * Draw the provisional sketches.
+     *
+     * Added as their own source and layers, below the result layers - which
+     * are created later, when the result exists - so a finished polygon is
+     * never hidden under the sketch it replaces.
+     *
+     * Dashed and faint on purpose. The operator has to be able to tell at a
+     * glance that this is the model still working and not its answer: a
+     * provisional outline drawn like a finished one is worse than drawing
+     * nothing, because it invites someone to read a number off it.
+     */
+    const pushPreview = useCallback(() => {
         if (!map) return;
-        for (const id of [LABEL, CENTRE, FILL, LINE]) { try { hasLayer(map, id) && map.removeLayer(id); } catch { /* gone */ } }
+        const data = { type: "FeatureCollection", features: prevRef.current };
+        const src = getSourceSafe(map, PREV_SRC);
+        if (src) { src.setData(data); return; }
+        map.addSource(PREV_SRC, { type: "geojson", data });
+        map.addLayer({
+            id: PREV_FILL, type: "fill", source: PREV_SRC,
+            filter: ["!=", ["geometry-type"], "LineString"],
+            paint: {
+                "fill-color": ["get", "colour"],
+                "fill-opacity": opacity * 0.45,
+            },
+        });
+        map.addLayer({
+            id: PREV_LINE, type: "line", source: PREV_SRC,
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+                "line-color": ["get", "colour"],
+                "line-width": 1.1,
+                "line-dasharray": [2, 2],
+                "line-opacity": Math.min(1, opacity * 0.6 + 0.25),
+            },
+        });
+    }, [map, opacity]);
+
+    const clearPreview = useCallback(() => {
+        prevRef.current = [];
+        prevGroupRef.current = null;
+        if (!map) return;
+        for (const id of [PREV_LINE, PREV_FILL]) {
+            try { hasLayer(map, id) && map.removeLayer(id); } catch { /* gone */ }
+        }
+        try { hasSource(map, PREV_SRC) && map.removeSource(PREV_SRC); } catch { /* gone */ }
+    }, [map]);
+
+    const clearLayer = useCallback(() => {
+        prevRef.current = [];
+        prevGroupRef.current = null;
+        if (!map) return;
+        for (const id of [LABEL, CENTRE, FILL, LINE, PREV_LINE, PREV_FILL]) { try { hasLayer(map, id) && map.removeLayer(id); } catch { /* gone */ } }
+        try { hasSource(map, PREV_SRC) && map.removeSource(PREV_SRC); } catch { /* gone */ }
         try { hasSource(map, SRC) && map.removeSource(SRC); } catch { /* gone */ }
         try { hasLayer(map, LC_LAYER) && map.removeLayer(LC_LAYER); } catch { /* gone */ }
         try { hasSource(map, LC_SRC) && map.removeSource(LC_SRC); } catch { /* gone */ }
@@ -1351,7 +1452,48 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
 
                 if (d.items?.length) {
                     const added = [];
+                    let sketched = false;
                     for (const it of d.items) {
+                        /*
+                         * A provisional sketch of a window, not a result.
+                         *
+                         * It goes to its own collection and stops here: no
+                         * count, no height measurement, no export. The only
+                         * thing it does is appear on the map, which is the
+                         * one thing it is for.
+                         */
+                        if (it.kind === "preview") {
+                            if (!it.geom) continue;
+                            const g = it.group || "main";
+                            if (prevGroupRef.current !== g) {
+                                // A new batch supersedes the last one - the
+                                // later date of a change run is the same
+                                // ground read again, not more ground.
+                                prevGroupRef.current = g;
+                                prevRef.current = [];
+                            }
+                            prevRef.current.push({
+                                type: "Feature",
+                                geometry: it.geom,
+                                properties: {
+                                    // The server's own colour wins: for a
+                                    // class preview that is the very table
+                                    // the finished raster is written with, so
+                                    // the sketch and the tiles that replace
+                                    // it cannot disagree.
+                                    colour: it.colour
+                                        || LAYER_COLOURS[it.layer]
+                                        || PREVIEW_COLOUR,
+                                    preview: true,
+                                },
+                            });
+                            if (prevRef.current.length > MAX_PREVIEW) {
+                                prevRef.current.splice(
+                                    0, prevRef.current.length - MAX_PREVIEW);
+                            }
+                            sketched = true;
+                            continue;
+                        }
                         const f = {
                             type: "Feature",
                             geometry: ring(it.raw),       // as detected; settles to `reg`
@@ -1369,15 +1511,23 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                         featsRef.current.push(f);
                         added.push(f);
                     }
-                    setCount(featsRef.current.length);
-                    push();
-                    // Deliberately not awaited: the DSM laptop measures this
-                    // window while the GPU detects the next one.
-                    measureBatch(added);
+                    if (sketched) pushPreview();
+                    if (added.length) {
+                        setCount(featsRef.current.length);
+                        push();
+                        // Deliberately not awaited: the DSM laptop measures
+                        // this window while the GPU detects the next one.
+                        measureBatch(added);
+                    }
                 }
 
                 if (["done", "failed", "cancelled"].includes(d.status)) {
                     clearInterval(pollRef.current); pollRef.current = null;
+                    // A run that stopped produced no result for its sketches
+                    // to stand in for. Whatever it did finish - a delineation
+                    // cancelled halfway has real footprints - is in
+                    // `featsRef` and stays.
+                    if (d.status !== "done") clearPreview();
                     if (d.status === "done") {
                         /*
                          * What this job actually wrote, as the job itself
@@ -1412,6 +1562,16 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                         // Nothing streamed means this task writes its result at
                         // the end rather than per window. Fetch it.
                         else if (!featsRef.current.length) await loadResult(id);
+                        /*
+                         * The sketches have done their job: the real result
+                         * is on the map behind them.
+                         *
+                         * Cleared here and not a line earlier. Removing them
+                         * before the result is drawn leaves one frame of
+                         * empty map, which on a long run reads as the whole
+                         * thing having come to nothing.
+                         */
+                        clearPreview();
                         // Only now. Flipping `done` before the result is in
                         // renders one frame of "Finished, but nothing was
                         // found in that area" over a run that found plenty -
@@ -1424,7 +1584,8 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             } catch { /* transient; the next tick retries */ }
             finally { inFlightRef.current = false; }
         }, 1200);
-    }, [push, measureBatch, loadResult, showLandcover, showChangeVectors]);
+    }, [push, pushPreview, clearPreview, measureBatch, loadResult,
+        showLandcover, showChangeVectors]);
 
     /*
      * Let the guided tour operate this panel.
