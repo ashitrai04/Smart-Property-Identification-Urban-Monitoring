@@ -28,6 +28,7 @@ import rasterio
 import shapely
 import shapely.ops
 from fastapi import FastAPI, HTTPException, Query, Request
+from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from rasterio.warp import transform_bounds
@@ -785,9 +786,42 @@ def job_get(jid: str):
 EMPTY = {"type": "FeatureCollection", "features": []}
 
 
+def _knows_layer(jid, layer):
+    job = next((j for j in refresh()["jobs"] if j["id"] == jid), None)
+    return bool(job and layer in job["_sources"])
+
+
 @app.get("/results/{jid}/{layer}.geojson")
-def result_layer(jid: str, layer: str, bbox: str = Query(None), limit: int = Query(20000),
-                 zoom: float = Query(None), on_road: int = Query(None)):
+async def result_layer_route(request: Request, jid: str, layer: str,
+                             bbox: str = Query(None), limit: int = Query(20000),
+                             zoom: float = Query(None), on_road: int = Query(None)):
+    """A saved layer from this server's store, or the model server's own.
+
+    The raster half of this was fixed above; the vector half was not, and it
+    failed worse, because it returned an EMPTY collection with a 200 instead
+    of a 404. A building change run would finish, the legend would proxy
+    through and show real areas for every class, and the map would draw
+    nothing at all - the polygons existed on the model server, and the only
+    route the browser could reach answered "there are none" with a success
+    code. Nothing in the UI could tell that apart from a run that genuinely
+    found nothing.
+
+    The jobs this server knows are synthesised by scanning GEO_SERVE, so a
+    live model job is never among them. When it is not, the answer belongs
+    to the model server.
+
+    Async only to be able to await the proxy: the local read is pyogrio and
+    blocks, so it goes to the threadpool it would have run in anyway had
+    this stayed a sync route.
+    """
+    if not await run_in_threadpool(_knows_layer, jid, layer):
+        return await _proxy(request, request.url.path)
+    return await run_in_threadpool(_result_layer_local, jid, layer,
+                                   bbox, limit, zoom, on_road)
+
+
+def _result_layer_local(jid: str, layer: str, bbox: str = None, limit: int = 20000,
+                        zoom: float = None, on_road: int = None):
     job = next((j for j in refresh()["jobs"] if j["id"] == jid), None)
     if not job or layer not in job["_sources"]:
         return JSONResponse(EMPTY)
