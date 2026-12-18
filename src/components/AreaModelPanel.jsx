@@ -78,6 +78,31 @@ const LABEL_MINZOOM = 16.5;
  * drawn here reads the same as the layers already on the map. A second palette
  * for the same four classes would be worse than an imperfect shared one.
  */
+/*
+ * A server's refusal, in words.
+ *
+ * `r.json()` on a 500 whose body is the plain text "Internal Server Error"
+ * throws `Unexpected token 'I'`, and that is what the operator used to be
+ * shown: a parser complaining, rather than the fact that a machine rejected
+ * the job and which machine it was. Read the body once, as text, and treat
+ * JSON as the lucky case.
+ */
+async function serverRefusal(r, what) {
+    let body = "";
+    try { body = (await r.text()).trim(); } catch { /* nothing readable */ }
+    let detail = "";
+    try { detail = JSON.parse(body)?.detail || ""; } catch { /* not JSON */ }
+    // A short plain-text body is worth showing; an HTML error page is not.
+    if (!detail && body && body.length <= 200 && !body.startsWith("<")) detail = body;
+    const tail = detail ? ` - ${detail}` : "";
+    if (r.status >= 500) {
+        return `The machine running the models could not ${what} `
+             + `(HTTP ${r.status}${tail}). Pick a different machine from the AI `
+             + `menu at the top, or check that machine's log.`;
+    }
+    return `Could not ${what} (HTTP ${r.status}${tail}).`;
+}
+
 const LAYER_COLOURS = {
     /*
      * Taken from the shared palette so a result drawn here matches the layer
@@ -1501,8 +1526,9 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                         : {}),
                 }),
             });
+            // Checked BEFORE parsing: an error body is not always JSON.
+            if (!r.ok) throw new Error(await serverRefusal(r, "start the run"));
             const d = await r.json();
-            if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
             setJob({ id: d.id, status: "queued", percent: 0 });
             poll(d.id);
         } catch (e) {
@@ -1538,8 +1564,8 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             // heightFetch, not gpuOnlyFetch: a height failure must not mark
             // the model server offline for every other call.
             const r = await heightFetch(`/height/area/${job.id}`, { method: "POST" });
+            if (!r.ok) throw new Error(await serverRefusal(r, "measure the result"));
             const d = await r.json();
-            if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
             const st = d.height_status || {};
             if (st.saved_to) {
                 setHeightNote("Saved into the result file.");
