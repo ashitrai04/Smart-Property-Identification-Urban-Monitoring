@@ -32,7 +32,12 @@
 export const LAYER_COLOUR = {
     // --- geometry extracted from imagery -------------------------------
     buildings: "#FF4FD8",          // magenta - reads on grey and red roofs alike
-    roads: "#E2E8F0",              // pale slate - the carriageway surface
+    // Cyan, not the pale slate this was. Pale slate over satellite reads
+    // as a cream wash rather than as a drawn surface, and next to the
+    // yellow centrelines the pair read as one yellow smear. Cyan is the
+    // colour roads carried before the palette was unified, and it is far
+    // enough from the waterbodies sky below to stay distinct at 35 %.
+    roads: "#22D3EE",              // cyan - the carriageway surface
     road_centrelines: "#FDE047",   // yellow - the measured spine of the surface
     waterbodies: "#38BDF8",        // sky - the canonical "this is water" colour
     openareas: "#A3E635",          // lime - vacant and undeveloped land

@@ -320,7 +320,16 @@ def extract_epoch_buildings(
             masks = state["masks"]
             scores = state["scores"].detach().cpu().numpy()
             # Keep reasonable individual houses ahead of giant courtyard/block masks of similar score
-            areas_est = [int(masks[i, 0].sum().item()) for i in range(len(scores))]
+            #
+            # One reduction and one transfer, not one of each per mask.
+            # `.item()` synchronises the device, so the old line stalled the
+            # GPU once for every mask SAM returned - and SAM returns tens to
+            # hundreds per tile, with 16 tiles in a window and three passes in
+            # a change run. The arithmetic is the same: the same elements of
+            # the same tensor are summed, so the counts are the integers the
+            # per-mask version produced.
+            areas_est = [int(a) for a in
+                         masks[:, 0].flatten(1).sum(1).detach().cpu().tolist()]
             order = sorted(
                 range(len(scores)),
                 key=lambda i: (areas_est[i] > 4500, -float(scores[i])),
