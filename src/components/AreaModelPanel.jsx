@@ -699,7 +699,21 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         // /area/imagery, and the job still runs with the server's own choice.
         gpuOnlyFetch("/area/imagery")
             .then((r) => (r.ok ? r.json() : null))
-            .then((d) => { if (!gone && d?.imagery?.length) setImagery(d.imagery); })
+            .then((d) => {
+                if (gone || !d?.imagery?.length) return;
+                // One row per id, first wins. A catalogue is keyed by id, so
+                // a repeated id is a fault on the serving machine - but the
+                // operator should not be reading "Ongole drone survey" three
+                // times while someone works that out, and picking the second
+                // copy must not mean something different from the first.
+                const seen = new Set();
+                setImagery(d.imagery.filter((im) => {
+                    const k = im?.id;
+                    if (!k || seen.has(k)) return false;
+                    seen.add(k);
+                    return true;
+                }));
+            })
             .catch(() => { /* leave the Auto entry alone */ });
         return () => { gone = true; };
     }, [gpu.ok]);
