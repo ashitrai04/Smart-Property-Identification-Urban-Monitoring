@@ -159,7 +159,31 @@ def fetch_ranged(base_url, token, rel, dest, want, parts, tries=6):
         return [i for i, (lo, hi) in enumerate(spans)
                 if part_have(i) < hi - lo + 1]
 
+    def drop_overlong():
+        """Throw away any part that holds more bytes than its range.
+
+        A part can only be too long one way: curl was asked to retry, broke
+        mid-stream, started the same range again and appended it to the file
+        it had already written into. The result is a valid prefix followed by
+        a second copy that begins partway through - so it cannot be trimmed
+        back, only refetched. This is what left a 323 MB checkpoint 1.9 MB
+        long on a node, with every byte count elsewhere matching, and the
+        join simply reported the wrong size and kept going.
+        """
+        bad = []
+        for i, (lo, hi) in enumerate(spans):
+            if part_have(i) > hi - lo + 1:
+                bad.append(i)
+                try:
+                    os.remove(part_path(i))
+                except OSError:
+                    pass
+        if bad:
+            print("      part(s) %s came back too long - refetching them"
+                  % ", ".join(str(i) for i in bad))
+
     for attempt in range(1, tries + 1):
+        drop_overlong()
         running, handles = [], []
         for i in short():
             lo, hi = spans[i]
@@ -171,7 +195,12 @@ def fetch_ranged(base_url, token, rel, dest, want, parts, tries=6):
                  "-H", "x-urbanly-token: " + token,
                  "-r", "%d-%d" % (lo + have, hi),
                  "--connect-timeout", "30", "--max-time", "0",
-                 "--retry", "3", "--retry-delay", "5", url],
+                 # Deliberately NO --retry. curl's own retry restarts the
+                 # range from its first byte, and this writes into an append
+                 # handle, so a mid-stream break duplicated whatever had
+                 # already landed. The loop around this call resumes from the
+                 # part's real length, which is the correct offset.
+                 url],
                 stdout=fh, stderr=subprocess.PIPE)))
         if not running:
             break
@@ -197,6 +226,7 @@ def fetch_ranged(base_url, token, rel, dest, want, parts, tries=6):
         if got <= 0 and attempt >= 3:
             return False, sum(part_have(i) for i in range(parts))
         time.sleep(min(5 * attempt, 30))
+    drop_overlong()
     if short():
         return False, sum(part_have(i) for i in range(parts))
 
@@ -236,9 +266,20 @@ def fetch(base_url, token, rel, dest, want, tries=6):
         if have == want:
             return True, have
         if have > want:
-            print("      ! %s is larger here (%s) than the manifest says (%s)"
-                  " - left alone" % (rel, human(have), human(want)))
-            return False, have
+            # Longer than the source: either a duplicated resume or a file
+            # the laptop has since rewritten smaller. A node is a mirror, so
+            # both answers are the same - start it again. Leaving it alone
+            # was worse: the size could never match, so every later run
+            # reported the same one outstanding file forever.
+            print("      %s is longer here (%s) than the laptop's (%s)"
+                  " - fetching it again from scratch"
+                  % (rel, human(have), human(want)))
+            try:
+                os.remove(dest)
+            except OSError as e:
+                print("      ! could not remove it: %s" % e)
+                return False, have
+            have = 0
         cmd = ["curl", "-sS", "--fail", "-C", "-",
                "-H", "x-urbanly-token: " + token,
                "--connect-timeout", "30", "--max-time", "0",
