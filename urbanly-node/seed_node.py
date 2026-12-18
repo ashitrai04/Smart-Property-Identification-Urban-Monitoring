@@ -142,9 +142,15 @@ def start(proj, base, gpu):
             ("height", os.path.join(proj, "height-server"),
              [py, "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0",
               "--port", "8900"], 8900),
+            # NOT `app.main:app`. That puts gpu-server/ on sys.path and
+            # makes `app` a package, so main.py's `import config` - a sibling
+            # module inside app/ - raises ModuleNotFoundError and the server
+            # never binds. `--app-dir app` puts app/ itself on the path, which
+            # is how the laptop has always started it; the two now match
+            # character for character, which is the point of this node.
             ("model", os.path.join(proj, "gpu-server"),
-             [py, "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0",
-              "--port", "8800"], 8800)):
+             [py, "-m", "uvicorn", "main:app", "--app-dir", "app",
+              "--host", "0.0.0.0", "--port", "8800"], 8800)):
         if not os.path.isdir(cwd):
             print("  ! %s: no %s" % (name, cwd))
             continue
