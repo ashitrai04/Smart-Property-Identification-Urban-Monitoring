@@ -7,6 +7,7 @@ import {
     gpuBase,
     gpuOnlyFetch,
     offlineMessage,
+    probeGpu,
     useGpuStatus,
 } from "../lib/modelApi";
 import {
@@ -77,6 +78,18 @@ const PREVIEW_COLOUR = "#E2E8F0";
 // limit. The oldest sketches go first; they are the ones furthest from where
 // the job is working now.
 const MAX_PREVIEW = 20000;
+/*
+ * How long the machine may stay silent about a running job before the panel
+ * stops claiming to be following it.
+ *
+ * Sixty seconds against a 1.2 s tick, so it takes a long run of consecutive
+ * failures rather than one slow round trip - the quick tunnel answers in
+ * 1.4-3.0 s idle and up to 11 s while the map is pulling tiles, and a single
+ * timeout means "loaded", not "gone". Unchanged progress is explicitly NOT
+ * what is measured: a change run spends well over a minute inside one
+ * window, and there is nothing wrong with it.
+ */
+const STALL_MS = 60_000;
 // How strongly a class raster is drawn over the imagery. A class map IS the
 // answer rather than an annotation on top of one, so it starts strong - but
 // at 0.8 the ground underneath disappears, and the first thing anyone asks of
@@ -734,10 +747,30 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const sinceRef = useRef(0);
     const inFlightRef = useRef(false);    // a poll is out; do not start another
     const lostRef = useRef(0);            // consecutive 404s for this job row
+    const heardRef = useRef(0);           // when the machine last answered
     const gpu = useGpuStatus();
 
     const hasAoi = Array.isArray(aoiFeatures) && aoiFeatures.length > 0;
     const running = job && (job.status === "queued" || job.status === "running");
+    /*
+     * Why the Run button cannot be pressed, in words, or "" when it can.
+     *
+     * Every disabled state used to be silent: the button simply greyed out
+     * and the operator was left to work out which of four conditions it was.
+     * The worst case was the machine going quiet, because the message that
+     * explains it was only shown after a failed attempt - and no attempt is
+     * possible while the button is disabled, so the explanation could never
+     * be reached at all.
+     *
+     * The server being down is deliberately NOT in here: that case keeps the
+     * button live, because pressing it is how the panel re-probes every
+     * machine. See `start`.
+     */
+    const blocked = !hasAoi
+        ? "Draw an area above first - the model runs inside it."
+        : isTwoEpoch && (!imageryId || !imageryIdB)
+            ? "This model compares two dates - pick both above."
+            : "";
 
     /* The drawn area as one geometry — the same union `start` submits to the
        server, so the block a report is addressed to is the block the model
@@ -1366,11 +1399,32 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     }, [clearLayer, push, showLandcover]);
 
     // ── running ─────────────────────────────────────────────────
+    /*
+     * Stop following a run and give the button back.
+     *
+     * The panel decides whether a run is in progress from `job.status`, and
+     * while that says queued or running the Run button is replaced by the
+     * progress bar. So every path that stops polling has to move the status
+     * off those two values, or the panel is stranded showing a bar nothing
+     * updates - which is indistinguishable, from the operator's side, from
+     * the button having broken.
+     *
+     * Whatever the run did finish is kept. A delineation that was followed
+     * for twenty windows has twenty windows of real footprints, and they are
+     * still worth having.
+     */
+    const stop = useCallback(() => {
+        if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+        setJob((j) => (j ? { ...j, status: "stopped" } : j));
+        if (featsRef.current.length) setDone(true);
+    }, []);
+
     const poll = useCallback((id) => {
         if (pollRef.current) clearInterval(pollRef.current);
         const mine = runRef.current;
         inFlightRef.current = false;
         lostRef.current = 0;
+        heardRef.current = Date.now();
         pollRef.current = setInterval(async () => {
             if (runRef.current !== mine) return;   // a newer run owns the layer
             /*
@@ -1392,6 +1446,26 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
              * collects whatever accumulated meanwhile.
              */
             if (inFlightRef.current) return;
+            /*
+             * Has the machine said anything about this run lately?
+             *
+             * Not "has the progress changed" - it legitimately does not. A
+             * change run reads one window for a minute or more, and a bar
+             * that has not moved is normal. What is never normal is the
+             * machine not answering a status request at all, which is what
+             * this measures: time since the last successful reply, failed
+             * ticks included. Past the limit the panel says so and hands the
+             * button back rather than pretending to still be following
+             * something.
+             */
+            if (heardRef.current && Date.now() - heardRef.current > STALL_MS) {
+                const secs = Math.round((Date.now() - heardRef.current) / 1000);
+                setErr(`No word from the machine running this for ${secs}s.`
+                     + " It may still be working - press Run to look again, or"
+                     + " pick another machine from the AI menu at the top.");
+                stop();
+                return;
+            }
             inFlightRef.current = true;
             try {
                 const [liveRes, statRes] = await Promise.all([
@@ -1421,6 +1495,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                         }
                     }
                     lostRef.current = 0;
+                    heardRef.current = Date.now();
                 } else if (statRes.status === 404) {
                     /*
                      * The machine we are talking to has never heard of this
@@ -1443,12 +1518,34 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                              + " has no record of it. It may still be running on"
                              + " the machine that started it - pick that machine"
                              + " from the AI menu at the top to follow it again.");
+                        // And give the button back. Stopping the poll without
+                        // this left the panel showing a progress bar that
+                        // nothing was updating, with no way back to Run short
+                        // of reloading the page or switching model.
+                        stop();
                         return;
                     }
                 }
-                if (!liveRes.ok) return;
-                const d = await liveRes.json();
-                sinceRef.current = d.next;
+                /*
+                 * The feed failing does not mean the job is still running.
+                 *
+                 * Completion used to be read only off the live feed, so a
+                 * tick where /live errored returned here - even when the job
+                 * row fetched alongside it already said `done`. The bar then
+                 * sat at its last percent for good, with no button, and the
+                 * only way out was a reload. The row is the authority on
+                 * whether a job has finished; the feed only carries what it
+                 * found.
+                 */
+                let d = null;
+                if (liveRes.ok) {
+                    d = await liveRes.json();
+                    sinceRef.current = d.next;
+                } else if (!row || !["done", "failed", "cancelled"]
+                                    .includes(row.status)) {
+                    return;
+                }
+                d = d || { status: row.status, items: [] };
 
                 if (d.items?.length) {
                     const added = [];
@@ -1585,7 +1682,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             finally { inFlightRef.current = false; }
         }, 1200);
     }, [push, pushPreview, clearPreview, measureBatch, loadResult,
-        showLandcover, showChangeVectors]);
+        showLandcover, showChangeVectors, stop]);
 
     /*
      * Let the guided tour operate this panel.
@@ -1619,6 +1716,32 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         if (submitRef.current) return;
         submitRef.current = true;
         setSubmitting(true);
+
+        /*
+         * Pressing Run while nothing is answering is a request to look again.
+         *
+         * The panel's verdict can be minutes old - it goes false after three
+         * missed probes and only re-checks on its own timer - so the machine
+         * may well be back. Probing here is also the only way out of the
+         * state for an operator who pinned a machine that then went quiet:
+         * forced, so it ignores both the back-off and the recheck interval.
+         */
+        if (!gpu.ok) {
+            try {
+                const up = await probeGpu(true);
+                if (!up) {
+                    setErr(offlineMessage());
+                    submitRef.current = false;
+                    setSubmitting(false);
+                    return;
+                }
+            } catch {
+                setErr(offlineMessage());
+                submitRef.current = false;
+                setSubmitting(false);
+                return;
+            }
+        }
 
         // Stop the previous run's poll FIRST. It is otherwise cleared inside
         // poll(), which does not run until the new job exists - two network
@@ -2132,17 +2255,47 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 </p>
             )}
 
-            {!hasAoi && !running && !done ? (
-                <p className="text-[11px]" style={{ color: "var(--text-dim)" }}>
-                    Draw an area above first — the model runs inside it.
-                </p>
-            ) : !running ? (
-                <Button variant="primary" className="w-full" onClick={start}
-                        disabled={!gpu.ok || !hasAoi || submitting
-                                  || (isTwoEpoch && (!imageryId || !imageryIdB))}>
-                    <Play size={13} /> {submitting ? "Starting…"
-                        : done ? "Run again" : "Run on this area"}
-                </Button>
+            {!running ? (
+                /*
+                 * One button, and a line underneath saying why it cannot be
+                 * pressed when it cannot.
+                 *
+                 * `gpu.ok` is NOT a disable condition. A machine that has
+                 * stopped answering is the commonest reason this button dies,
+                 * and greying it out hid both the reason and the remedy -
+                 * pressing it is what re-probes every machine and brings the
+                 * panel back without a page reload.
+                 */
+                <>
+                    {/*
+                      * Never leave the button stuck on "Starting...".
+                      *
+                      * `start` is async, so anything that throws inside it -
+                      * including before its own try block, where the height
+                      * probes and the layer reset run - comes back as a
+                      * rejected promise rather than propagating. Unhandled,
+                      * the flags that disable this button would stay set for
+                      * the life of the page and only a reload would clear
+                      * them.
+                      */}
+                    <Button variant="primary" className="w-full"
+                            onClick={() => start().catch((e) => {
+                                submitRef.current = false;
+                                setSubmitting(false);
+                                setErr(String(e?.message || e)
+                                       || "the run could not be started");
+                            })}
+                            disabled={!!blocked || submitting}>
+                        <Play size={13} /> {submitting ? "Starting…"
+                            : !gpu.ok ? "Retry — no machine answering"
+                                : done ? "Run again" : "Run on this area"}
+                    </Button>
+                    {blocked ? (
+                        <p className="text-[11px]" style={{ color: "var(--text-dim)" }}>
+                            {blocked}
+                        </p>
+                    ) : null}
+                </>
             ) : (
                 <>
                     <div className="h-1.5 w-full overflow-hidden rounded-full" style={{ background: "var(--surface-2)" }}>
