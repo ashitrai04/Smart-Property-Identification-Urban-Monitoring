@@ -454,7 +454,12 @@ def gpu_server():
         s3 = boto3.client("s3", endpoint_url=f"https://{acc}.r2.cloudflarestorage.com",
                           aws_access_key_id=os.environ.get("R2_ACCESS_KEY_ID"),
                           aws_secret_access_key=os.environ.get("R2_SECRET_ACCESS_KEY"), region_name="auto")
-        body = s3.get_object(Bucket=os.environ.get("R2_BUCKET_NAME"), Key="runtime/gpu_server.json")["Body"].read()
+        # R2_REGISTRY_BUCKET, when set, is where the serving nodes publish.
+        # It lets a node's API token be scoped to a bucket holding nothing but
+        # this address, since an R2 token cannot be scoped to a single key.
+        reg_bucket = (os.environ.get("R2_REGISTRY_BUCKET", "").strip()
+                      or os.environ.get("R2_BUCKET_NAME", "").strip())
+        body = s3.get_object(Bucket=reg_bucket, Key="runtime/gpu_server.json")["Body"].read()
         doc = json.loads(body)
         # The key is a registry now: one entry per serving machine, with a
         # priority and a heartbeat, and `url` is whichever of them should be
