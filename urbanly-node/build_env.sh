@@ -4,12 +4,15 @@
 #   bash build_env.sh <proj-dir>
 #
 # Pinned to requirements.lock.txt, not requirements.txt. The committed
-# requirements file asks for numpy 1.26.4, scipy 1.13.1, scikit-image 0.24.0
-# and OpenCV 4.10.0.84 while the laptop that produced every result so far
-# runs numpy 2.3.5, scipy 1.18.0, scikit-image 0.26.0 and OpenCV 4.13 on
-# disk. scipy's watershed, scikit-image's morphology and OpenCV's resize are
-# all in the detection path, so building from the ranges gives a node that
-# returns different building counts for the same imagery and says nothing.
+# requirements file asks for numpy 1.26.4, scipy 1.13.1 and scikit-image
+# 0.24.0 while the laptop that produced every result so far runs numpy
+# 2.3.5, scipy 1.18.0 and scikit-image 0.26.0. It also asks for
+# opencv-python-headless where the laptop has opencv-contrib-python of the
+# same 4.10.0.84 version - same number, different build, and the headless
+# one has no cv2.ximgproc at all. scipy's watershed, scikit-image's
+# morphology and OpenCV's resize are all in the detection path, so building
+# from requirements.txt gives a node that returns different building counts
+# for the same imagery and says nothing about it.
 #
 # A venv, never the system Python: /workspace/proj/jupyterhub is shared with
 # everyone else on this box, and installing these pins into it would change
@@ -24,7 +27,18 @@ UV="$(command -v uv || echo "$HOME/.local/bin/uv")"
 PY=.venv/bin/python
 
 echo "== venv"
-"$UV" venv .venv --python 3.12 --seed || exit 1
+# Resumable: a half-finished run leaves .venv behind, and plain "uv venv"
+# treats that as a fatal error, so the whole build stopped before installing
+# anything. Reuse a usable one - every pip step below is idempotent - and
+# only rebuild when the directory is there without an interpreter in it.
+if [ -x "$PY" ]; then
+    echo "  reusing the venv already at $PWD/.venv"
+elif [ -e .venv ]; then
+    echo "  .venv exists but holds no interpreter - rebuilding it"
+    "$UV" venv .venv --python 3.12 --seed --clear || exit 1
+else
+    "$UV" venv .venv --python 3.12 --seed || exit 1
+fi
 echo "== torch (cu126 - driver 580 runs CUDA 12.x wheels)"
 "$UV" pip install --python "$PY" torch==2.13.0+cu126 torchvision==0.28.0+cu126 \
       --index-url https://download.pytorch.org/whl/cu126 || exit 1
