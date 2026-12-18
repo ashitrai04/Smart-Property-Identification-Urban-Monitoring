@@ -215,6 +215,13 @@ def start(proj, base, gpu):
     env["CUDA_VISIBLE_DEVICES"] = gpu
     env["GEO_DATA_DIR"] = os.path.join(base, "GEO_SERVE")
     env["HEIGHT_SERVER"] = "http://127.0.0.1:8900"
+    # These servers are started from a notebook cell, so without this they
+    # inherit the kernel's MPLBACKEND=module://matplotlib_inline.backend_inline.
+    # That backend resolves only inside IPython, and the building-change task
+    # imports matplotlib - so every change run on this node failed instantly,
+    # with a message about valid backend values that says nothing about why a
+    # job would not start. Nothing here draws to a screen.
+    env["MPLBACKEND"] = "Agg"
 
     started = []
     for name, cwd, args, port in (

@@ -24,6 +24,19 @@ Server-only (heavy imagery pipeline):
   GET  /results/{job}/download                         the job's GeoPackage
 """
 import os
+
+# A server started from a Jupyter kernel inherits that kernel's
+# MPLBACKEND=module://matplotlib_inline.backend_inline. That backend only
+# resolves inside IPython, so anything that imports matplotlib dies at import
+# with "Key backend: ... is not a valid value for backend" - and the one task
+# that imports matplotlib is building change, which therefore failed
+# instantly, before reading a single window, on the node that was started
+# from a notebook. matplotlib.use("Agg") does not save it: the import itself
+# is what raises. Nothing here draws to a screen, so clear the inherited
+# value before matplotlib can be imported anywhere.
+_mpl = os.environ.get("MPLBACKEND", "")
+if not _mpl or _mpl.startswith("module://"):
+    os.environ["MPLBACKEND"] = "Agg"
 import sys
 import uuid
 
