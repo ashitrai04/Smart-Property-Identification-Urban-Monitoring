@@ -46,6 +46,34 @@ def _grid(n, size, step):
     return xs
 
 
+def _core_offsets(xs, size, overlap):
+    """Where each window's keep-band starts, keyed by grid position.
+
+    Windows overlap so a building sitting on a seam is seen whole by at least
+    one of them, and only the centre band of each is kept, so the bands tile
+    and nothing is counted twice.
+
+    A fixed `overlap` band only tiles while the positions sit on the step
+    lattice - and `_grid` deliberately shifts its LAST position back to the
+    raster edge, off that lattice. There the fixed band reaches back under
+    the previous window's band: on a 3400 px axis the two keep-bands are
+    [2432, 3200) and [2504, 3400), overlapping by 696 px. At the 12.5 cm
+    working grid that is 87 m of ground on the last row and column of every
+    job, and every footprint whose centre lands in it is kept by both
+    windows. Only the duplicate repair stood between that and a double
+    count, which is why the count was wrong intermittently rather than
+    always.
+
+    So the start comes from where the previous band ended, which equals
+    `overlap` on the lattice and widens to close the gap on the shifted one.
+    """
+    out, prev_end = {}, None
+    for x in xs:
+        out[x] = 0 if prev_end is None else max(overlap, prev_end - x)
+        prev_end = x + size - overlap
+    return out
+
+
 def _read_rgb(src, win, out_w, out_h):
     """RGB uint8 + validity mask for a source window, resampled to out size."""
     idx = [1, 2, 3] if src.count >= 3 else [1, 1, 1]
@@ -212,6 +240,10 @@ def _run_segmentation(job, img, out_dir, fusion=False):
         cells = _aoi_cells(aoi, T, W, H, win, step)
         if not cells:
             raise ValueError("the drawn area does not overlap this imagery")
+        # Built from the FULL grid, not the AOI-filtered cells: the bands have
+        # to tile the raster the same way whichever part of it was asked for.
+        xcore = _core_offsets(_grid(W, win, step), win, OVERLAP)
+        ycore = _core_offsets(_grid(H, win, step), win, OVERLAP)
         n, done = len(cells), 0
         # Read once, before the first window, and handed to every one. A
         # whole-mosaic run passes no polygon, in which case there is nothing
@@ -242,9 +274,12 @@ def _run_segmentation(job, img, out_dir, fusion=False):
                     return p, None, cf
                 pred, fz, conf_px = _on_gpu(job["id"], _seg)
                 pred[~valid] = 0
-                # centre region (overlap trimmed, except at raster edges)
-                cx0 = 0 if x == 0 else OVERLAP
-                cy0 = 0 if y == 0 else OVERLAP
+                # centre region (overlap trimmed, except at raster edges).
+                # Same tiling as the building runner: the shifted last window
+                # needs a wider trim or its band overlaps its neighbour's,
+                # which doubles the SAM instances drawn from that ground.
+                cx0 = 0 if x == 0 else xcore.get(x, OVERLAP)
+                cy0 = 0 if y == 0 else ycore.get(y, OVERLAP)
                 cx1 = w if x + w >= W else w - OVERLAP
                 cy1 = h if y + h >= H else h - OVERLAP
                 centre = pred[cy0:cy1, cx0:cx1]
@@ -1037,6 +1072,11 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
         repair_tally = {}
         small_tally = {}        # footprints too small or too thin to be buildings
         written = []            # every footprint already written, for seams
+        # Where each window's keep-band starts. Built from the FULL grid, not
+        # from the AOI-filtered cells: the bands have to tile the raster the
+        # same way whichever part of it was asked for.
+        xcore = _core_offsets(_grid(W, win, step), win, OVERLAP)
+        ycore = _core_offsets(_grid(H, win, step), win, OVERLAP)
         total = 0
         unrecorded = 0      # footprints with no surveyed record under them
         measured = 0        # footprints the DSM machine returned a height for
@@ -1051,6 +1091,8 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
             src_win = Window(x * scale, y * scale, w * scale, h * scale)
             rgb, valid = _read_rgb(src, src_win, w, h)
             done += 1
+            if progress_span is None:
+                _phase(job["id"], "detecting - window %d of %d" % (done, n))
             if valid.mean() < 0.02:
                 _prog(done / n)
                 continue
@@ -1152,8 +1194,8 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                     print(f"[hisup-job] regularization skipped: {e}", flush=True)
 
             wt = T * Affine.translation(x, y)
-            cx0 = 0 if x == 0 else OVERLAP
-            cy0 = 0 if y == 0 else OVERLAP
+            cx0 = 0 if x == 0 else xcore.get(x, OVERLAP)
+            cy0 = 0 if y == 0 else ycore.get(y, OVERLAP)
             cx1 = w if x + w >= W else w - OVERLAP
             cy1 = h if y + h >= H else h - OVERLAP
 
@@ -1302,8 +1344,13 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                     if pr.get("TFLOR") in (None, "") and heights is not None:
                         h = heights[k]
                         if h.get("quality") not in (None, "error", "low_pixels"):
-                            n = FC.floors_from_height(h.get("height_m"))
-                            pr["TFLOR"] = None if n is None else int(round(n))
+                            # NOT `n`: that is this run's window count, which
+                            # _prog divides by. Rebinding it here set the
+                            # denominator to a floor count, so the bar reached
+                            # 100% on the first measured roof and sat there
+                            # while the remaining windows ran.
+                            nfl = FC.floors_from_height(h.get("height_m"))
+                            pr["TFLOR"] = None if nfl is None else int(round(nfl))
                     for f in ("record_match", "matched_bld_id", "area_m2_recorded",
                               "area_delta_m2", "lu_class", "lu_source",
                               "attr_source", "ulb_name", "source_date"):
@@ -1320,6 +1367,8 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                 total += len(geoms)
             _prog(done / n)
 
+    if progress_span is None:
+        _phase(job["id"], "finishing - writing results")
     stats = {"features": {"buildings": total}, "windows": n, "gsd": gsd,
              "scales": scales, "min_votes": min_votes, "regularized": want_reg,
              "data_model": "GIS-DATAMODEL / Buildings"}
@@ -1763,6 +1812,11 @@ def _run_pothole(job, img, out_dir):
                     print(f"[pothole] + {len(own)} road polygons from segmentation job {rj}", flush=True)
 
         windows = [(x, y) for y in _grid(H, win, step) for x in _grid(W, win, step)]
+        # Same tiling as the other runners: the last grid position is shifted
+        # back to the raster edge, so a fixed `ov` band there reaches under
+        # its neighbour's and a pothole in between is reported twice.
+        xcore = _core_offsets(_grid(W, win, step), win, ov)
+        ycore = _core_offsets(_grid(H, win, step), win, ov)
         if road_filter and road_polys is not None and len(road_polys):
             # only windows that touch a road (plus 20 m, for unmapped spurs SegFormer may find)
             from shapely.geometry import box as _box
@@ -1798,7 +1852,7 @@ def _run_pothole(job, img, out_dir):
                         road |= _on_gpu(job["id"], lambda: roads.seg_road_mask(rgb, gsd, MODEL_(), seg))
                     except Exception as e:   # SegFormer is a helper here, never a blocker
                         print("[pothole] seg road mask skipped:", e, flush=True)
-            cx0, cy0 = (0 if x == 0 else ov), (0 if y == 0 else ov)
+            cx0, cy0 = (0 if x == 0 else xcore.get(x, ov)), (0 if y == 0 else ycore.get(y, ov))
             cx1, cy1 = (w_ if x + w_ >= W else w_ - ov), (h_ if y + h_ >= H else h_ - ov)
             geoms, props = [], []
             for (x1, y1, x2, y2), c, k in zip(boxes, confs, clss):
@@ -3060,6 +3114,24 @@ def _cancelled(jid):
 
 
 _last_progress = {}
+_last_phase = {}
+
+
+def _phase(jid, text):
+    """A line saying what the job is doing right now.
+
+    A bar alone cannot tell "reading the 7th of 16 windows" apart from
+    "writing the attributes of what it found", and on a large area those are
+    minutes apart - which is what made a run look stalled. The row already
+    carries `message` for failures; this puts the live phase there too, and
+    run_job clears it when the job reaches a terminal state.
+    """
+    prev, t = _last_phase.get(jid, (None, 0.0))
+    now = time.time()
+    if text == prev or now - t < 2:
+        return
+    db.update_job(jid, message=text)
+    _last_phase[jid] = (text, now)
 
 
 def _progress(jid, p):
@@ -3157,7 +3229,8 @@ def run_job(job):
                           finished=time.time())
             return
         db.update_job(jid, status="done", progress=1.0, layers=res["layers"], stats=res["stats"],
-                      finished=time.time())
+                      message=None, finished=time.time())
+        _last_phase.pop(jid, None)
     except Exception as e:
         if _cancelled(jid):
             # Same as the clean cancel above: a terminal status, or the row

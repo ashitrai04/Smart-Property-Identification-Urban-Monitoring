@@ -1069,6 +1069,28 @@ async def area_start(payload: dict = Body(...)):
                         "gsd_m": img["gsd_m"]}}
 
 
+@area_router.get("/queue")
+@router.get("/area/queue")
+def area_queue():
+    """Everything queued or running on THIS machine, newest first.
+
+    Deliberately under /area rather than on /jobs. The data server in front
+    of this one answers /jobs from its own store - a catalogue of result
+    files on disk, every one of them "done" - so a webapp asking there for
+    pending work is told there is none while a job runs. /area is one of the
+    prefixes that server passes straight through, so this reaches the real
+    queue.
+
+    Registered BEFORE /area/{jid}, or "queue" is read as a job id.
+    """
+    import db
+    rows = [j for j in db.list_jobs() if j.get("status") in ("queued", "running")]
+    return [{"id": j["id"], "task": j.get("task"), "status": j.get("status"),
+             "progress": j.get("progress"), "message": j.get("message"),
+             "imagery_id": j.get("imagery_id"), "created": j.get("created")}
+            for j in rows]
+
+
 @area_router.get("/{jid}")
 @router.get("/area/{jid}")
 def area_status(jid: str):

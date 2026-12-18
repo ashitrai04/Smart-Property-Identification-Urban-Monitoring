@@ -59,7 +59,8 @@ function Row({ on, dim, onClick, icon: Icon, title, sub, right }) {
 export default function GpuNodesMenu({ tight, tiny }) {
     const gpu = useGpuStatus();
     const [open, setOpen] = useState(false);
-    const [queue, setQueue] = useState(null);      // null = not looked yet
+    // undefined = not looked yet, array = the queue, "error" = could not read it
+    const [queue, setQueue] = useState(undefined);
     const [busy, setBusy] = useState(false);
     const [note, setNote] = useState("");
 
@@ -76,7 +77,9 @@ export default function GpuNodesMenu({ tight, tiny }) {
         try {
             setQueue(await pendingJobs());
         } catch {
-            setQueue(null);
+            // A machine running an older build has no /area/queue and answers
+            // 404. Say that, rather than sitting on "Checking..." for ever.
+            setQueue("error");
         }
     }, []);
 
@@ -115,7 +118,7 @@ export default function GpuNodesMenu({ tight, tiny }) {
     if (!gpu.base && !nodes.length) return null;
 
     const label = gpu.ok
-        ? `AI · ${servingHost || "GPU"}${freeGb != null ? ` ${freeGb} GB` : ""}`
+        ? `AI · ${servingHost || "GPU"}${freeGb != null ? ` ${freeGb} GB free` : ""}`
         : pinned ? `AI · ${pinned} not answering` : "AI · HF fallback";
 
     return (
@@ -196,8 +199,10 @@ export default function GpuNodesMenu({ tight, tiny }) {
                         </div>
 
                         <div className="px-3 pb-1 text-[11px]" style={{ color: "var(--text-dim)" }}>
-                            {queue === null
+                            {queue === undefined
                                 ? "Checking…"
+                                : queue === "error"
+                                ? "Could not read the queue from this machine."
                                 : queue.length === 0
                                     ? "Nothing queued or running."
                                     : queue.map((j) => (

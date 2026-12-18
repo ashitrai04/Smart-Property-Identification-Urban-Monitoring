@@ -1847,6 +1847,15 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             {fmt(job.elapsed_s)}{job.eta_s != null ? ` · ~${fmt(job.eta_s)} left` : ""}
                         </span>
                     </div>
+                    {/* What it is doing right now. The bar alone cannot tell
+                        "window 7 of 16" from "writing the results", and on a
+                        large area those are minutes apart - which is what
+                        made a run that was still working look stuck. */}
+                    {job.message && (
+                        <div className="truncate text-[10px]" style={{ color: "var(--text-mute)" }}>
+                            {job.message}
+                        </div>
+                    )}
                     <Button className="w-full" onClick={cancel}><Square size={12} /> Stop</Button>
                 </>
             )}

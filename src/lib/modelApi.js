@@ -456,10 +456,17 @@ export const AUTO_NODE = AUTO;
 
 /* ── pending work ───────────────────────────────────────────────── */
 
-/** Jobs the serving machine has queued or running right now. */
+/**
+ * Jobs the serving machine has queued or running right now.
+ *
+ * Not /jobs. The data server sitting in front of the model server answers
+ * that from its own store - a catalogue of the result files on disk, all of
+ * them "done" - so asking there reports an empty queue while a job runs.
+ * /area is passed straight through, so this reaches the real one.
+ */
 export async function pendingJobs() {
-    const r = await gpuOnlyFetch("/jobs?status=queued,running");
-    if (!r.ok) throw new Error("jobs listing failed: " + r.status);
+    const r = await gpuOnlyFetch("/area/queue");
+    if (!r.ok) throw new Error("queue listing failed: " + r.status);
     const rows = await r.json();
     return Array.isArray(rows) ? rows : [];
 }
