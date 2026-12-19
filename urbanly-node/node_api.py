@@ -33,6 +33,9 @@ app = FastAPI(title="Urbanly node", version="1.0")
 RASTER = {".tif", ".tiff", ".vrt", ".img", ".jp2"}
 VECTOR = {".gpkg", ".geojson", ".json", ".shp", ".csv"}
 WEIGHT = {".pth", ".pt", ".onnx", ".safetensors"}
+# Folders under the weights root that are caches rather than this
+# platform's own checkpoints, and are never offered to a peer.
+WEIGHT_SKIP_DIRS = {"hf", "hub", ".cache"}
 
 
 def require_key(x_api_key: str = Header(default="")):
@@ -92,9 +95,29 @@ def manifest() -> dict:
 
     w = config.WEIGHTS_DIR
     if w.exists():
-        for p in sorted(w.iterdir()):
-            if p.is_file() and p.suffix.lower() in WEIGHT:
-                out["weights"].append(describe(p, w, "weight"))
+        # rglob, not iterdir: half the weights this platform runs live in
+        # subfolders - the satellite checkpoint under bldgchange/, SAM 2.1
+        # under sam2/, land cover and the building model under their own -
+        # and a listing of the top level alone silently offered none of
+        # them. A peer syncing from this node got the drone checkpoints and
+        # quietly stayed on an old satellite one, with nothing in the sync
+        # report to say a file had been skipped.
+        #
+        # describe() already names them relative to the weights root, and
+        # /node/file resolves that name against the same root after
+        # matching it in this manifest, so a nested name cannot walk
+        # anywhere a flat one could not.
+        for p in sorted(w.rglob("*")):
+            if not p.is_file() or p.suffix.lower() not in WEIGHT:
+                continue
+            # Not the HuggingFace cache. It is 1.6 GB of files any node can
+            # fetch from the hub itself, under paths naming a snapshot hash
+            # that means nothing on another machine - syncing it would
+            # triple the transfer to move something neither node needs
+            # moved.
+            if WEIGHT_SKIP_DIRS & set(p.relative_to(w).parts[:-1]):
+                continue
+            out["weights"].append(describe(p, w, "weight"))
     return out
 
 

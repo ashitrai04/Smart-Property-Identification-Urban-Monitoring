@@ -34,7 +34,19 @@ if _VENDOR not in sys.path:
     sys.path.insert(0, _VENDOR)
 
 WEIGHT_DIR = os.environ.get("BLDGCHANGE_WEIGHTS") or os.path.join(HERE, "weights", "bldgchange")
-HISUP_WEIGHTS = os.path.join(WEIGHT_DIR, "hisup_finetuned.pth")
+# The satellite checkpoint for the change suite. v2 where it is present.
+#
+# It needs IMAGENET normalisation, not the vendored config's
+# [109.730, 103.832, 98.681] / [22.275, 22.124, 23.229] - so a caller that
+# loads v2 must hand the extractor a transform built from those statistics
+# rather than letting it build the config's. SAT_IS_V2 says which file is
+# loaded so the caller can do that without guessing from the path.
+_SAT_V2 = os.path.join(WEIGHT_DIR, "hisup_sat_v2.pth")
+_SAT_V1 = os.path.join(WEIGHT_DIR, "hisup_finetuned.pth")
+HISUP_WEIGHTS = os.environ.get(
+    "BLDGCHANGE_HISUP_WEIGHTS",
+    _SAT_V2 if os.path.exists(_SAT_V2) else _SAT_V1)
+SAT_IS_V2 = os.path.basename(HISUP_WEIGHTS).lower() == os.path.basename(_SAT_V2).lower()
 SAM3_WEIGHTS = os.path.join(WEIGHT_DIR, "sam3.1_multiplex_fp16.safetensors")
 # SAM 2.1, for the drone pipeline. A different job from SAM 3.1's: there the
 # model is told the word "building" and proposes buildings; here it is told

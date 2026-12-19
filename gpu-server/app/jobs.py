@@ -1254,6 +1254,19 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                             hm = B._load(hisup_variant)
                             suite_tf = _suite_transform(
                                 B.VARIANTS[hisup_variant])
+                        elif getattr(A, "SAT_IS_V2", False):
+                            # The v2 satellite checkpoint wants ImageNet
+                            # statistics. Left to itself the extractor
+                            # builds the vendored config's
+                            # [109.730, 103.832, 98.681] / [22.275, ...],
+                            # which is what the PREVIOUS checkpoint was read
+                            # with - and feeding either one the other's
+                            # numbers is the quiet failure that looks like a
+                            # bad model rather than a wiring mistake. The
+                            # statistics follow the file, here as in
+                            # buildings.VARIANTS.
+                            suite_tf = _suite_transform(
+                                B.VARIANTS["satellite"])
                         # Both detection thresholds, on the job rather than
                         # only in the module. A change run needs a second,
                         # deliberately over-eager pass over the later epoch:

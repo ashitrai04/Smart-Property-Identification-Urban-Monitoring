@@ -96,11 +96,27 @@ _IS_V1 = os.path.basename(WEIGHTS).lower() == os.path.basename(_DRONE_V1).lower(
 # fine-tuned with, on Ongole 2017 and 2026 at 30 cm. It lives in the suite's
 # own weight folder and is shared with the building-change task rather than
 # copied, because it is the same 298 MB file and two copies drift.
+_SAT_DIR = (os.environ.get("BLDGCHANGE_WEIGHTS")
+            or os.path.join(HERE, "weights", "bldgchange"))
+_SAT_V2 = os.path.join(_SAT_DIR, "hisup_sat_v2.pth")
+_SAT_V1 = os.path.join(_SAT_DIR, "hisup_finetuned.pth")
+# v2 where it exists, falling back for the same reason the drone pair does:
+# a node is updated by git pull and its weights arrive on a separate sync,
+# so for a window after a pull it has this code and not the file.
+#
+# v2 is fine-tuned on Ongole 2017 and 2026 at both 1x and 2x scale. On its
+# own held-out validation the previous checkpoint scored IoU 0.0046 on 2017
+# and 0.0925 on 2026 - which is the same "finds next to nothing on 2017"
+# this platform measured independently - against 0.6086 and 0.6670 for v2,
+# mean IoU 0.0485 to 0.6378.
 WEIGHTS_SAT = os.environ.get(
     "HISUP_WEIGHTS_SAT",
-    os.path.join(os.environ.get("BLDGCHANGE_WEIGHTS")
-                 or os.path.join(HERE, "weights", "bldgchange"),
-                 "hisup_finetuned.pth"))
+    _SAT_V2 if os.path.exists(_SAT_V2) else _SAT_V1)
+# The statistics follow the FILE, as with the drone pair above. v2 was
+# trained with ImageNet normalisation and the previous checkpoint is read
+# here at 128/50; feeding either one the other's numbers is the quiet
+# failure that looks like a bad model.
+_SAT_IS_V2 = os.path.basename(WEIGHTS_SAT).lower() == os.path.basename(_SAT_V2).lower()
 DEVICE = os.environ.get("SEG_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
 
 # The tuned operating point. These were swept per-checkpoint; a new checkpoint
@@ -220,7 +236,9 @@ VARIANTS = {
                  "v2, fine-tuned on the Ongole drone ortho at 0.12-0.24 m/px"),
     },
     "satellite": {
-        "weights": WEIGHTS_SAT, "mean": MEAN_SAT, "std": STD_SAT,
+        "weights": WEIGHTS_SAT,
+        "mean": MEAN if _SAT_IS_V2 else MEAN_SAT,
+        "std": STD if _SAT_IS_V2 else STD_SAT,
         "min_bytes": 250_000_000, "about_mb": 298,
         "config": "bldgchange_hisup.yaml",
         # One pass at 30 cm, which is what this checkpoint was trained on and
@@ -235,7 +253,9 @@ VARIANTS = {
         # stricter and, on a dense low-rise settlement at 30 cm, throws away
         # most of the houses before they are ever polygonised.
         "tile": 384, "overlap": 96, "core_m2": 35 * 0.30 * 0.30,
-        "note": "fine-tuned on Ongole 2017 + 2026 satellite at 30 cm",
+        "note": ("v2, fine-tuned on Ongole 2017 + 2026 satellite at 1x and 2x"
+                 if _SAT_IS_V2 else
+                 "fine-tuned on Ongole 2017 + 2026 satellite at 30 cm"),
     },
 }
 DEFAULT_VARIANT = "drone"
