@@ -740,6 +740,12 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         const ids = tasks.filter((t) => t.kind === "raster").map((t) => t.id);
         if (ids.length) rasterIdsRef.current = new Set(ids);
     }, [tasks]);
+    // Mirrored into a ref because the poll tick that finishes a job runs
+    // outside the render that knows this, and that is where a two-epoch
+    // result decides whether an empty class raster should fall back to its
+    // own polygons.
+    const isTwoEpochRef = useRef(false);
+    useEffect(() => { isTwoEpochRef.current = isTwoEpoch; }, [isTwoEpoch]);
     // Bumped on every run. A poll tick that belongs to an older run checks this
     // and stops, so stale results can never land in a newer run's layer.
     const runRef = useRef(0);
@@ -1646,12 +1652,41 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             } catch { /* fall through to the default */ }
                         }
                         st = st || {};
-                        const hasRaster = st.class_raster ?? st.method !== "vector";
+                        /*
+                         * Unknown means VECTORS, not raster.
+                         *
+                         * `method` defaults to "vector" on the server, and
+                         * the vector path writes no classes.tif at all. So
+                         * when the stats could not be read - the status tick
+                         * failed and the retry failed too, which a tunnel
+                         * does - the old default inverted the server's own
+                         * and put a tile layer with no tiles on the map.
+                         * That is a legend reporting real hectares over an
+                         * empty map, which is exactly the fault this line
+                         * was written to prevent, reached by the one route
+                         * it did not cover.
+                         */
+                        const hasRaster = st.class_raster
+                            ?? (st.method ? st.method !== "vector" : false);
                         // Land cover's result is the class raster, not vectors:
                         // loadResult would fetch an empty collection and the
                         // panel would report a finished job with nothing drawn.
-                        if (rasterIdsRef.current.has(taskRef.current) && hasRaster)
+                        if (rasterIdsRef.current.has(taskRef.current) && hasRaster) {
                             await showLandcover(id);
+                            /*
+                             * And if that raster turns out to be empty, draw
+                             * the vectors anyway.
+                             *
+                             * Deciding from metadata is a guess however
+                             * carefully it is made; this checks the result.
+                             * A two-epoch job always has polygons - they are
+                             * what the change is computed from - so falling
+                             * back costs one request and can only add what
+                             * the operator came for.
+                             */
+                            if (isTwoEpochRef.current && !featsRef.current.length)
+                                await showChangeVectors(id);
+                        }
                         // A two-epoch model that wrote no raster: its polygons
                         // and the server's key, which is the whole result.
                         else if (rasterIdsRef.current.has(taskRef.current))

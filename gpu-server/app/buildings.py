@@ -1077,7 +1077,7 @@ async def area_start(payload: dict = Body(...)):
               # asking for a different backend gets the default one
               # and reports it as the backend it asked for.
               "suite_backend", "sam2_points", "sam2_pred_iou",
-              "sam2_stability",
+              "sam2_stability", "sam_overlap",
               # The polygon-score floor inside the HiSup-native path. See
               # _detect_one: swept against the drone checkpoint, and the
               # satellite one's masks are flatter, so a satellite run needs to

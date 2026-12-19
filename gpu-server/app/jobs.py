@@ -1135,6 +1135,11 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
     score_hi = 0.28 if score_hi is None else float(score_hi)
     score_lo = params.get("score_lo")
     score_lo = 0.20 if score_lo is None else float(score_lo)
+    # How much of a SAM proposal must sit on HiSup's building mask before it
+    # is allowed to be a building. The gate that decides how many irrelevant
+    # things survive, so it is on the job and not only in the module.
+    sam_overlap = params.get("sam_overlap")
+    sam_overlap = 0.25 if sam_overlap is None else float(sam_overlap)
     # TIME_ST for anything we detect is the date of the picture it came from,
     # not the date the job ran - the feature is evidence about that epoch.
     epoch_date = img.get("captured")
@@ -1218,105 +1223,134 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                 # finds 317 buildings on the same epoch, because change
                 # detection runs the pair the suite's way.
                 #
-                # So satellite runs the suite's extractor with SAM 3.1, and
-                # drone runs the same extractor with SAM 2.1. Both return
-                # from here, BEFORE the multi-scale vote below: the vote is
-                # HiSup's own way of firming up a mask it is unsure of, and
-                # it does nothing for a boundary that now comes from SAM.
-                # Running it would re-run SAM once per scale for the same
-                # answer, so `scales` and `min_votes` are inert on a suite
-                # pass and survive only for a run that asks for hisup_only.
-                if use_suite and suite_backend == "sam2":
-                    # Drone: this task's own HiSup checkpoint, paired with
-                    # SAM 2.1. NOT A.load_models() - that builds the
-                    # satellite HiSup, and running a drone ortho through it
-                    # would answer with the wrong model and say nothing.
-                    import bldgchange_arch as A
-                    A.hisup_runtime()
-                    hm = B._load("drone")
-                    sam = A.load_sam2(
-                        device=str(B.DEVICE),
-                        points_per_side=params.get("sam2_points"),
-                        pred_iou=params.get("sam2_pred_iou"),
-                        stability=params.get("sam2_stability"))
-                    spec = B.VARIANTS["drone"]
-                    got = A.extract_epoch_buildings(
-                        rgb, hm, sam, backend="sam2", device=str(B.DEVICE),
-                        tile_size=int(tile_px), overlap=int(overlap_px),
-                        bldg_thresh=float(bldg_thresh),
-                        # The three size rules, all converted from square
-                        # metres at THIS run's resolution. Left in the
-                        # suite's pixels they would mean a quarter of the
-                        # ground they were chosen for: the 25,000 px ceiling
-                        # is 2,250 m2 at 30 cm and 390 m2 here, which is
-                        # smaller than a school.
-                        min_area_px=int(round(B.MIN_BUILDING_M2 / (gsd * gsd))),
-                        max_area_px=int(round(SUITE_MAX_M2 / (gsd * gsd))),
-                        big_area_px=int(round(SUITE_BIG_M2 / (gsd * gsd))),
-                        # The drone checkpoint's own input statistics, which
-                        # are not the satellite config's that this extractor
-                        # would otherwise build for itself.
-                        transform=_suite_transform(spec),
-                        with_scores=True)
-                    got = [(g, sc) for g, sc in got
-                           if g is not None and not g.is_empty
-                           and g.geom_type == "Polygon"]
-                    scored.extend(got)
-                    return B._dedup([(g, g.area) for g, _sc in got])
+                # So both sensors run the suite's extractor, and both run
+                # it once per resolution and vote, the same way the
+                # HiSup-native path below does.
                 if use_suite:
                     import bldgchange_arch as A
-                    hm, sam = A.load_models(backend="sam3")
-                    # load_models builds the SATELLITE HiSup, which is the
-                    # right one whenever this branch runs by default. A drone
-                    # job only reaches here by asking for suite_backend=sam3
-                    # explicitly - a comparison - and it must still be read
-                    # with its own checkpoint and its own input statistics,
-                    # or the comparison measures the wrong model.
-                    sat_tf = None
-                    size_rules = {}
-                    if hisup_variant != "satellite":
+                    from shapely import affinity as _aff
+                    if suite_backend == "sam2":
+                        # NOT A.load_models() for the drone checkpoint: that
+                        # builds the satellite HiSup, and running a drone
+                        # ortho through it would answer with the wrong model
+                        # and say nothing about it.
+                        A.hisup_runtime()
+                        sam = A.load_sam2(
+                            device=str(B.DEVICE),
+                            points_per_side=params.get("sam2_points"),
+                            pred_iou=params.get("sam2_pred_iou"),
+                            stability=params.get("sam2_stability"))
                         hm = B._load(hisup_variant)
-                        sat_tf = _suite_transform(B.VARIANTS[hisup_variant])
-                        # Only off-satellite. At the satellite work gsd the
-                        # suite's pixel constants already mean what they were
-                        # chosen to mean, and recomputing them from metres
-                        # would shift a verified-faithful port by whatever
-                        # that scene's gsd differs from 30 cm.
-                        size_rules = {
-                            "max_area_px": int(round(SUITE_MAX_M2 / (gsd * gsd))),
-                            "big_area_px": int(round(SUITE_BIG_M2 / (gsd * gsd))),
-                        }
-                    # Both detection thresholds, on the job rather than only
-                    # in the module. A change run needs a second, deliberately
-                    # over-eager pass over the later epoch: differencing two
-                    # delineations inherits the recall of the weaker one, so
-                    # every roof the later pass misses is reported as a
-                    # demolition. Asking "is anything at all standing here"
-                    # at a lower threshold is what separates a demolition
-                    # from a miss, and it needs these two numbers.
-                    if suite_conf is not None:
-                        sam.confidence_threshold = float(suite_conf)
-                    got = A.extract_epoch_buildings(
-                        rgb, hm, sam, backend="sam3", device=str(B.DEVICE),
-                        tile_size=int(tile_px), overlap=int(overlap_px),
-                        bldg_thresh=float(bldg_thresh),
-                        score_hi=float(score_hi), score_lo=float(score_lo),
-                        min_area_px=int(round(core_m2 / (gsd * gsd))),
-                        transform=sat_tf,
-                        with_scores=True, **size_rules)
-                    # The extractor returns (polygon, SAM score); _dedup wants
-                    # (geometry, rank) and sorts on the rank. They arrive
-                    # already de-duplicated per tile, so area stays the
-                    # ranking - the larger roof wins an overlap, as it does
-                    # there. Ranking on the score instead would change which
-                    # footprints a run returns, and this change is meant to
-                    # add an attribute, not to re-tune the detector. The
-                    # score is stashed for _instance_confidence instead.
-                    got = [(g, sc) for g, sc in got
-                           if g is not None and not g.is_empty
-                           and g.geom_type == "Polygon"]
-                    scored.extend(got)
-                    return B._dedup([(g, g.area) for g, _sc in got])
+                        suite_tf = _suite_transform(B.VARIANTS[hisup_variant])
+                    else:
+                        hm, sam = A.load_models(backend="sam3")
+                        # load_models builds the SATELLITE HiSup, which is
+                        # right whenever this runs over satellite imagery.
+                        # Over drone it must be that checkpoint instead,
+                        # with its own input statistics, or the run answers
+                        # with a model that has never seen a 12 cm roof.
+                        suite_tf = None
+                        if hisup_variant != "satellite":
+                            hm = B._load(hisup_variant)
+                            suite_tf = _suite_transform(
+                                B.VARIANTS[hisup_variant])
+                        # Both detection thresholds, on the job rather than
+                        # only in the module. A change run needs a second,
+                        # deliberately over-eager pass over the later epoch:
+                        # differencing two delineations inherits the recall
+                        # of the weaker one, so every roof the later pass
+                        # misses is reported as a demolition.
+                        if suite_conf is not None:
+                            sam.confidence_threshold = float(suite_conf)
+
+                    def _suite_pass(im, target):
+                        """One resolution of the suite extractor.
+
+                        Every size rule is in square metres here and
+                        converted at `target`, the resolution THIS pass is
+                        running at - not at the job's own. A pass at 8 cm
+                        and a pass at 15 cm disagree about how many pixels a
+                        70 m2 house covers by a factor of three, so a rule
+                        left in pixels would mean a different building at
+                        each scale and the vote would compare two different
+                        questions.
+                        """
+                        kw = {}
+                        floor_m2 = core_m2
+                        if hisup_variant != "satellite":
+                            kw = {"max_area_px": int(round(
+                                      SUITE_MAX_M2 / (target * target))),
+                                  "big_area_px": int(round(
+                                      SUITE_BIG_M2 / (target * target)))}
+                            # core_m2 is 18.6 on drone, a constant swept for
+                            # the HiSup-native path where it means a
+                            # footprint's eroded CORE. Used here, where it
+                            # is a raw mask floor, it sits above the
+                            # platform's own 10 m2 reporting floor and
+                            # quietly drops small houses.
+                            floor_m2 = B.MIN_BUILDING_M2
+                        return A.extract_epoch_buildings(
+                            im, hm, sam, backend=suite_backend,
+                            device=str(B.DEVICE),
+                            tile_size=int(tile_px), overlap=int(overlap_px),
+                            bldg_thresh=float(bldg_thresh),
+                            score_hi=float(score_hi),
+                            score_lo=float(score_lo),
+                            sam_overlap=float(sam_overlap),
+                            min_area_px=int(round(
+                                floor_m2 / (target * target))),
+                            transform=suite_tf, with_scores=True, **kw)
+
+                    # The multi-resolution vote, now over the suite as well.
+                    #
+                    # It was dropped when the segmenter went in, on the
+                    # reasoning that the vote is HiSup's way of firming up a
+                    # mask it is unsure of and does nothing for a boundary
+                    # that comes from SAM. That was wrong in one direction
+                    # that matters: the vote does not only sharpen
+                    # boundaries, it also changes WHICH buildings are seen.
+                    # A house SAM misses at one resolution it often finds at
+                    # another, and requiring agreement is what drops the
+                    # one-off proposal that no other scale supports.
+                    #
+                    # Satellite keeps its single pass. Its scales entry is
+                    # one resolution, the suite was swept at it, and the
+                    # change-detection port is verified faithful at it.
+                    suite_scales = ([gsd] if hisup_variant == "satellite"
+                                    else (scales or [gsd]))
+                    passes = []
+                    for target in suite_scales:
+                        f = gsd / target
+                        if abs(f - 1.0) < 0.02:
+                            im, inv = rgb, 1.0
+                        else:
+                            im = cv2.resize(
+                                rgb,
+                                (max(64, int(w * f)), max(64, int(h * f))),
+                                interpolation=(cv2.INTER_AREA if f < 1
+                                               else cv2.INTER_CUBIC))
+                            inv = 1.0 / f
+                        got = [(g, sc) for g, sc in _suite_pass(im, target)
+                               if g is not None and not g.is_empty
+                               and g.geom_type == "Polygon"]
+                        if inv != 1.0:
+                            got = [(_aff.scale(g, inv, inv, origin=(0, 0)), sc)
+                                   for g, sc in got]
+                        # Stashed in the window's own pixel frame, across
+                        # every scale, for _instance_confidence.
+                        scored.extend(got)
+                        # The extractor returns (polygon, SAM score); _dedup
+                        # wants (geometry, rank) and sorts on the rank. They
+                        # arrive already de-duplicated per tile, so area
+                        # stays the ranking - the larger roof wins an
+                        # overlap, as it does in the suite. The score is
+                        # stashed above rather than used to rank, so reading
+                        # it cannot change what was selected.
+                        passes.append(B._dedup([(g, g.area) for g, _sc in got]))
+                    if not passes:
+                        return []
+                    return (B._vote(passes, 0.5, min_votes)[0]
+                            if len(passes) > 1 else passes[0])
                 passes = []
                 for target in scales:
                     f = gsd / target

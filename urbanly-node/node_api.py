@@ -19,6 +19,7 @@ import hashlib
 import os
 import platform
 import socket
+import sys
 import time
 from pathlib import Path
 
@@ -180,3 +181,180 @@ def get_file(kind: str, name: str, x_api_key: str = Header(default="")):
         raise HTTPException(404, "file vanished between listing and request")
     return FileResponse(path, filename=path.name,
                         media_type="application/octet-stream")
+
+
+# --------------------------------------------------------------------------
+# Remote maintenance: pull the code and restart the model server.
+#
+# This executes code on the machine, so it is locked down harder than
+# anything above. Three conditions, all required:
+#
+#   1. UN_ALLOW_REMOTE_ADMIN=1 must be set on that node. Off by default, so
+#      no node gains a remote-restart button merely by being updated.
+#   2. UN_API_KEY must be set AND match. /node/status degrades politely
+#      without a key; these refuse outright - this repository is public and
+#      every node is reachable through a public tunnel.
+#   3. Nothing from the request reaches a shell. The branch and remote are
+#      fixed, git runs as an argument list with shell=False, and there is no
+#      parameter a caller can supply at all.
+#
+# It exists because the alternative - pasting a pull and a restart into a
+# notebook on the serving machine for every change - is where today's wasted
+# runs came from: twice, measured results turned out to be stale code that
+# had never been reloaded.
+# --------------------------------------------------------------------------
+ALLOW_ADMIN = os.environ.get("UN_ALLOW_REMOTE_ADMIN", "") == "1"
+MODEL_PORT = int(os.environ.get("UN_MODEL_PORT", "8800"))
+
+
+def require_admin(x_api_key: str):
+    if not ALLOW_ADMIN:
+        raise HTTPException(
+            403, "remote admin is off on this node; set UN_ALLOW_REMOTE_ADMIN=1 "
+                 "and restart the node service to enable it")
+    if not config.API_KEY:
+        raise HTTPException(
+            403, "remote admin needs UN_API_KEY set on this node")
+    if x_api_key != config.API_KEY:
+        raise HTTPException(401, "bad or missing X-API-Key")
+    return True
+
+
+def _git(*args, timeout=180):
+    import subprocess
+    r = subprocess.run(["git"] + list(args), cwd=str(config.REPO),
+                       capture_output=True, text=True, timeout=timeout)
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def _model_procs():
+    """The model server processes started from THIS checkout.
+
+    Matched on the command line and the working directory together. On a
+    shared GPU box another user may well be running their own uvicorn, and
+    this must never touch it - the cwd check is what makes that safe.
+    """
+    import subprocess
+    out = []
+    want = str(config.GPU_SERVER_DIR.resolve())
+    try:
+        ps = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True,
+                            text=True, timeout=20).stdout
+    except Exception:
+        return out
+    for line in ps.splitlines()[1:]:
+        line = line.strip()
+        if not line:
+            continue
+        pid, _, args = line.partition(" ")
+        if "uvicorn" not in args or "main:app" not in args:
+            continue
+        try:
+            cwd = os.readlink(f"/proc/{int(pid)}/cwd")
+        except Exception:
+            continue
+        if os.path.realpath(cwd) == os.path.realpath(want):
+            out.append((int(pid), args.strip(), cwd))
+    return out
+
+
+@app.get("/node/code")
+def code_state(x_api_key: str = Header(default="")):
+    """Which commit this checkout is on, and which one the server is running.
+
+    The second is the one that matters and the one nothing else reports: a
+    pulled checkout whose server has not been restarted still answers every
+    request with the old code, and looks identical from outside.
+    """
+    require_admin(x_api_key)
+    _, head = _git("log", "--oneline", "-1")
+    _, branch = _git("rev-parse", "--abbrev-ref", "HEAD")
+    procs = _model_procs()
+    started = []
+    for pid, args, cwd in procs:
+        try:
+            started.append({"pid": pid, "cwd": cwd,
+                            "started": os.path.getmtime(f"/proc/{pid}")})
+        except Exception:
+            started.append({"pid": pid, "cwd": cwd, "started": None})
+    return {"repo": str(config.REPO), "branch": branch.strip(),
+            "head": head.strip(), "model_server": started}
+
+
+@app.post("/node/update")
+def update(x_api_key: str = Header(default="")):
+    """git pull --ff-only origin main. Nothing else, no arguments."""
+    require_admin(x_api_key)
+    _, before = _git("rev-parse", "HEAD")
+    rc, out = _git("pull", "--ff-only", "origin", "main")
+    _, after = _git("rev-parse", "HEAD")
+    _, head = _git("log", "--oneline", "-1")
+    return {"ok": rc == 0, "before": before.strip(), "after": after.strip(),
+            "changed": before.strip() != after.strip(),
+            "head": head.strip(), "output": out[-4000:]}
+
+
+@app.post("/node/restart-models")
+def restart_models(x_api_key: str = Header(default="")):
+    """Stop this checkout's model server and start it again.
+
+    Started detached, with the same working directory and environment this
+    service has, so it survives the request that spawned it and does not die
+    with the notebook or terminal anyone happens to be using.
+    """
+    require_admin(x_api_key)
+    import signal
+    import subprocess
+    killed = []
+    for pid, args, _cwd in _model_procs():
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed.append({"pid": pid, "args": args})
+        except Exception as e:
+            killed.append({"pid": pid, "error": str(e)})
+    for _ in range(30):
+        if not _model_procs():
+            break
+        time.sleep(1)
+    still = [p for p, _a, _c in _model_procs()]
+    for pid in still:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    if still:
+        time.sleep(2)
+
+    venv = config.GPU_SERVER_DIR / ".venv" / "bin" / "python"
+    python = str(venv) if venv.is_file() else sys.executable
+    log = Path(os.environ.get("UN_MODEL_LOG",
+                              str(config.REPO / "urbanly-node" / "logs"
+                                  / "Urbanly__models.log")))
+    log.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(log, "ab", buffering=0)
+    proc = subprocess.Popen(
+        [python, "-u", "-m", "uvicorn", "main:app", "--app-dir", "app",
+         "--host", "0.0.0.0", "--port", str(MODEL_PORT)],
+        cwd=str(config.GPU_SERVER_DIR), stdout=fh, stderr=fh,
+        env=dict(os.environ), start_new_session=True)
+
+    ready, detail = False, ""
+    import urllib.error
+    import urllib.request
+    for _ in range(90):
+        time.sleep(2)
+        if proc.poll() is not None:
+            detail = f"the server exited with code {proc.returncode}"
+            break
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{MODEL_PORT}/api/health", timeout=4) as r:
+                if r.status == 200:
+                    ready = True
+                    break
+        except Exception as e:
+            detail = str(e)
+    _, head = _git("log", "--oneline", "-1")
+    return {"stopped": killed, "pid": proc.pid, "ready": ready,
+            "head": head.strip(), "log": str(log),
+            "detail": "" if ready else detail}
