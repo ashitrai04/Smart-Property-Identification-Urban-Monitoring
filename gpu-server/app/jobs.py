@@ -1200,6 +1200,10 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
     # false turns it off for a comparison.
     shadow_filter = params.get("shadow_filter")
     shadow_filter = True if shadow_filter is None else bool(shadow_filter)
+    # Which detector draws satellite footprints: "hisup" is the v2
+    # package's own watershed pipeline, HiSup weights only; "sam3" is the
+    # previous path, kept for a comparison.
+    sat_detector = str(params.get("sat_detector") or "hisup").strip().lower()
     # TIME_ST for anything we detect is the date of the picture it came from,
     # not the date the job ran - the feature is evidence about that epoch.
     epoch_date = img.get("captured")
@@ -1287,6 +1291,38 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                 # So both sensors run the suite's extractor, and both run
                 # it once per resolution and vote, the same way the
                 # HiSup-native path below does.
+                # Satellite: HiSup alone, the way the v2 package does it.
+                #
+                # Its own script takes the mask probability at 1x and 2x,
+                # mean-fuses them, cuts instances with a watershed that
+                # guarantees every connected component a seed, and then
+                # applies the shadow and shape filter WITH that probability
+                # map so the confidence floor works. No segmenter anywhere
+                # in it.
+                #
+                # This replaces SAM 3.1 on satellite, which is what "change
+                # detection using HiSup weights only" means. The watershed
+                # seeding is also the direct answer to roofs being missed:
+                # a component between `lo` and `core` cannot be erased for
+                # want of a seed, which is how a medium-confidence roof
+                # disappeared before.
+                #
+                # Drone is untouched and keeps HiSup + SAM 3.1, where it
+                # was measured at F1 0.817.
+                if (use_suite and hisup_variant == "satellite"
+                        and sat_detector == "hisup"):
+                    import satbuildings as SB
+                    hm = B._load("satellite")
+                    polys, prob, st = SB.extract_clean_buildings(
+                        rgb, hm, str(B.DEVICE), gsd_m=float(gsd), ndvi=None,
+                        min_area_m2=float(core_m2))
+                    for reason, n in (st.get("rejected") or {}).items():
+                        shadow_tally[reason] = shadow_tally.get(reason, 0) + n
+                    got = [(g, 0.0) for g in polys
+                           if g is not None and not g.is_empty
+                           and g.geom_type == "Polygon"]
+                    scored.extend(got)
+                    return B._dedup([(g, g.area) for g, _sc in got])
                 if use_suite:
                     import bldgchange_arch as A
                     from shapely import affinity as _aff

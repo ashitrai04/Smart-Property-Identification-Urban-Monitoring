@@ -911,6 +911,17 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         map.addSource(SRC, { type: "geojson", data });
         map.addLayer({
             id: FILL, type: "fill", source: SRC,
+            // Polygons only. A mapbox FILL layer draws a LineString too - it
+            // tessellates the vertices as if they were a ring - so a road
+            // centreline came out as a filled wedge joining its two ends, in
+            // the centrelines' own colour, over ground with no road on it.
+            // It came and went with the zoom because a GeoJSON source
+            // re-tiles and simplifies per zoom level, which made it look
+            // like a drawing glitch rather than a layer drawing the wrong
+            // geometry. The line layer below already guards the mirror image
+            // of this, and the preview fill guards it too; this one was
+            // missed.
+            filter: ["==", ["geometry-type"], "Polygon"],
             paint: {
                 "fill-color": byFloors ? FLOOR_PAINT : ["get", "colour"],
                 "fill-opacity": opacity,

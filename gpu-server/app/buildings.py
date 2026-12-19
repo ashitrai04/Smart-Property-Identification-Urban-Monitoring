@@ -1176,6 +1176,11 @@ async def area_start(payload: dict = Body(...)):
               # Turn the v2 package's shadow/vegetation/shape filter off,
               # for a comparison against the unfiltered detection.
               "shadow_filter",
+              # Which detector draws satellite footprints: "hisup"
+              # (the v2 package's watershed pipeline, HiSup weights
+              # only) or "sam3" (the previous path), for comparing
+              # the two on the same ground.
+              "sat_detector",
               # Which land-cover classes survive into the result. Water
               # detection is this set to ["water"].
               "only_classes",
