@@ -2539,9 +2539,13 @@ def _epoch_labels(path, crs, transform, W, H, cells, job, lc, weight_of, phase,
             if valid.mean() < 0.02:
                 _progress(job["id"], phase(done / n))
                 continue
-            p = np.asarray(_on_gpu(job["id"],
-                                   lambda: lc.probabilities(
-                                       rgb, gsd, specialists=spec_want)),
+            # Every specialist, deliberately. This is the shared-grid pass
+            # that water and vegetation change are built on, and their
+            # verdict - encroachment against recession, what REPLACED the
+            # water - is read from the building, road and developed
+            # classes. Turning the specialists off here would change the
+            # answer, not just the time.
+            p = np.asarray(_on_gpu(job["id"], lambda: lc.probabilities(rgb, gsd)),
                            np.float32)
             v = valid
             if LANDCOVER_EDGE_PX > 0 and not valid.all():
