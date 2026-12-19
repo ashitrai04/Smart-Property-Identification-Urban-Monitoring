@@ -56,7 +56,32 @@ if _VENDOR not in sys.path:
 router = APIRouter(prefix="/hisup", tags=["hisup"])
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WEIGHTS = os.environ.get("HISUP_WEIGHTS", os.path.join(HERE, "weights", "hisup_ongole.pth"))
+# The drone checkpoint. v2 where the machine has it, the previous one where
+# it does not.
+#
+# The fallback is not tidiness: the serving nodes are updated by `git pull`
+# and their weights arrive on a separate sync, so for a window after a pull a
+# node has this code and not the file. Naming v2 unconditionally would make
+# every drone building run on that node fail with "weights not found" until
+# the sync caught up. Falling back keeps it answering with the checkpoint it
+# does have.
+#
+# HISUP_WEIGHTS overrides both, so going back to the previous checkpoint
+# deliberately is one variable and a POST /hisup/reload - no code change, no
+# restart.
+_DRONE_V2 = os.path.join(HERE, "weights", "hisup_drone_v2.pth")
+_DRONE_V1 = os.path.join(HERE, "weights", "hisup_ongole.pth")
+WEIGHTS = os.environ.get(
+    "HISUP_WEIGHTS",
+    _DRONE_V2 if os.path.exists(_DRONE_V2) else _DRONE_V1)
+# Which file is loaded, not which slot it sits in. The two drone checkpoints
+# want different input statistics, so the statistics have to follow the file:
+# a node that fell back to the previous checkpoint, or an operator who set
+# HISUP_WEIGHTS back to it, must get that checkpoint's own normalisation and
+# therefore the same footprints this laptop has always produced. Deciding it
+# by slot instead would have two machines returning different buildings for
+# the same ground, with nothing to show why.
+_IS_V1 = os.path.basename(WEIGHTS).lower() == os.path.basename(_DRONE_V1).lower()
 # The satellite checkpoint is the one the change-detection suite was
 # fine-tuned with, on Ongole 2017 and 2026 at 30 cm. It lives in the suite's
 # own weight folder and is shared with the building-change task rather than
@@ -148,8 +173,31 @@ STD_SAT = torch.tensor([50.0, 50.0, 50.0]).view(3, 1, 1)
 # truncated drone checkpoint through or reject a complete satellite one.
 VARIANTS = {
     "drone": {
-        "weights": WEIGHTS, "mean": MEAN, "std": STD,
-        "min_bytes": 900_000_000, "about_mb": 1191,
+        # 128/50, not the ImageNet statistics the previous drone checkpoint
+        # wanted. v2 was fine-tuned from the satellite checkpoint - the two
+        # files are the same 298 MB architecture - and it inherited that
+        # checkpoint's input statistics with it.
+        #
+        # Measured rather than assumed, because the wrong statistics raise
+        # nothing and simply find fewer buildings. Over 14 chips centred on
+        # labelled buildings from the drone training set, at 0.125 m/px,
+        # scored against those labels:
+        #
+        #     v2, ImageNet      IoU 0.7581  precision 0.885  recall 0.841
+        #     v2, 128/50        IoU 0.7964  precision 0.880  recall 0.894
+        #
+        # Six points of recall, which is the difference between finding a
+        # house and not. The previous checkpoint keeps ImageNet, which is
+        # what it was fine-tuned with and what every drone result on record
+        # was produced with.
+        "weights": WEIGHTS,
+        "mean": MEAN if _IS_V1 else MEAN_SAT,
+        "std": STD if _IS_V1 else STD_SAT,
+        # 298 MB for v2, where the checkpoint it replaces is 1191 - that one
+        # also carried the optimiser state. The floor is the smaller of the
+        # two, since either file may be the one in use; it is there to catch a
+        # half-downloaded checkpoint, and 250 MB still does that.
+        "min_bytes": 250_000_000, "about_mb": 298,
         "config": "hisup_config.yaml",
         # None = the module's own SCALES. The four-resolution vote was swept
         # against this checkpoint.
@@ -158,7 +206,8 @@ VARIANTS = {
         # footprint may have. Both were swept against THIS checkpoint at
         # 12.5 cm and are not transferable to the other one.
         "tile": TILE, "overlap": OVERLAP, "core_m2": CORE_M2,
-        "note": "fine-tuned on the Ongole drone ortho",
+        "note": ("fine-tuned on the Ongole drone ortho" if _IS_V1 else
+                 "v2, fine-tuned on the Ongole drone ortho at 0.12-0.24 m/px"),
     },
     "satellite": {
         "weights": WEIGHTS_SAT, "mean": MEAN_SAT, "std": STD_SAT,
