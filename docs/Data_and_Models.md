@@ -31,29 +31,62 @@ file names.
 
 Coverage of Ongole city: the 2017 satellite scene is the widest footprint at
 417 km²; the drone survey and the 2026 scene cover the same ~235 km² municipal
-extent. Guntur is a 3.9 km² sample only, used to check that models transfer off
+extent. Inside that extent the city carries **806.3 km of labelled road
+centreline** and 48,968 surveyed buildings (§2). Guntur is a 3.9 km² sample only, used to check that models transfer off
 Ongole — it is not a second city deployment.
 
 ---
 
 ## 2. Ground-truth and reference layers
 
-These are the surveyed and hand-digitised layers the models are trained
-against, scored against, or enriched from. Counts are live row counts.
+Counts and lengths are live readings taken from the layer store on the compile
+date. Lengths are metric, measured in EPSG:32644; areas are the union where a
+layer carries a merged geometry, otherwise the sum.
 
-| Layer | Features | What it is |
-|---|---|---|
-| `Ongole_survey_2017` · buildings_2017 | **48,968** | The ULB's own building survey — floors, land use, ward, locality. The authoritative record. |
-| `_kb/training_labels_v2` · building | **30,517** | Hand-digitised building footprints, the training and scoring set for delineation. |
-| `_kb/training_labels_v2` · open_plot | **193** | Hand-digitised vacant plots. |
-| `_kb/training_labels` · building | 27,227 | The previous label release, superseded by v2. |
-| `ongole_osm_roads_aligned_v2` | 3,707 | Road centrelines, OSM aligned to the city imagery. |
-| `ongole_road_surface_city` · road_surface | 1,683 | Carriageway surface polygons. |
-| `ongole_2017_buildings` | 4,772 | 2017 building extraction, reference. |
-| `ongole_water_confirmed_2026` | 112 | NIR-confirmed water bodies, 2026. |
-| `Ongole_ORI_V3_road_damage` | 9,309 | Road damage findings: 8,475 potholes, 301 transverse cracks, 221 longitudinal, 118 repair patches, 34 alligator. |
-| `Ongole_ORI_V3_pothole_depth` | 2,797 | Potholes with a measured depth. |
-| `Ongole_ORI_V3_encroachment` | 4,716 | Encroachment findings. |
+### 2.1 Surveyed and hand-digitised — the ground truth
+
+| Layer | Features | Extent | What it is |
+|---|---|---|---|
+| `Ongole_survey_2017` · buildings_2017 | **48,968** | — | The ULB's own building survey: floors, land use, ward, locality. The authoritative record. |
+| `_kb/training_labels_v2` · building | **30,517** | — | Hand-digitised footprints. Training and scoring set for delineation. |
+| `_kb/training_labels_v2` · open_plot | **193** | — | Hand-digitised vacant plots. |
+| `_kb/training_labels` · building | 27,227 | — | Previous label release, superseded by v2. |
+| `ongole_osm_roads_aligned_v2` | **3,707** | **806.3 km** | Road centrelines, OSM aligned to the city imagery. **The road training labels.** |
+| `ongole_road_surface_city` · road_surface | 1,683 | **4.405 km²** (3.578 km² merged) | Carriageway surface polygons for the city. |
+| `ongole_roads_district` · road_lines | 3,701 | **804.5 km** | District road centrelines; surface 4.319 km² (3.935 km² merged). |
+| `ongole_osm_roads_aligned` | 3,708 | 808.6 km | The pre-v2 alignment. |
+| `ongole_osm_clip13_aligned` | 365 | 75.6 km | Clip 13 subset. |
+| `ongole_roads_clip_04` · road_lines | 128 | 23.8 km | Clip 04 subset; surface 0.088 km². |
+| `ongole_road_surface_clip_22` | 129 | 0.431 km² | Clip 22 surface subset. |
+| `ongole_2017_buildings` | 4,772 | — | 2017 building extraction, reference. |
+| `ongole_water_confirmed_2026` | 112 | — | NIR-confirmed water bodies, 2026. |
+| `guntur_roads_kb` · road_kb | 640 | **63.1 km** | Guntur road knowledge base; 1,046 segments over the same 63.1 km. |
+| `city_kb` · top_features | 75 | — | Named city landmarks. |
+
+**Labelled road network: 806.3 km of centreline over 3,707 features**, with
+4.405 km² of digitised carriageway surface. That is the full extent of what the
+road models were trained and scored against — and the whole of it lies inside
+the flown imagery.
+
+### 2.2 Model outputs held as layers
+
+These are products, not ground truth. They are listed because they are in the
+same store and are easily mistaken for labels.
+
+| Layer | Features | Extent | Produced by |
+|---|---|---|---|
+| `ongole_2026_segformer` · road_centerlines | 11,617 | **721.4 km** | Road extraction over the 2026 scene; 3.889 km² of surface. |
+| `ongole_2026_segformer` · buildings | 11,112 | — | Building extraction, 2026 scene. |
+| `ongole_2026_segformer` · water | 475 | — | Water, 2026 scene. |
+| `Ongole_ORI_V3_waterlog` · waterlog_sections | **19,898** | — | Waterlogging risk by road section. |
+| `Ongole_ORI_V3_waterlog` · waterlog_ponds | **11,127** | — | Ponding locations. |
+| `Ongole_ORI_V3_road_damage` · road_damage | **9,309** | 0.040 km² | 8,475 potholes, 301 transverse cracks, 221 longitudinal, 118 repair patches, 34 alligator. |
+| `Ongole_ORI_V3_pothole_depth` | 2,797 | — | Potholes with a measured depth. |
+| `Ongole_ORI_V3_encroachment` | 4,716 | — | Encroachment findings. |
+| `guntur_road_damage` | 2,168 | 0.009 km² | Road damage over the Guntur sample. |
+| `guntur_roads_kb` · road_potholes | 1,123 | — | Potholes joined to Guntur roads. |
+| `ai_segmentation` · land_cover_20261114 | 2,007 | — | Vectorised land cover, dated run. |
+| `ai_segmentation` · building_2026* | 536 total | — | Five dated building runs: 17, 79, 267, 34, 139. |
 
 **Label coverage is partial, and this matters for every score quoted below.**
 The 30,517 digitised buildings cover roughly 42% of a typical drawn AOI, not the
@@ -62,7 +95,8 @@ detections in the unlabelled 58% count as false positives when they may be
 correct. Every score in §4 is computed **inside the labelled region only**, which
 is the only way the number means what it appears to mean.
 
----
+Roads have no equivalent caveat for extent — the 806.3 km of centreline spans the
+city — but they have a worse one for shape, in §3.2.
 
 ## 3. Training datasets, by model
 
@@ -96,6 +130,11 @@ one city.
 
 512 px at 0.20 m = 102.4 m of ground per chip, 50% overlap, EPSG:32644.
 9.21 GiB, 44,727 files.
+
+The labels behind those chips are the **806.3 km** of aligned centreline in
+`ongole_osm_roads_aligned_v2` (3,707 features), all of it inside the flown
+imagery. At 20 cm the labelled network yields 2,557 chips that touch road, or
+10,227 at 50% overlap; 9,258 survived the validity and split filters below.
 
 **The split is spatial, not random** — 800 m blocks. Chips overlap and sit on one
 continuous street network, so a random split would leak validation into training
