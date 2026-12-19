@@ -58,6 +58,37 @@ HOLE_M2 = 4.0
 DUP_IOU = 0.55
 # ... and one lying this far inside another is a piece of it.
 CONTAIN_FRAC = 0.80
+# Two footprints sharing this much of the SMALLER one are the same building
+# found twice, not two buildings.
+#
+# The rules either side of it miss that case from opposite ends. IoU is
+# computed over the union, so a tight footprint and a loose one covering the
+# same roof plus a strip of yard score well under 0.55. CONTAIN_FRAC is
+# measured against the candidate's own area, so it only fires when the
+# candidate is the smaller one; when the candidate is the larger of the two,
+# nothing fired at all and the pair fell through to the cut rule. Cutting
+# does make them mutually exclusive - which is why a geometric overlap test
+# reports zero and looks fine - but it resolves a duplicate by carving one
+# of them into an L around the other, and the map still shows two buildings
+# standing on one roof. Normalising by the smaller area catches it whichever
+# way round the pair arrives.
+#
+# The figure is measured, not chosen. Over a 200 m block of Ongole drone
+# ortho, detected with the repair switched off so the raw pairs survive:
+# 212 footprints, 38 overlapping pairs, and they fall into two populations
+# with nothing between them. Two pairs share 0.61 and 0.40 of the smaller
+# footprint - 155 m2 and 21 m2 of roof, the same building twice. The other
+# 36 share under 0.22, and 1-11 m2: the seam where two chips each caught
+# part of one roof, which is what the cut rule is for and should stay.
+#
+# 0.35 sits in the empty gap between those two groups, so it separates them
+# without a judgement call. 0.50, tried first, fell above both duplicates
+# and changed nothing at all - the run was identical to the one before it,
+# which is how the figure came to be measured instead of guessed.
+#
+# Terraces are not at risk: two houses sharing a wall overlap by a sliver of
+# that wall, and every sliver measured here is under a quarter.
+SAME_FRAC = 0.35
 # Shared area is cut, however little there is of it: measured over fourteen
 # delineation runs, a 2 % tolerance left 0.05 % of the drawn area reported
 # twice and no tolerance left none, for 11 % more vertices and a tenth of a
@@ -137,7 +168,7 @@ def is_sliver(g, min_fill=MIN_FILL):
 
 def repair(geoms, scores=None, *, min_area_m2=MIN_AREA_M2, hole_m2=HOLE_M2,
            dup_iou=DUP_IOU, contain_frac=CONTAIN_FRAC, cut_frac=CUT_FRAC,
-           cut_m2=CUT_M2, min_fill=MIN_FILL):
+           cut_m2=CUT_M2, min_fill=MIN_FILL, same_frac=SAME_FRAC):
     """Make one epoch's footprints valid, hole-free and mutually exclusive.
 
     Returns (geoms, scores, report), the geometries in the caller's own order
@@ -217,6 +248,12 @@ def repair(geoms, scores=None, *, min_area_m2=MIN_AREA_M2, hole_m2=HOLE_M2,
                 break
             if inter / g.area >= contain_frac:
                 drop = "contained"
+                break
+            # The same roof twice. Dropped rather than cut: cutting would
+            # leave this one as an L wrapped round the other and report two
+            # buildings where there is one.
+            if inter / max(min(g.area, h.area), 1e-9) >= same_frac:
+                drop = "duplicate"
                 break
             cutters.append(h)
             inter_tot += inter
