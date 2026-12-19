@@ -765,13 +765,16 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const [date, setDate] = useState("");
     const [datesWhy, setDatesWhy] = useState("");
     useEffect(() => {
-        if (!wantsDate || !aoiFeatures.length) { setDates(null); return; }
+        // The prop is undefined before the map has handed one over, which
+        // is the state this panel mounts in.
+        const feats = Array.isArray(aoiFeatures) ? aoiFeatures : [];
+        if (!wantsDate || !feats.length) { setDates(null); return; }
         let dead = false;
         // The drawn area's own bounding box, in lon/lat, which is all the
         // catalogue search needs - a Sentinel pass either covers the box or
         // it does not, and sending the polygon would not change the answer.
         let x0 = 180, y0 = 90, x1 = -180, y1 = -90;
-        for (const f of aoiFeatures) {
+        for (const f of feats) {
             const rings = f.geometry.type === "MultiPolygon"
                 ? f.geometry.coordinates.flat() : f.geometry.coordinates;
             for (const ring of rings) for (const [x, y] of ring) {
@@ -808,7 +811,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     }, [wantsDate, task,
         // The box, not the array: a redraw that moves the area should
         // refetch, a re-render that does not should never.
-        JSON.stringify(aoiFeatures.map((f) => f.geometry.coordinates))]);
+        JSON.stringify((aoiFeatures || []).map((f) => f.geometry.coordinates))]);
     // Bumped on every run. A poll tick that belongs to an older run checks this
     // and stops, so stale results can never land in a newer run's layer.
     const runRef = useRef(0);
