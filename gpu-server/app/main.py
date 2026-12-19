@@ -941,7 +941,17 @@ def result_legend(jid: str):
             return {"task": task, "classes": bldgchange.legend(st)}
         import classchange as cc
         return {"task": task, "classes": cc.legend("vegetation", st)}
-    if task == "landcover":
+    if task == "waterquality":
+        import json as _json
+        import waterquality as wq
+        st = j.get("stats")
+        if isinstance(st, str):
+            try:
+                st = _json.loads(st)
+            except ValueError:
+                st = None
+        return {"task": task, "classes": wq.legend(st)}
+    if task in ("landcover", "water"):
         import json as _json
         stats = j.get("stats")
         if isinstance(stats, str):
@@ -951,7 +961,13 @@ def result_legend(jid: str):
                 stats = None
         counts = (stats or {}).get("class_pixels")
         px_area = (stats or {}).get("px_area_m2")
-        return {"task": task, "classes": landcover.legend(counts, px_area_m2=px_area)}
+        rows = landcover.legend(counts, px_area_m2=px_area)
+        if task == "water":
+            # The other eight classes were set aside before the raster was
+            # written, so listing them would be a key for colours that are
+            # not on the map.
+            rows = [r for r in rows if str(r.get("name", "")).lower() == "water"]
+        return {"task": task, "classes": rows}
     return {"task": task,
             "classes": [{"id": i, "name": n, "color": "#%02x%02x%02x" % CLASS_COLORMAP[i][:3],
                          "alpha": CLASS_COLORMAP[i][3]}

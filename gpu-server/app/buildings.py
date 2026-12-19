@@ -894,6 +894,28 @@ AREA_TASKS = {
                           "and road classes come from two detectors trained on this "
                           "city for those two things alone; the other six classes "
                           "come from the general land-cover model."},
+    "water": {"label": "Water detection", "kind": "raster",
+              "note": "Tanks, ponds and channels as they stand on one date. "
+                      "This is the land-cover model with every other class "
+                      "set aside - the same weights and the same `water` "
+                      "class that water change is computed from, so the "
+                      "single-date layer and the change layer can never "
+                      "disagree about where a tank is. Draws as an overlay; "
+                      "each water body also comes out as a polygon."},
+    "waterquality": {
+        "label": "Water quality (Sentinel-2)", "kind": "raster",
+        "picks": ["date"],
+        "dates_from": "sentinel",
+        "note": "Turbidity and chlorophyll over the water, graded on a "
+                "five-step scale and drawn in colour on top of the detected "
+                "water. Finds the water first with the land-cover model on "
+                "this host's own imagery, then reads Sentinel-2 at 10 m for "
+                "the date you pick - the red edge where algae show is not in "
+                "an aerial photograph, whatever its resolution. These are "
+                "optical indicators of how turbid and how green the water "
+                "looks, not a laboratory water quality index: they say "
+                "nothing about dissolved oxygen, coliform or pH.",
+    },
     "waterchange": {"label": "Water change & encroachment (2 epochs)", "kind": "raster",
                     "needs": ["imagery_id", "imagery_id_b"],
                     "note": "Water gained, lost, encroached or receded between two "
@@ -955,6 +977,44 @@ area_router = APIRouter(prefix="/area", tags=["area"])
 ETA_MIN_PROGRESS = 0.06
 
 
+@area_router.get("/sentinel-dates")
+def sentinel_dates(bbox: str, start: str = "", end: str = "",
+                   maxcc: int = 60, limit: int = 40):
+    """Which Sentinel-2 passes exist over this box, newest first.
+
+    The date picker calls this instead of showing a calendar. Sentinel-2
+    revisits every few days, so most dates have no pass at all; offering a
+    free calendar means most picks return an empty raster and a run that
+    failed for a reason nothing on the screen explains.
+
+    Cloud cover comes back with each date because it decides whether a pass
+    is worth using - a 90 % cloudy scene is a date that exists and tells you
+    nothing about the water.
+    """
+    import datetime as _dt
+
+    import sentinel
+    if not sentinel.configured():
+        return {"configured": False, "dates": [],
+                "why": "this server has no Copernicus credentials"}
+    try:
+        b = [float(x) for x in bbox.split(",")]
+        if len(b) != 4:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(400, "bbox must be minx,miny,maxx,maxy in EPSG:4326")
+    if not end:
+        end = _dt.date.today().isoformat()
+    if not start:
+        start = (_dt.date.fromisoformat(end) - _dt.timedelta(days=180)).isoformat()
+    try:
+        rows = sentinel.search_dates(b, start=start, end=end,
+                                     maxcc=maxcc, limit=limit)
+    except Exception as e:
+        return {"configured": True, "dates": [], "why": str(e)}
+    return {"configured": True, "start": start, "end": end, "dates": rows}
+
+
 @area_router.get("/tasks")
 def area_tasks():
     """What the map may offer, so the list cannot drift from what runs.
@@ -965,10 +1025,21 @@ def area_tasks():
     the list was a literal and the host gained two more surfaces afterwards;
     reading it live is what stops that happening again.
     """
+    import sentinel as _sen
     out = []
     served = None
     for k, v in AREA_TASKS.items():
         v = dict(v)
+        # A task that needs an outside service says here whether that
+        # service is actually reachable, so the map can grey the option with
+        # a reason instead of offering a run that is certain to fail.
+        if v.pop("dates_from", None) == "sentinel":
+            v["dates_from"] = "sentinel"
+            v["available"] = bool(_sen.configured())
+            if not v["available"]:
+                v["unavailable_why"] = (
+                    "this server has no Copernicus credentials, so Sentinel-2 "
+                    "cannot be read. Water detection on its own still works.")
         if v.pop("epochs_from", None) == "height":
             if served is None:
                 try:
@@ -1078,6 +1149,13 @@ async def area_start(payload: dict = Body(...)):
               # and reports it as the backend it asked for.
               "suite_backend", "sam2_points", "sam2_pred_iou",
               "sam2_stability", "sam_overlap",
+              # Water quality: which Sentinel-2 date to read, and how many
+              # days either side of it to accept if that exact pass is
+              # cloudy. Without these the task has no input at all.
+              "date", "window_days",
+              # Which land-cover classes survive into the result. Water
+              # detection is this set to ["water"].
+              "only_classes",
               # The polygon-score floor inside the HiSup-native path. See
               # _detect_one: swept against the drone checkpoint, and the
               # satellite one's masks are flatter, so a satellite run needs to

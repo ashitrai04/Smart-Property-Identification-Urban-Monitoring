@@ -2373,6 +2373,21 @@ def _run_landcover(job, img, out_dir):
             lab = np.where(inside, lab, 0).astype(np.uint8)
             del inside
 
+        # One class only, for a product that is about one thing.
+        #
+        # Water detection is this model with everything but `water` set
+        # aside: the same weights, the same pass, the same pixels - which is
+        # the point, because water CHANGE is already computed from this
+        # class and a separate detector would let the two disagree about
+        # where a tank is.
+        only = params.get("only_classes")
+        if only:
+            keep = {lc.CLASSES.index(n) for n in
+                    ([only] if isinstance(only, str) else only)
+                    if n in lc.CLASSES}
+            if keep:
+                lab = np.where(np.isin(lab, list(keep)), lab, 0).astype(np.uint8)
+
         _progress(job["id"], 0.9)
 
         prof = dict(driver="GTiff", width=bw, height=bh, count=1, dtype="uint8",
@@ -2529,6 +2544,144 @@ def _epoch_labels(path, crs, transform, W, H, cells, job, lc, weight_of, phase,
     lab[wsum <= 1e-6] = 0
     del wsum
     return lab
+
+
+def _run_waterquality(job, img, out_dir):
+    """Water quality over detected water, for one Sentinel-2 date.
+
+    Two stages, in this order, because each needs the other's answer:
+
+      1. WHERE the water is, from the land-cover model on this host's own
+         imagery - the same weights and the same class that water change is
+         computed from, so the two can never disagree about a tank.
+      2. WHAT the water looks like on the chosen date, from Sentinel-2 at
+         10 m through the Copernicus service.
+
+    Stage 1 is run on the local ortho rather than on Sentinel because 10 m
+    is far too coarse to outline an urban tank: a 30 m pond is three pixels
+    there and a hundred on the drone survey. Stage 2 has to be Sentinel
+    because the red edge at 705 nm, where chlorophyll shows, is not in an
+    RGB ortho at all - no amount of resolution substitutes for the band.
+
+    The class raster this writes is the QUALITY grade, so the map draws
+    quality over the water and the water polygons stay in the GeoPackage
+    underneath it. Running it therefore gives the operator both layers,
+    which is what asking for quality implies.
+    """
+    import sentinel
+    import waterquality as wq
+
+    params = dict(job.get("params") or {})
+    date = str(params.get("date") or "").strip()
+    if not date:
+        raise ValueError(
+            "water quality needs a date - pick one of the Sentinel-2 passes "
+            "over this area.")
+    window_days = int(params.get("window_days") or 0)
+
+    if not sentinel.configured():
+        raise ValueError(
+            "this server has no Copernicus credentials, so water quality "
+            "cannot be fetched. Set SH_CLIENT_ID and SH_CLIENT_SECRET on the "
+            "node. Water detection on its own needs no credentials.")
+
+    # ── stage 1: where the water is ──────────────────────────────────
+    _phase(job["id"], "finding water")
+    sub = dict(job)
+    sub["params"] = dict(params, only_classes=["water"], vectorize=["water"])
+    res = _run_landcover(sub, img, out_dir)
+    if res is None:
+        return None
+
+    import numpy as np
+    import rasterio
+    from rasterio.warp import transform_bounds
+
+    cls_path = out_dir / "classes.tif"
+    if not cls_path.exists():
+        raise ValueError("water detection produced no raster to grade")
+    with rasterio.open(cls_path) as c:
+        water_lab = c.read(1)
+        prof = c.profile
+        bt, bcrs = c.transform, c.crs
+        bw, bh = c.width, c.height
+    import landcover as lc
+    water_id = lc.CLASSES.index("water")
+    detected = water_lab == water_id
+    px_area = abs(bt.a * bt.e)
+    if not detected.any():
+        # Not a failure. "No water here" is a finding, and a run that raises
+        # instead leaves the operator unsure whether the model found nothing
+        # or the service did.
+        res = dict(res or {})
+        res["quality"] = {"classes": [], "water_area_m2": 0.0}
+        res["quality_note"] = ("no water was detected in this area, so there "
+                               "was nothing to grade")
+        res["date"] = date
+        return res
+
+    # ── stage 2: what it looks like on that date ─────────────────────
+    _phase(job["id"], "reading Sentinel-2 for %s" % date)
+    _progress(job["id"], 0.92)
+    minx, miny, maxx, maxy = transform_bounds(
+        bcrs, "EPSG:4326", *rasterio.transform.array_bounds(bh, bw, bt))
+    # 10 m on the ground, capped: Sentinel Hub refuses a request over 2500 px
+    # a side, and an AOI big enough to hit that is better served coarser than
+    # not at all.
+    sw = min(2500, max(16, int(round(abs(bt.a) * bw / 10.0))))
+    sh = min(2500, max(16, int(round(abs(bt.e) * bh / 10.0))))
+    start = end = date
+    if window_days:
+        from datetime import date as _d, timedelta
+        d0 = _d.fromisoformat(date)
+        start = (d0 - timedelta(days=window_days)).isoformat()
+        end = (d0 + timedelta(days=window_days)).isoformat()
+    arr, _meta = sentinel.process(
+        wq.EVALSCRIPT, (minx, miny, maxx, maxy), crs="EPSG:4326",
+        start=start, end=end, width=sw, height=sh, n_bands=wq.N_BANDS)
+
+    ndti, ndci, ndwi, valid = arr[0], arr[1], arr[2], arr[3]
+    if float((valid > 0.5).mean()) < 0.02:
+        raise ValueError(
+            "Sentinel-2 returned almost nothing usable for %s over this area "
+            "- the pass was cloudy or there was no pass. Try another date, or "
+            "widen the search with window_days." % date)
+
+    # The two grids differ: the ortho is centimetres, Sentinel is 10 m. The
+    # indices are resampled UP to the ortho grid rather than the water mask
+    # resampled down, so the water outline stays the one the model drew and
+    # only the colouring is coarse - which is honest about where each piece
+    # of the answer came from.
+    import cv2
+    up = lambda a: cv2.resize(a, (bw, bh), interpolation=cv2.INTER_NEAREST)
+    ndti_u, ndci_u, ndwi_u, valid_u = up(ndti), up(ndci), up(ndwi), up(valid)
+
+    water = wq.water_mask(ndwi_u, valid_u, detected=detected)
+    graded = wq.grade(ndti_u, ndci_u, water)
+
+    prof.update(nodata=0)
+    with rasterio.open(cls_path, "w", **prof) as dst:
+        dst.write(graded, 1)
+        dst.write_colormap(1, {i: tuple(v) for i, v in wq.colormap().items()})
+
+    summary = wq.summarise(graded, px_area)
+    res = dict(res or {})
+    res["quality"] = summary
+    res["indices"] = wq.indices_summary(ndti_u, ndci_u, water)
+    res["date"] = date
+    res["date_range"] = [start, end]
+    res["sentinel_px_m"] = 10
+    res["graded_px"] = int((graded > 0).sum())
+    res["detected_water_m2"] = round(float(detected.sum()) * px_area, 1)
+    res["unreadable_water_m2"] = round(
+        float((detected & ~water).sum()) * px_area, 1)
+    res["note"] = (
+        "Water outlines come from the land-cover model on this host's own "
+        "imagery; the grades come from Sentinel-2 at 10 m on %s. The grades "
+        "are optical indicators of turbidity and chlorophyll, not a "
+        "laboratory water quality index." % date)
+    _progress(job["id"], 1.0)
+    return res
 
 
 def _run_waterchange(job, img, out_dir, kind="water"):
@@ -3617,6 +3770,17 @@ def run_job(job):
             }.get(job["task"]))
         elif job["task"] == "landcover":
             res = _run_landcover(job, img, out_dir)
+        elif job["task"] == "water":
+            # The land-cover model with every class but water set aside. Not
+            # a second detector: water change already differences THIS
+            # class, and a detector of its own would let the single-date
+            # layer and the change layer disagree about where a tank is.
+            j2 = dict(job)
+            j2["params"] = dict(job.get("params") or {},
+                                only_classes=["water"], vectorize=["water"])
+            res = _run_landcover(j2, img, out_dir)
+        elif job["task"] == "waterquality":
+            res = _run_waterquality(job, img, out_dir)
         elif job["task"] == "waterchange":
             res = _run_waterchange(job, img, out_dir)
         elif job["task"] == "buildingchange":

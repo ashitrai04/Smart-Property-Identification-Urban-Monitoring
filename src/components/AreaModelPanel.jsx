@@ -571,6 +571,19 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
      * pair is a real choice: 2017 survey against any surface, or any surface
      * against any other.
      */
+    /*
+     * A task that needs a satellite DATE rather than a stored epoch.
+     *
+     * Water quality reads Sentinel-2, which passes over every few days, so
+     * the choice is one of a handful of real dates and not a calendar. The
+     * list is fetched from the server for the drawn area; offering a free
+     * calendar would let an operator pick a day with no pass, and get an
+     * empty raster with nothing on screen to explain it.
+     */
+    const wantsDate = (tasks.find((t) => t.id === task)?.picks || [])
+        .includes("date");
+    const taskAvailable = tasks.find((t) => t.id === task)?.available !== false;
+    const taskWhyNot = tasks.find((t) => t.id === task)?.unavailable_why || "";
     const taskEpochs = tasks.find((t) => t.id === task)?.epochs || null;
     const wantsEpochPick = (tasks.find((t) => t.id === task)?.picks || [])
         .includes("epoch_a");
@@ -746,6 +759,56 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     // own polygons.
     const isTwoEpochRef = useRef(false);
     useEffect(() => { isTwoEpochRef.current = isTwoEpoch; }, [isTwoEpoch]);
+
+    // The Sentinel-2 passes over the drawn area, newest first.
+    const [dates, setDates] = useState(null);     // null = not asked yet
+    const [date, setDate] = useState("");
+    const [datesWhy, setDatesWhy] = useState("");
+    useEffect(() => {
+        if (!wantsDate || !aoiFeatures.length) { setDates(null); return; }
+        let dead = false;
+        // The drawn area's own bounding box, in lon/lat, which is all the
+        // catalogue search needs - a Sentinel pass either covers the box or
+        // it does not, and sending the polygon would not change the answer.
+        let x0 = 180, y0 = 90, x1 = -180, y1 = -90;
+        for (const f of aoiFeatures) {
+            const rings = f.geometry.type === "MultiPolygon"
+                ? f.geometry.coordinates.flat() : f.geometry.coordinates;
+            for (const ring of rings) for (const [x, y] of ring) {
+                if (x < x0) x0 = x; if (x > x1) x1 = x;
+                if (y < y0) y0 = y; if (y > y1) y1 = y;
+            }
+        }
+        if (!(x1 > x0 && y1 > y0)) return;
+        const b = [x0.toFixed(5), y0.toFixed(5), x1.toFixed(5), y1.toFixed(5)];
+        setDates(null); setDatesWhy("");
+        (async () => {
+            try {
+                const r = await gpuOnlyFetch(
+                    `/area/sentinel-dates?bbox=${b.join(",")}`);
+                if (!r.ok) throw new Error(`the server answered ${r.status}`);
+                const d = await r.json();
+                if (dead) return;
+                setDates(d.dates || []);
+                setDatesWhy(d.why || "");
+                // Default to the clearest recent pass rather than the newest:
+                // the newest is as likely as not to be under cloud, and a
+                // cloudy pass grades almost nothing.
+                if (!date && (d.dates || []).length) {
+                    const best = [...d.dates].sort(
+                        (a, c) => (a.cloud ?? 100) - (c.cloud ?? 100))[0];
+                    setDate(best.date);
+                }
+            } catch (e) {
+                if (!dead) { setDates([]); setDatesWhy(String(e.message || e)); }
+            }
+        })();
+        return () => { dead = true; };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [wantsDate, task,
+        // The box, not the array: a redraw that moves the area should
+        // refetch, a re-render that does not should never.
+        JSON.stringify(aoiFeatures.map((f) => f.geometry.coordinates))]);
     // Bumped on every run. A poll tick that belongs to an older run checks this
     // and stops, so stale results can never land in a newer run's layer.
     const runRef = useRef(0);
@@ -776,7 +839,16 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         ? "Draw an area above first - the model runs inside it."
         : isTwoEpoch && (!imageryId || !imageryIdB)
             ? "This model compares two dates - pick both above."
-            : "";
+            : !taskAvailable
+                ? (taskWhyNot || "This model is not available on the machine serving right now.")
+                : wantsDate && !date
+                    ? (dates === null
+                        ? "Looking for satellite passes over this area…"
+                        : dates.length
+                            ? "Pick a satellite date above."
+                            : (datesWhy
+                                || "No Sentinel-2 pass was found over this area in the last six months."))
+                    : "";
 
     /* The drawn area as one geometry — the same union `start` submits to the
        server, so the block a report is addressed to is the block the model
@@ -1870,6 +1942,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     ...(isTwoEpoch && imageryIdB ? { imagery_id_b: imageryIdB } : {}),
                     // Floor change compares records, not pictures.
                     ...(wantsEpochPick ? { epoch_a: epochA, epoch_b: epochB } : {}),
+                    ...(wantsDate && date ? { date } : {}),
                     scales: q.scales, min_votes: q.votes,
                     // Only meaningful to the road model; the server hands each
                     // task the parameters it knows and ignores the rest.
@@ -2150,6 +2223,45 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             <span style={{ color: "var(--text-dim)" }}> — {e.note}</span>
                         </div>
                     ))}
+                </div>
+            )}
+
+            {/* Water quality: which Sentinel-2 pass to read.
+                A list of real passes, not a calendar - Sentinel-2 revisits
+                every few days and most dates have no pass at all. Cloud
+                cover is shown against each because it decides whether a
+                pass is worth using: a 90 % cloudy scene is a date that
+                exists and says nothing about the water. */}
+            {wantsDate && (
+                <div className="space-y-1">
+                    {dates === null ? (
+                        <div className="text-[11px]" style={{ color: "var(--text-dim)" }}>
+                            Looking for satellite passes over this area…
+                        </div>
+                    ) : dates.length ? (
+                        <>
+                            <select value={date} onChange={(e) => setDate(e.target.value)}
+                                    disabled={running}
+                                    className="w-full rounded-md px-2 py-1.5 text-xs"
+                                    style={{ background: "var(--surface)",
+                                             border: "1px solid var(--line)",
+                                             color: "var(--text-primary)" }}>
+                                {dates.map((d) => (
+                                    <option key={d.date} value={d.date}>
+                                        {d.date} — {Math.round(d.cloud)}% cloud
+                                    </option>
+                                ))}
+                            </select>
+                            <div className="text-[11px]" style={{ color: "var(--text-dim)" }}>
+                                Sentinel-2 at 10 m. A cloudy pass grades little or
+                                nothing — the clearest recent date is picked for you.
+                            </div>
+                        </>
+                    ) : (
+                        <div className="text-[11px]" style={{ color: "var(--text-dim)" }}>
+                            {datesWhy || "No Sentinel-2 pass over this area in the last six months."}
+                        </div>
+                    )}
                 </div>
             )}
 
