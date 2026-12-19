@@ -348,6 +348,47 @@ def _run_segmentation(job, img, out_dir, fusion=False):
                                      "given.")}}
 
 
+# The suite's two size rules, in square metres rather than in pixels.
+#
+# They exist as pixel counts inside the extractor because that is how the
+# change suite was written, at one fixed resolution. A drone ortho is 2.4
+# times finer, so the same pixel count means a sixth of the ground, and the
+# numbers have to be stated as area and converted per run.
+#
+# 2,250 m2 is what the suite's 25,000 px ceiling comes to at 30 cm, so
+# satellite behaviour is unchanged. It is a ceiling on ONE building, and it
+# is there to stop a single mask swallowing a whole block; the largest
+# footprint in the department's survey of 48,968 buildings is well under it.
+SUITE_MAX_M2 = float(os.environ.get("SUITE_MAX_BUILDING_M2", "2250"))
+# And 405 m2 is the suite's 4,500 px at 30 cm: above this a mask is treated
+# as a courtyard or a terrace rather than one house, and ranked behind the
+# smaller candidates so that an individual house wins the overlap test
+# against the block it sits in. That ranking is the whole mechanism for
+# pulling single buildings out of a cluster.
+SUITE_BIG_M2 = float(os.environ.get("SUITE_BIG_BUILDING_M2", "405"))
+
+
+def _suite_transform(spec):
+    """Normalise a tile the way THIS checkpoint was trained to expect.
+
+    The extractor builds its own transform from whichever HiSup config was
+    merged last, which is right when there is one checkpoint and wrong now
+    that the drone and satellite models want different input statistics.
+    Those statistics already live on the variant, measured; this hands them
+    over rather than letting a global decide.
+    """
+    import torch as _t
+
+    mean, std = spec["mean"], spec["std"]
+
+    def _tf(arr):
+        t = _t.from_numpy(np.ascontiguousarray(
+            np.asarray(arr, dtype=np.float32).transpose(2, 0, 1)))
+        return (t - mean) / std
+
+    return _tf
+
+
 # ── task: hisup (building footprints over an area) ───────────────
 def _aoi_in_crs(aoi, crs):
     """The drawn polygon (EPSG:4326 GeoJSON) in the raster's own CRS."""
@@ -1044,10 +1085,44 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
     else:
         h_basis = None
     clip_aoi = bool(params.get("clip_aoi", False))
-    # `hisup_only` forces the plain HiSup path on satellite too, for
-    # comparing the two; it is not what a normal run wants.
-    use_suite = (hisup_variant == "satellite"
-                 and not params.get("hisup_only"))
+    # `hisup_only` forces the plain HiSup path, for comparing the two; it is
+    # not what a normal run wants.
+    #
+    # Both kinds of imagery now pair HiSup with a segmenter, for the same
+    # reason and with different engines. HiSup's mask over Ongole is close to
+    # right about WHERE the buildings are and much weaker about where one
+    # ends and the next begins, so a terrace comes back as a single
+    # footprint. The segmenter supplies the instance boundaries and HiSup
+    # decides which of them is a building.
+    #
+    # Both sensors use SAM 3.1, prompted with the word "building".
+    #
+    # SAM 2.1 was tried here first and is kept behind suite_backend=sam2. It
+    # takes no prompt, so it proposes every object in the tile and a roof's
+    # facets, parapets and shadows are all good objects to it; intersecting
+    # each proposal with HiSup's mask does not reject them, because a roof
+    # fragment overlaps that mask exactly as well as the whole roof does.
+    # Measured on the Ongole drone AOI it split 1,433 buildings into 2,443
+    # pieces - median footprint 50 m2 against 127 m2 - and precision fell to
+    # 0.407 for F1 0.484, below plain HiSup. Coarsening it (16 points a side,
+    # iou 0.85, stability 0.95) made it worse, not better, at F1 0.314: the
+    # higher thresholds keep the confident whole-terrace mask and throw away
+    # the split, which is the one mask wanted. The prompt is what separates a
+    # building from a part of one, and only SAM 3.1 takes one.
+    use_suite = not params.get("hisup_only")
+    suite_backend = params.get("suite_backend") or "sam3"
+    if use_suite and suite_backend == "sam2":
+        # A drone run must not fall back to plain HiSup in silence: the two
+        # paths return different buildings, and a node that quietly used the
+        # other one would put two different answers for the same ground into
+        # the same handover file.
+        import bldgchange_arch as _A
+        if not _A.sam2_present():
+            raise ValueError(
+                "drone building delineation needs the SAM 2.1 checkpoint, "
+                "which is not on this machine. Sync "
+                "gpu-server/weights/sam2/sam2.1_hiera_large.pt, or pass "
+                "hisup_only to run the older HiSup-only path deliberately.")
     # The suite's own defaults unless the caller asks otherwise; see the
     # recall pass in the change task for the one caller that does.
     bldg_thresh = params.get("bldg_thresh")
@@ -1143,13 +1218,74 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                 # finds 317 buildings on the same epoch, because change
                 # detection runs the pair the suite's way.
                 #
-                # So satellite runs the suite's extractor, with the suite's
-                # chip and its 35 px2 floor. Drone keeps the HiSup-native
-                # multi-scale vote, which is what that checkpoint was swept
-                # for.
+                # So satellite runs the suite's extractor with SAM 3.1, and
+                # drone runs the same extractor with SAM 2.1. Both return
+                # from here, BEFORE the multi-scale vote below: the vote is
+                # HiSup's own way of firming up a mask it is unsure of, and
+                # it does nothing for a boundary that now comes from SAM.
+                # Running it would re-run SAM once per scale for the same
+                # answer, so `scales` and `min_votes` are inert on a suite
+                # pass and survive only for a run that asks for hisup_only.
+                if use_suite and suite_backend == "sam2":
+                    # Drone: this task's own HiSup checkpoint, paired with
+                    # SAM 2.1. NOT A.load_models() - that builds the
+                    # satellite HiSup, and running a drone ortho through it
+                    # would answer with the wrong model and say nothing.
+                    import bldgchange_arch as A
+                    A.hisup_runtime()
+                    hm = B._load("drone")
+                    sam = A.load_sam2(
+                        device=str(B.DEVICE),
+                        points_per_side=params.get("sam2_points"),
+                        pred_iou=params.get("sam2_pred_iou"),
+                        stability=params.get("sam2_stability"))
+                    spec = B.VARIANTS["drone"]
+                    got = A.extract_epoch_buildings(
+                        rgb, hm, sam, backend="sam2", device=str(B.DEVICE),
+                        tile_size=int(tile_px), overlap=int(overlap_px),
+                        bldg_thresh=float(bldg_thresh),
+                        # The three size rules, all converted from square
+                        # metres at THIS run's resolution. Left in the
+                        # suite's pixels they would mean a quarter of the
+                        # ground they were chosen for: the 25,000 px ceiling
+                        # is 2,250 m2 at 30 cm and 390 m2 here, which is
+                        # smaller than a school.
+                        min_area_px=int(round(B.MIN_BUILDING_M2 / (gsd * gsd))),
+                        max_area_px=int(round(SUITE_MAX_M2 / (gsd * gsd))),
+                        big_area_px=int(round(SUITE_BIG_M2 / (gsd * gsd))),
+                        # The drone checkpoint's own input statistics, which
+                        # are not the satellite config's that this extractor
+                        # would otherwise build for itself.
+                        transform=_suite_transform(spec),
+                        with_scores=True)
+                    got = [(g, sc) for g, sc in got
+                           if g is not None and not g.is_empty
+                           and g.geom_type == "Polygon"]
+                    scored.extend(got)
+                    return B._dedup([(g, g.area) for g, _sc in got])
                 if use_suite:
                     import bldgchange_arch as A
                     hm, sam = A.load_models(backend="sam3")
+                    # load_models builds the SATELLITE HiSup, which is the
+                    # right one whenever this branch runs by default. A drone
+                    # job only reaches here by asking for suite_backend=sam3
+                    # explicitly - a comparison - and it must still be read
+                    # with its own checkpoint and its own input statistics,
+                    # or the comparison measures the wrong model.
+                    sat_tf = None
+                    size_rules = {}
+                    if hisup_variant != "satellite":
+                        hm = B._load(hisup_variant)
+                        sat_tf = _suite_transform(B.VARIANTS[hisup_variant])
+                        # Only off-satellite. At the satellite work gsd the
+                        # suite's pixel constants already mean what they were
+                        # chosen to mean, and recomputing them from metres
+                        # would shift a verified-faithful port by whatever
+                        # that scene's gsd differs from 30 cm.
+                        size_rules = {
+                            "max_area_px": int(round(SUITE_MAX_M2 / (gsd * gsd))),
+                            "big_area_px": int(round(SUITE_BIG_M2 / (gsd * gsd))),
+                        }
                     # Both detection thresholds, on the job rather than only
                     # in the module. A change run needs a second, deliberately
                     # over-eager pass over the later epoch: differencing two
@@ -1166,7 +1302,8 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                         bldg_thresh=float(bldg_thresh),
                         score_hi=float(score_hi), score_lo=float(score_lo),
                         min_area_px=int(round(core_m2 / (gsd * gsd))),
-                        with_scores=True)
+                        transform=sat_tf,
+                        with_scores=True, **size_rules)
                     # The extractor returns (polygon, SAM score); _dedup wants
                     # (geometry, rank) and sorts on the rank. They arrive
                     # already de-duplicated per tile, so area stays the

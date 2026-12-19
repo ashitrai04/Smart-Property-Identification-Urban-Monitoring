@@ -16,6 +16,7 @@ Source of truth: ml/building-change-suite/core/ongole_change_pipeline.py
 """
 import os
 import sys
+import time
 
 import cv2
 import numpy as np
@@ -35,6 +36,17 @@ if _VENDOR not in sys.path:
 WEIGHT_DIR = os.environ.get("BLDGCHANGE_WEIGHTS") or os.path.join(HERE, "weights", "bldgchange")
 HISUP_WEIGHTS = os.path.join(WEIGHT_DIR, "hisup_finetuned.pth")
 SAM3_WEIGHTS = os.path.join(WEIGHT_DIR, "sam3.1_multiplex_fp16.safetensors")
+# SAM 2.1, for the drone pipeline. A different job from SAM 3.1's: there the
+# model is told the word "building" and proposes buildings; here it is told
+# nothing and proposes every object in the tile, and HiSup's mask is what
+# decides which of those proposals is a building. That is why the sam2 branch
+# of the extractor intersects each mask with HiSup's and the sam3 branch does
+# not - with no text prompt there is nothing else to separate a roof from the
+# yard beside it.
+SAM2_WEIGHTS = os.environ.get("SAM2_WEIGHTS") or os.path.join(
+    HERE, "weights", "sam2", "sam2.1_hiera_large.pt")
+# Hydra resolves this inside the installed sam2 package, not on disk here.
+SAM2_CONFIG = os.environ.get("SAM2_CONFIG", "configs/sam2.1/sam2.1_hiera_l.yaml")
 HISUP_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bldgchange_hisup.yaml")
 # SAM 3.1's text encoder needs the CLIP BPE vocabulary. The sam3 wheel does not
 # ship it: model_builder defaults to <site-packages>/assets/, which is empty on
@@ -71,6 +83,11 @@ MIN_AREA_PX = int(os.environ.get("BLDGCHANGE_MIN_AREA_PX", "35"))
 # alongside them.
 _HISUP = None
 _SAM = None
+# Keyed by backend. A single slot was enough while sam3 was the only engine,
+# but a session that runs a satellite job and then a drone job now wants both,
+# and `if _SAM is not None: return` would have handed the second job the first
+# job's engine - silently, and with no way to tell from the output.
+_SAM_BY_BACKEND = {}
 LOAD_INFO = {"loaded": False, "hisup": HISUP_WEIGHTS, "sam3": SAM3_WEIGHTS, "device": DEVICE}
 
 # Bound by load_models(), which is also where the vendored HiSup and SAM 3.1
@@ -82,6 +99,99 @@ to_single_device = None
 
 def weights_present():
     return os.path.exists(HISUP_WEIGHTS) and os.path.exists(SAM3_WEIGHTS)
+
+
+def sam2_present():
+    return os.path.exists(SAM2_WEIGHTS)
+
+
+def hisup_runtime():
+    """cfg, build_transform and to_single_device, which the extractor needs.
+
+    These used to be bound only as a side effect of load_models() loading the
+    satellite HiSup. The drone pipeline brings its own HiSup - a different
+    checkpoint, loaded by buildings.py - so it needs them without that, or
+    the extractor fails on its first line with build_transform being None.
+    """
+    global cfg, build_transform, to_single_device
+    if build_transform is None:
+        from hisup.config import cfg as _cfg
+        from hisup.dataset.build import build_transform as _bt
+        from hisup.utils.comm import to_single_device as _tsd
+        cfg, build_transform, to_single_device = _cfg, _bt, _tsd
+    return cfg, build_transform, to_single_device
+
+
+def load_sam2(device=None, points_per_side=None, pred_iou=None,
+              stability=None):
+    """SAM 2.1's automatic mask generator, loaded once and kept.
+
+    Returned on its own rather than through load_models, because the drone
+    pipeline pairs it with the drone HiSup checkpoint and load_models is
+    hard-wired to the satellite one.
+
+    The generator settings are the ones that matter for separating houses in
+    a dense block, and they are deliberately not SAM's defaults:
+
+      points_per_side 32 is a prompt every 16 px on a 512 tile - at 12.5 cm
+      that is a point every 2 m, so a 6 m house still gets several and a
+      shared wall between two houses falls between two sets of prompts
+      rather than inside one.
+
+      pred_iou_thresh and stability_score_thresh are LOWER than the defaults
+      of 0.8/0.95. The model is confident about a whole terrace and much less
+      so about where one house in it ends, which is exactly the mask wanted
+      here; the default thresholds keep the confident terrace and throw away
+      the split. HiSup's mask and the overlap gate are what reject rubbish,
+      so this stage can afford to be generous.
+
+      crop_n_layers 0: the extractor already tiles the image itself, and a
+      second cropping pass inside each tile multiplies the cost for overlap
+      that tiling has covered.
+    """
+    device = device or DEVICE
+    # Keyed on the settings as well as the backend. A sweep that asks for a
+    # different points_per_side must not be handed the generator built for
+    # the last one, which is what a bare per-backend cache would do - and it
+    # would do it silently, so every run after the first would report the
+    # first run's numbers under the new settings' name.
+    key = ("sam2", int(points_per_side or os.environ.get("SAM2_POINTS_PER_SIDE", "32")),
+           round(float(pred_iou if pred_iou is not None
+                       else os.environ.get("SAM2_PRED_IOU", "0.7")), 4),
+           round(float(stability if stability is not None
+                       else os.environ.get("SAM2_STABILITY", "0.88")), 4))
+    eng = _SAM_BY_BACKEND.get(key)
+    if eng is not None:
+        return eng
+    if not os.path.exists(SAM2_WEIGHTS):
+        raise RuntimeError(
+            f"SAM 2.1 weights not found at {SAM2_WEIGHTS}. Fetch "
+            f"sam2.1_hiera_large.pt into gpu-server/weights/sam2/, or set "
+            f"SAM2_WEIGHTS.")
+    try:
+        from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
+        from sam2.build_sam import build_sam2
+    except ModuleNotFoundError as e:
+        raise RuntimeError(
+            f"the drone building pipeline needs the '{e.name}' package, which "
+            f"is not installed under {sys.executable}. Install it with: pip "
+            f"install git+https://github.com/facebookresearch/sam2.git") from e
+    print(f"[sam2] loading {os.path.basename(SAM2_WEIGHTS)} on {device}", flush=True)
+    t0 = time.time()
+    model = build_sam2(SAM2_CONFIG, SAM2_WEIGHTS, device=device,
+                       apply_postprocessing=False)
+    eng = SAM2AutomaticMaskGenerator(
+        model,
+        points_per_side=key[1],
+        pred_iou_thresh=key[2],
+        stability_score_thresh=key[3],
+        crop_n_layers=0,
+        output_mode="binary_mask",
+    )
+    _SAM_BY_BACKEND[key] = eng
+    print(f"[sam2] ready in {time.time() - t0:.1f}s "
+          f"(points {key[1]}, iou {key[2]}, stability {key[3]})", flush=True)
+    return eng
 
 
 def load_models(backend="sam3", device=None):
@@ -255,6 +365,9 @@ def extract_epoch_buildings(
     score_hi=0.28,
     score_lo=0.20,
     with_scores=False,
+    max_area_px=25_000,
+    big_area_px=4_500,
+    transform=None,
 ):
     """Building footprints for one epoch of one macro-chunk, tile by tile.
 
@@ -264,6 +377,24 @@ def extract_epoch_buildings(
     caller can only move the bar between passes, which on a single-chunk AOI
     means one dead minute and an "estimate" built by dividing elapsed by a
     number that has not moved since the job began.
+
+    transform converts a tile to the tensor the supplied HiSup expects. It
+    defaults to the satellite config's, which is what every caller used while
+    there was only one HiSup here.
+
+    max_area_px and big_area_px are the two size rules, and they are
+    arguments because they are in PIXELS and a pixel is not a fixed amount of
+    ground. Their defaults are the suite's own numbers, which were chosen at
+    30 cm: 25,000 px is 2,250 m2 there, which is a sensible ceiling for one
+    building. The same constant at a drone ortho's 12.5 cm is 390 m2 - below
+    a school, a market hall or an apartment block, every one of which would
+    be dropped without a word. 4,500 px, the line above which a mask is
+    treated as a courtyard rather than a house and pushed down the ranking,
+    is 405 m2 at 30 cm and 70 m2 at 12.5 cm - at which point it is demoting
+    ordinary houses.
+
+    A caller that runs this at another resolution therefore has to convert
+    from square metres, the way min_area_px already is at the call site.
 
     with_scores returns [(polygon, confidence)] instead of [polygon], where
     the confidence is SAM's own score for the mask the footprint was traced
@@ -288,7 +419,12 @@ def extract_epoch_buildings(
         tiles = [(r, c, min(r + tile_size, H_full), min(c + tile_size, W_full)) for r in r_starts for c in c_starts]
 
     raw_polygons = []
-    transform = build_transform(cfg)
+    # The caller's normalisation where it gave one. The two HiSup checkpoints
+    # want different input statistics, and this function is now run with
+    # either of them, so the statistics have to travel with the model rather
+    # than be rebuilt here from whichever config was merged last.
+    if transform is None:
+        transform = build_transform(cfg)
 
     for t_i, (r1, c1, r2, c2) in enumerate(tiles):
         # Reported at the top of the NEXT tile rather than the bottom of this
@@ -332,7 +468,7 @@ def extract_epoch_buildings(
                          masks[:, 0].flatten(1).sum(1).detach().cpu().tolist()]
             order = sorted(
                 range(len(scores)),
-                key=lambda i: (areas_est[i] > 4500, -float(scores[i])),
+                key=lambda i: (areas_est[i] > big_area_px, -float(scores[i])),
             )
             cand_iter = [(masks[i, 0].detach().cpu().numpy().astype(bool), float(scores[i])) for i in order]
         else:
@@ -344,7 +480,7 @@ def extract_epoch_buildings(
         occupied = np.zeros((t_H, t_W), dtype=bool)
         for m, score in cand_iter:
             area = int(m.sum())
-            if not (min_area_px < area < 25000):
+            if not (min_area_px < area < max_area_px):
                 continue
             ov_hisup = np.logical_and(m, bin_bldg).sum() / (area + 1e-5)
 

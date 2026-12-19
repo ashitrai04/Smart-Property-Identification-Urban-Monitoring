@@ -71,9 +71,19 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # restart.
 _DRONE_V2 = os.path.join(HERE, "weights", "hisup_drone_v2.pth")
 _DRONE_V1 = os.path.join(HERE, "weights", "hisup_ongole.pth")
+# v1 is the default again. Measured instance-level at IoU >= 0.5 inside the
+# labelled region of the Ongole drone AOI, v1 alone scored F1 0.780
+# (precision 0.848, recall 0.722) and v2 alone 0.636 (0.802 / 0.527): v2
+# draws a cleaner boundary on the roofs it finds and finds fewer of them,
+# and the misses are mostly small houses - of the 184 labels v1 found and v2
+# did not, the median footprint is 69.7 m2 against 144.3 m2 for those both
+# found, and 58 % had nothing drawn over them at all. Pairing the segmenter
+# with the checkpoint that has the recall is the point of the pairing.
+#
+# HISUP_WEIGHTS still selects v2 for a comparison, with its own statistics.
 WEIGHTS = os.environ.get(
     "HISUP_WEIGHTS",
-    _DRONE_V2 if os.path.exists(_DRONE_V2) else _DRONE_V1)
+    _DRONE_V1 if os.path.exists(_DRONE_V1) else _DRONE_V2)
 # Which file is loaded, not which slot it sits in. The two drone checkpoints
 # want different input statistics, so the statistics have to follow the file:
 # a node that fell back to the previous checkpoint, or an operator who set
@@ -1061,6 +1071,13 @@ async def area_start(payload: dict = Body(...)):
               # Building delineation internals, for sweeps: the
               # smallest confident core and the model chip.
               "core_m2", "tile_px", "overlap_px", "hisup_only",
+              # Which segmenter pairs with HiSup, and SAM 2.1's own
+              # generator settings. Comparison knobs, for the same
+              # reason as the two below: without them here a sweep
+              # asking for a different backend gets the default one
+              # and reports it as the backend it asked for.
+              "suite_backend", "sam2_points", "sam2_pred_iou",
+              "sam2_stability",
               # The polygon-score floor inside the HiSup-native path. See
               # _detect_one: swept against the drone checkpoint, and the
               # satellite one's masks are flatter, so a satellite run needs to
