@@ -204,22 +204,57 @@ def restart():
     return False
 
 
+def server_commit():
+    """The commit the RUNNING server loaded, or None if it cannot say.
+
+    None means the server predates /api/version, which is itself the
+    answer: it is older than the checkout and wants restarting.
+    """
+    try:
+        with urllib.request.urlopen(f"{BASE}/api/version", timeout=10) as r:
+            return (json.load(r).get("commit") or "").split()[0] or None
+    except Exception:
+        return None
+
+
+def stale():
+    """Is the running server behind the checkout on disk?
+
+    This, and not "has the remote moved", is the question. A checkout
+    pulled by hand - which is how this watcher gets installed in the first
+    place - leaves a server running code that is already superseded, and a
+    watcher that only reacts to new commits would wait for one forever
+    while serving the old build. That is the exact fault it exists to
+    prevent, reproduced by its own first run.
+    """
+    running = server_commit()
+    if running is None:
+        return bool(servers())      # too old to report; restart if it is up
+    return not head().startswith(running)
+
+
 def tick(branch, idle_wait):
     local, remote = head(), remote_head(branch)
-    if not remote or local == remote:
+    moved = bool(remote) and local != remote
+    if not moved and not stale():
         return False
-    say(f"{branch} moved {local[:8]} -> {remote[:8]}")
+    if moved:
+        say(f"{branch} moved {local[:8]} -> {remote[:8]}")
+    else:
+        say(f"checkout is {local[:8]} but the server is running something "
+            f"older; restarting it")
     end = time.time() + idle_wait
     while busy():
         if time.time() > end:
             say("still busy; leaving the update for the next tick")
             return False
         time.sleep(20)
-    rc, out = git("pull", "--ff-only", "origin", branch)
-    if rc != 0:
-        say(f"pull refused, nothing changed: {out[-300:]}")
-        return False
-    say(f"pulled {head()[:8]}")
+    if moved:
+        rc, out = git("pull", "--ff-only", "origin", branch)
+        if rc != 0:
+            say(f"pull refused, nothing changed: {out[-300:]}")
+            return False
+        say(f"pulled {head()[:8]}")
     return restart()
 
 
