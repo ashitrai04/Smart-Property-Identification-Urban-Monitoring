@@ -1173,6 +1173,9 @@ async def area_start(payload: dict = Body(...)):
               # days either side of it to accept if that exact pass is
               # cloudy. Without these the task has no input at all.
               "date", "window_days",
+              # Turn the v2 package's shadow/vegetation/shape filter off,
+              # for a comparison against the unfiltered detection.
+              "shadow_filter",
               # Which land-cover classes survive into the result. Water
               # detection is this set to ["water"].
               "only_classes",

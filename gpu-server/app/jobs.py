@@ -924,6 +924,61 @@ def _measure_heights(geoms, crs, want=True, epoch=None):
         return None
 
 
+def _shadow_filter(scored_polys, rgb, gsd, min_area_m2, tally):
+    """The v2 package's own filter, called the way its own script calls it.
+
+    `shadow_shape_filter.py` is vendored byte for byte from the delivery and
+    invoked exactly as `run_clean_change_detection.py` invokes it - the whole
+    polygon list in one call, regularize=True - so what the webapp draws is
+    what that script produces and not a reimplementation of it.
+
+    It rejects a cast shadow read as a roof (LAB lightness and HSV value
+    against the scene's own median, plus the contrast ring around the
+    shape), tree canopy and crop (excess green, and NDVI where a NIR band
+    is given), and masks that are not building-shaped (area, width, aspect,
+    solidity), then snaps what survives to 90 degrees.
+
+    prob_map and ndvi_map are not passed. The script derives both from its
+    own watershed pass over a HiSup probability raster; this pipeline gets
+    its instances from SAM 3.1 and has no equivalent raster at this point,
+    and the window is RGB with no NIR band. The filter treats both as
+    optional and simply skips the two checks that need them - so the shadow,
+    vegetation-by-excess-green and geometry rejections all run, and the
+    probability floor does not. Supplying a stand-in would be inventing
+    inputs it was not given.
+
+    Scores are not carried through, and do not need to be: the pipeline
+    stashes every candidate in `scored` and rejoins confidence by geometry
+    after selection, in _instance_confidence.
+
+    Satellite only. The drone path is a different checkpoint at four times
+    the resolution, where these thresholds were never swept and a 2.2 m
+    minimum width means something else entirely.
+    """
+    import shadow_shape_filter as SF
+
+    polys = [g for g, _sc in scored_polys]
+    if not polys:
+        return scored_polys
+    try:
+        kept, st = SF.filter_and_regularize_buildings(
+            polys,
+            rgb,
+            gsd_m=float(gsd),
+            min_area_m2=float(min_area_m2),
+            regularize=True,
+        )
+    except Exception as e:                                # noqa: BLE001
+        # A filter fault must cost the filtering, not the detection.
+        tally["filter_error"] = tally.get("filter_error", 0) + 1
+        print("[shadow-filter] %s: %s" % (type(e).__name__, str(e)[:160]),
+              flush=True)
+        return scored_polys
+    for reason, n in (st.get("rejected") or {}).items():
+        tally[reason] = tally.get(reason, 0) + n
+    return [(g, 0.0) for g in kept]
+
+
 def _run_hisup(job, img, out_dir, *, params_override=None,
                progress_span=None, collect=None, phase=None, live=None):
     """Delineate buildings over an area of a registered orthomosaic.
@@ -1140,6 +1195,11 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
     # things survive, so it is on the job and not only in the module.
     sam_overlap = params.get("sam_overlap")
     sam_overlap = 0.25 if sam_overlap is None else float(sam_overlap)
+    # The v2 satellite package's shadow / vegetation / shape filter. On for
+    # satellite, which is what it was built and swept for; `shadow_filter`
+    # false turns it off for a comparison.
+    shadow_filter = params.get("shadow_filter")
+    shadow_filter = True if shadow_filter is None else bool(shadow_filter)
     # TIME_ST for anything we detect is the date of the picture it came from,
     # not the date the job ran - the feature is evidence about that epoch.
     epoch_date = img.get("captured")
@@ -1171,6 +1231,7 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
         use_tally = {}
         repair_tally = {}
         small_tally = {}        # footprints too small or too thin to be buildings
+        shadow_tally = {}       # rejected as shadow, vegetation or not a building shape
         written = []            # every footprint already written, for seams
         # Where each window's keep-band starts. Built from the FULL grid, not
         # from the AOI-filtered cells: the bands have to tile the raster the
@@ -1349,6 +1410,9 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                         if inv != 1.0:
                             got = [(_aff.scale(g, inv, inv, origin=(0, 0)), sc)
                                    for g, sc in got]
+                        if shadow_filter and hisup_variant == "satellite":
+                            got = _shadow_filter(got, rgb, gsd, core_m2,
+                                                 shadow_tally)
                         # Stashed in the window's own pixel frame, across
                         # every scale, for _instance_confidence.
                         scored.extend(got)
@@ -1601,6 +1665,13 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                  % (min_bldg_m2, min_bldg_w)),
     } if (min_bldg_m2 > 0 or min_bldg_w > 0) else {"state": "off"}
     if want_repair:
+        if shadow_tally:
+            stats["shadow_filter"] = dict(
+                shadow_tally,
+                note="Footprints rejected by the v2 satellite package's own "
+                     "filter: cast shadow read as a roof, tree canopy or "
+                     "crop, and masks that are not building-shaped. What "
+                     "survives is snapped to 90 degrees.")
         stats["overlap_repair"] = dict(
             repair_tally,
             note=("Footprints are one per building: a roof returned by two "
