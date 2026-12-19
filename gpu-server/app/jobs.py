@@ -2476,6 +2476,14 @@ def _run_landcover(job, img, out_dir):
             "min_area_m2": min_area,
             "edge_drop_px": LANDCOVER_EDGE_PX,
             "blended": True,
+            # This result IS the class raster. Said plainly, because the
+            # panel decides whether to draw tiles or vectors from these
+            # stats, and when the field was absent it had to guess - which
+            # it got wrong in the one direction that leaves a finished run
+            # with an empty map. Read off the disk rather than assumed, so
+            # it stays true if this path ever stops writing one.
+            "class_raster": (out_dir / "classes.tif").exists(),
+            "method": "raster",
             "placed": placed,
             "place_note": ("Every patch carries the ULB, ward, locality and "
                            "road of the surveyed buildings around it, the "

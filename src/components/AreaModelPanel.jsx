@@ -1728,21 +1728,26 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                         }
                         st = st || {};
                         /*
-                         * Unknown means VECTORS, not raster.
+                         * When the stats say nothing, go by the model.
                          *
-                         * `method` defaults to "vector" on the server, and
-                         * the vector path writes no classes.tif at all. So
-                         * when the stats could not be read - the status tick
-                         * failed and the retry failed too, which a tunnel
-                         * does - the old default inverted the server's own
-                         * and put a tile layer with no tiles on the map.
-                         * That is a legend reporting real hectares over an
-                         * empty map, which is exactly the fault this line
-                         * was written to prevent, reached by the one route
-                         * it did not cover.
+                         * A two-epoch model defaults to the vector method on
+                         * the server and writes no classes.tif at all, so
+                         * assuming a raster for one puts a tile layer with
+                         * no tiles on the map: a legend reporting real
+                         * hectares over nothing.
+                         *
+                         * A single-epoch raster model is the opposite. Land
+                         * cover and water detection ARE a class raster and
+                         * their vector collection is empty or nearly so, so
+                         * assuming vectors for one draws nothing at all -
+                         * a finished run with an empty map, which is how
+                         * this was reported. Both defaults are now only a
+                         * fallback: the server states class_raster outright
+                         * and this reads it.
                          */
                         const hasRaster = st.class_raster
-                            ?? (st.method ? st.method !== "vector" : false);
+                            ?? (st.method ? st.method !== "vector"
+                                          : !isTwoEpochRef.current);
                         // Land cover's result is the class raster, not vectors:
                         // loadResult would fetch an empty collection and the
                         // panel would report a finished job with nothing drawn.
