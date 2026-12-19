@@ -2614,10 +2614,16 @@ def _run_waterquality(job, img, out_dir):
         # instead leaves the operator unsure whether the model found nothing
         # or the service did.
         res = dict(res or {})
-        res["quality"] = {"classes": [], "water_area_m2": 0.0}
-        res["quality_note"] = ("no water was detected in this area, so there "
-                               "was nothing to grade")
-        res["date"] = date
+        # Into res["stats"], not onto res: the caller persists res["layers"]
+        # and res["stats"] and drops everything else, so a key added at the
+        # top level is written nowhere and the panel shows a finished run
+        # with an empty legend.
+        st = dict(res.get("stats") or {})
+        st["quality"] = {"classes": [], "water_area_m2": 0.0}
+        st["quality_note"] = ("no water was detected in this area, so there "
+                              "was nothing to grade")
+        st["date"] = date
+        res["stats"] = st
         return res
 
     # ── stage 2: what it looks like on that date ─────────────────────
@@ -2640,7 +2646,7 @@ def _run_waterquality(job, img, out_dir):
         wq.EVALSCRIPT, (minx, miny, maxx, maxy), crs="EPSG:4326",
         start=start, end=end, width=sw, height=sh, n_bands=wq.N_BANDS)
 
-    ndti, ndci, ndwi, valid = arr[0], arr[1], arr[2], arr[3]
+    ndti, ndci, ndwi, valid, scl = arr[0], arr[1], arr[2], arr[3], arr[4]
     if float((valid > 0.5).mean()) < 0.02:
         raise ValueError(
             "Sentinel-2 returned almost nothing usable for %s over this area "
@@ -2655,6 +2661,7 @@ def _run_waterquality(job, img, out_dir):
     import cv2
     up = lambda a: cv2.resize(a, (bw, bh), interpolation=cv2.INTER_NEAREST)
     ndti_u, ndci_u, ndwi_u, valid_u = up(ndti), up(ndci), up(ndwi), up(valid)
+    scl_u = up(scl)
 
     water = wq.water_mask(ndwi_u, valid_u, detected=detected)
     graded = wq.grade(ndti_u, ndci_u, water)
@@ -2666,20 +2673,26 @@ def _run_waterquality(job, img, out_dir):
 
     summary = wq.summarise(graded, px_area)
     res = dict(res or {})
-    res["quality"] = summary
-    res["indices"] = wq.indices_summary(ndti_u, ndci_u, water)
-    res["date"] = date
-    res["date_range"] = [start, end]
-    res["sentinel_px_m"] = 10
-    res["graded_px"] = int((graded > 0).sum())
-    res["detected_water_m2"] = round(float(detected.sum()) * px_area, 1)
-    res["unreadable_water_m2"] = round(
+    # Into res["stats"]: see the note on the no-water path above.
+    st = dict(res.get("stats") or {})
+    st["quality"] = summary
+    st["indices"] = wq.indices_summary(ndti_u, ndci_u, water)
+    conf = wq.confidence(scl_u, water)
+    if conf:
+        st["confidence"] = conf
+    st["date"] = date
+    st["date_range"] = [start, end]
+    st["sentinel_px_m"] = 10
+    st["graded_px"] = int((graded > 0).sum())
+    st["detected_water_m2"] = round(float(detected.sum()) * px_area, 1)
+    st["unreadable_water_m2"] = round(
         float((detected & ~water).sum()) * px_area, 1)
-    res["note"] = (
+    st["quality_note"] = (
         "Water outlines come from the land-cover model on this host's own "
         "imagery; the grades come from Sentinel-2 at 10 m on %s. The grades "
         "are optical indicators of turbidity and chlorophyll, not a "
         "laboratory water quality index." % date)
+    res["stats"] = st
     _progress(job["id"], 1.0)
     return res
 

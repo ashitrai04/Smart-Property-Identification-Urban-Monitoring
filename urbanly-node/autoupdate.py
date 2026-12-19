@@ -175,6 +175,12 @@ def wait_ready(timeout=240):
     return False
 
 
+# Extra environment to give the model server when it is next started.
+# Filled by --set-env. Held in memory only: these are credentials, and this
+# watcher must not become a place where one gets written to disk.
+EXTRA_ENV = {}
+
+
 def restart():
     procs = servers()
     if not procs:
@@ -182,6 +188,14 @@ def restart():
         return False
     pid, args = procs[0]
     env = env_of(pid) or dict(os.environ)
+    if EXTRA_ENV:
+        # Added to what the running server already had, never replacing it.
+        # Starting a server from a fresh environment is how SP_DATA and
+        # SP_ROOT were lost once already, which moved the job database and
+        # every result somewhere the webapp does not read.
+        env.update(EXTRA_ENV)
+        say("adding to the server's environment: "
+            + ", ".join(sorted(EXTRA_ENV)))
     argv = cmd_of(pid) or [
         sys.executable, "-u", "-m", "uvicorn", "main:app",
         "--app-dir", "app", "--host", "0.0.0.0", "--port", str(PORT)]
@@ -344,7 +358,23 @@ def main():
                     help="check once and exit")
     ap.add_argument("--restart-now", action="store_true",
                     help="restart the server without checking for a commit")
+    ap.add_argument("--set-env", action="append", default=[], metavar="K=V",
+                    help="give the model server this variable when it is "
+                         "restarted, on top of the environment it already "
+                         "has. Repeatable. Held in memory, never written "
+                         "down - pass a credential this way and it lives as "
+                         "long as this watcher and no longer.")
     a = ap.parse_args()
+    for kv in a.set_env:
+        k, _, v = kv.partition("=")
+        if not k or not _:
+            ap.error(f"--set-env wants KEY=VALUE, got {kv!r}")
+        EXTRA_ENV[k.strip()] = v
+    if EXTRA_ENV and not (a.restart_now or a.once):
+        # Nothing would apply them until the next commit lands, which could
+        # be days. Say so rather than appear to have worked.
+        say("note: %s will be applied at the next restart. Add --restart-now "
+            "to apply them straight away." % ", ".join(sorted(EXTRA_ENV)))
 
     if a.restart_now:
         sys.exit(0 if restart() else 1)

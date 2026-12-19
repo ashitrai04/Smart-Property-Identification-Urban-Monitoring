@@ -51,9 +51,20 @@ function evaluatePixel(s) {
   var ndti = nd(s.B04, s.B03);
   var ndci = nd(s.B05, s.B04);
   var ndwi = nd(s.B03, s.B08);
-  // SCL: 3 cloud shadow, 8/9 cloud medium/high, 10 thin cirrus, 11 snow,
-  // 1 saturated, 0 nodata. Anything here is not a reading of the water.
-  var bad = (s.SCL === 0 || s.SCL === 1 || s.SCL === 3 || s.SCL === 8
+  // SCL rejection, and what is deliberately NOT rejected.
+  //
+  // Out: 0 nodata, 1 saturated, 8/9 cloud, 10 cirrus, 11 snow. A reading
+  // through cloud is not a reading of the water.
+  //
+  // KEPT: 3 (cloud shadow) and 7 (unclassified), because Sen2Cor routinely
+  // labels dark inland water as one of them. Measured over one Ongole tank
+  // on three dates, with NDWI steady at 0.42-0.63 throughout - unmistakably
+  // water every time - the same pixels came back 6 (water), then 7, then 3.
+  // Rejecting 3 threw away 96 % of that scene and graded nothing at all,
+  // which is how this was found. Shadow is reported as a confidence caveat
+  // instead, because it does bias the indices low and a silent false
+  // "clear" is the worst outcome here.
+  var bad = (s.SCL === 0 || s.SCL === 1 || s.SCL === 8
              || s.SCL === 9 || s.SCL === 10 || s.SCL === 11);
   var valid = (s.dataMask === 1 && !bad) ? 1 : 0;
   return [ndti, ndci, ndwi, valid, s.SCL];
@@ -179,6 +190,36 @@ def colormap():
         h = g["color"].lstrip("#")
         cm[g["id"]] = (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), 255)
     return cm
+
+
+# SCL values that mean the reading is usable but less trustworthy. Shadow
+# darkens water, which pushes both indices down and reads as cleaner water
+# than there is - the one direction of error worth announcing.
+SUSPECT_SCL = {3: "cloud shadow", 7: "unclassified"}
+
+
+def confidence(scl, water):
+    """How much of the graded water carried a doubtful scene class."""
+    import numpy as np
+    n = int(water.sum())
+    if not n:
+        return {}
+    out = {}
+    for v, name in SUSPECT_SCL.items():
+        share = float((scl[water] == v).sum()) / n
+        if share > 0.005:
+            out[name] = round(share, 3)
+    if out:
+        worst = max(out.values())
+        out["note"] = (
+            "Sentinel's own scene classification calls %s of the graded water "
+            "%s. Over dark inland water that label is often wrong - the same "
+            "tank can come back water, unclassified and cloud shadow on three "
+            "dates - so the reading is kept. Where it IS shadow the indices "
+            "run low, which reads as cleaner water than there is."
+            % ("%.0f%%" % (100 * worst),
+               " or ".join(k for k in out if k != "note")))
+    return out
 
 
 def indices_summary(ndti, ndci, water):

@@ -196,38 +196,73 @@ def _crs_uri(crs):
     return f"http://www.opengis.net/def/crs/EPSG/0/{c}"
 
 
-def search_dates(bbox, *, crs="EPSG:4326", start, end, maxcc=60, limit=40):
-    """Which Sentinel-2 dates actually exist over this area.
+CATALOG_URL = os.environ.get(
+    "SH_CATALOG_URL", "https://sh.dataspace.copernicus.eu/api/v1/catalog/1.0.0/search")
+
+
+def search_dates(bbox, *, crs="EPSG:4326", start, end, maxcc=60, limit=100):
+    """Which Sentinel-2 passes exist over this box, newest first.
 
     The date picker needs this. Offering a calendar and letting the operator
     pick a day with no overpass produces an empty raster and a run that
     failed for a reason nothing on the screen explains; Sentinel-2 revisits
     every few days, so most dates are empty.
+
+    Uses the authenticated STAC catalogue rather than the open resto
+    endpoint - resto's collection path answers 404 on this deployment, and
+    a date list is worth having a token for. Cloud cover comes back per
+    date because it decides whether a pass is usable at all.
     """
-    cid, _ = _credentials()
-    url = ("https://catalogue.dataspace.copernicus.eu/resto/api/collections"
-           "/Sentinel2/search.json?" + urllib.parse.urlencode({
-               "startDate": f"{start}T00:00:00Z",
-               "completionDate": f"{end}T23:59:59Z",
-               "box": ",".join(str(x) for x in bbox),
-               "cloudCover": f"[0,{int(maxcc)}]",
-               "productType": "S2MSI2A",
-               "maxRecords": int(limit),
-               "sortParam": "startDate",
-               "sortOrder": "descending",
-           }))
+    body = {
+        "bbox": [float(x) for x in bbox],
+        "datetime": f"{start}T00:00:00Z/{end}T23:59:59Z",
+        "collections": [COLLECTION],
+        "limit": int(limit),
+        "fields": {"include": ["id", "properties.datetime",
+                               "properties.eo:cloud_cover"],
+                   "exclude": []},
+    }
+    req = urllib.request.Request(
+        CATALOG_URL, data=json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {token()}",
+                 "Content-Type": "application/json",
+                 # geo+json, not json: this endpoint answers 406 to a plain
+                 # application/json Accept, which reads as a bad request and
+                 # is really a content negotiation refusal.
+                 "Accept": "application/geo+json"})
     try:
-        with urllib.request.urlopen(url, timeout=45) as r:
+        with urllib.request.urlopen(req, timeout=45) as r:
             d = json.load(r)
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode()[:300]
+        except Exception:
+            pass
+        raise SentinelUnavailable(
+            f"the Copernicus catalogue returned {e.code}. {detail}")
     except Exception as e:
         raise SentinelUnavailable(f"could not search Copernicus: {e}")
-    out, seen = [], set()
+
+    # One entry per DATE, not per tile. An AOI on a tile boundary is covered
+    # by two or three products from the same pass; listing them separately
+    # would offer the operator the same day three times. The cloudiest tile
+    # is the one that matters, because it is the one that may be over the
+    # water, so the worst of them is kept rather than the best.
+    best = {}
     for f in d.get("features") or []:
-        p = f.get("properties") or {}
-        day = str(p.get("startDate") or "")[:10]
-        if not day or day in seen:
+        p = (f or {}).get("properties") or {}
+        day = str(p.get("datetime") or "")[:10]
+        if not day:
             continue
-        seen.add(day)
-        out.append({"date": day,
-                    "cloud": round(float(p.get("cloudCover") or 0), 1)})
-    return out
+        cc = p.get("eo:cloud_cover")
+        cc = float(cc) if cc is not None else None
+        if day not in best or (cc is not None
+                               and (best[day] is None or cc > best[day])):
+            best[day] = cc
+    rows = [{"date": k, "cloud": round(v, 1) if v is not None else None}
+            for k, v in best.items()]
+    rows = [r for r in rows
+            if r["cloud"] is None or r["cloud"] <= float(maxcc)]
+    rows.sort(key=lambda r: r["date"], reverse=True)
+    return rows
