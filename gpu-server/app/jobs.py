@@ -1203,7 +1203,22 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
     # Which detector draws satellite footprints: "hisup" is the v2
     # package's own watershed pipeline, HiSup weights only; "sam3" is the
     # previous path, kept for a comparison.
-    sat_detector = str(params.get("sat_detector") or "hisup").strip().lower()
+    # Measured against the 2017 municipal survey on a dense block, scored
+    # instance-level at IoU >= 0.5: SAM 3.1 with the v2 checkpoint found 108
+    # of 288 surveyed buildings (precision 0.484, recall 0.375, F1 0.423);
+    # the package's HiSup-only watershed pipeline found 52 (0.377 / 0.181 /
+    # 0.244). Half the recall, and worse precision too - so it is not
+    # trading detections for cleanliness, it is simply missing more. That
+    # is the under-detection this was meant to cure, made worse.
+    #
+    # The pipeline is kept and reachable as sat_detector="hisup", because
+    # the difference is very likely this caller and not that code: the
+    # script was written for a whole AOI and this one hands it 1024 px
+    # windows, where the watershed seeding and the filter's scene-level
+    # brightness statistics both see something narrower than they were
+    # built for. Worth revisiting by running it per AOI rather than per
+    # window; not worth shipping as the default on these numbers.
+    sat_detector = str(params.get("sat_detector") or "sam3").strip().lower()
     # TIME_ST for anything we detect is the date of the picture it came from,
     # not the date the job ran - the feature is evidence about that epoch.
     epoch_date = img.get("captured")
