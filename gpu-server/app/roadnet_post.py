@@ -237,6 +237,9 @@ def cross_sections(o, P, E, max_m=25.0, thr=0.4):
 # tree or a shadow hid a stretch of them.
 #
 # The script's own argparse defaults, as constants.
+# The script's figure for step 0a, kept as the documented value for a
+# caller that deliberately asks for the repair. It is NOT the default
+# here any more - see tidy_network.
 LONG_GAP = 150.0     # m: join two dead ends that point straight at each other
 LONG_CONE = 12.0     # deg: how straight "straight at each other" has to be
 SPUR_DROP = 20.0     # m: drop a piece loose at one end and shorter than this
@@ -267,7 +270,7 @@ def _head(g, at_start, back=30.0):
     return v / nn if nn > 1e-6 else None
 
 
-def tidy_network(geoms, ws, window_m=None):
+def tidy_network(geoms, ws, window_m=None, long_gap=0.0):
     """render_roads.py's steps 0a-0c, on merged centrelines, in metres.
 
     Returns (geoms, widths, stats). The script runs on a whole ortho, where
@@ -290,7 +293,19 @@ def tidy_network(geoms, ws, window_m=None):
 
     # 0a. long straight gaps: a main road broken where trees or shadow hid
     #     it. Two dead ends pointing at each other, similar width -> joined.
-    if LONG_GAP > 0 and len(geoms) > 1:
+    #
+    # OFF unless a caller asks for it, where the script defaults it to 150 m.
+    # The step invents a straight line between two dead ends and then draws
+    # it, at road width, as carriageway: the output asserts a road across
+    # ground the model never saw one on, and up to 150 m of it. On a drone
+    # AOI with open fields between streets that is two unrelated road ends
+    # bridged across a field, which is what it was reported as - a long
+    # tapering wedge of "road" over bare ground, between two real roads.
+    #
+    # neaten() already defaults it off for this reason and says so. This
+    # module did not, and it runs FIRST, so turning it off downstream could
+    # not help: the invented line was already in the network by then.
+    if long_gap > 0 and len(geoms) > 1:
         cnt = _end_count(geoms)
         D = []
         for i, g in enumerate(geoms):
@@ -305,7 +320,7 @@ def tidy_network(geoms, ws, window_m=None):
         cand = []
         if len(D) > 1:
             kd = cKDTree(np.array([d[1] for d in D]))
-            for a_, b_ in kd.query_pairs(LONG_GAP):
+            for a_, b_ in kd.query_pairs(long_gap):
                 (ia, pa, ha), (ib, pb, hb) = D[a_], D[b_]
                 if ia == ib:
                     continue
