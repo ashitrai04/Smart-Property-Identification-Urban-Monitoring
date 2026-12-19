@@ -72,12 +72,18 @@ def remote_head(branch):
     return git("rev-parse", f"origin/{branch}")[1]
 
 
-def servers():
-    """Model server processes started from THIS checkout.
+def procs_in(directory):
+    """Python processes whose working directory IS this one.
 
-    Matched on the command line and the working directory together. On a
-    shared GPU box someone else may be running their own uvicorn, and this
-    must never touch it; the directory check is what makes that safe.
+    The directory is the whole safety rule. On a shared GPU box other
+    people run their own servers, and matching on a command line alone
+    would eventually kill one of theirs; a process rooted in this
+    checkout is this checkout's to manage and nothing else is.
+
+    Deliberately not also matched on "uvicorn": the data server is not
+    started that way on every machine, and a watcher that only knew the
+    one spelling restarted the model server and silently left the other
+    half of the stack running superseded code.
     """
     out = []
     try:
@@ -85,20 +91,30 @@ def servers():
                             text=True, timeout=20).stdout
     except Exception:
         return out
-    want = os.path.realpath(str(GPU_DIR))
+    want = os.path.realpath(str(directory))
+    me = os.getpid()
     for line in ps.splitlines()[1:]:
-        line = line.strip()
-        pid, _, args = line.partition(" ")
-        if "uvicorn" not in args or "main:app" not in args:
+        pid, _, args = line.strip().partition(" ")
+        if "python" not in args:
             continue
+        if "autoupdate.py" in args:
+            continue                      # never restart the watcher itself
         try:
             pid = int(pid)
+            if pid == me:
+                continue
             cwd = os.path.realpath(os.readlink(f"/proc/{pid}/cwd"))
         except Exception:
             continue
         if cwd == want:
             out.append((pid, args.strip()))
     return out
+
+
+def servers():
+    """Model server processes started from this checkout."""
+    return [(p, a) for p, a in procs_in(GPU_DIR)
+            if "uvicorn" in a and "main:app" in a]
 
 
 def env_of(pid):
@@ -233,6 +249,56 @@ def stale():
     return not head().startswith(running)
 
 
+DATA_DIR_SRV = REPO / "local-server"
+
+
+def restart_data():
+    """Restart the data server, the half that owns the tunnel.
+
+    The Cloudflare process is NOT touched. It is a separate process
+    pointed at a port, so bringing the Python behind that port back up
+    keeps the same public URL - which matters, because the URL is what
+    the registry published and what the webapp is using right now.
+
+    Only called when the pull actually changed something under
+    local-server/. Restarting it on every commit would interrupt tile
+    and layer serving for no reason.
+    """
+    procs = procs_in(DATA_DIR_SRV)
+    if not procs:
+        say("no data server from this checkout is running")
+        return False
+    pid, _args = procs[0]
+    env = env_of(pid) or dict(os.environ)
+    argv = cmd_of(pid)
+    if not argv:
+        say("cannot read the data server's command line; leaving it alone")
+        return False
+    say(f"restarting the data server, pid {pid}")
+    for p, _a in procs:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except Exception:
+            pass
+    for _ in range(40):
+        if not procs_in(DATA_DIR_SRV):
+            break
+        time.sleep(1)
+    log_path = Path(os.environ.get(
+        "UN_DATA_LOG", str(REPO / "urbanly-node" / "logs" / "data.log")))
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(log_path, "ab", buffering=0)
+    proc = subprocess.Popen(argv, cwd=str(DATA_DIR_SRV), env=env,
+                            stdout=fh, stderr=fh, start_new_session=True)
+    say(f"data server restarted as pid {proc.pid}; log {log_path}")
+    return True
+
+
+def changed_paths(before, after):
+    rc, out = git("diff", "--name-only", before, after)
+    return [] if rc != 0 else [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+
 def tick(branch, idle_wait):
     local, remote = head(), remote_head(branch)
     moved = bool(remote) and local != remote
@@ -249,13 +315,22 @@ def tick(branch, idle_wait):
             say("still busy; leaving the update for the next tick")
             return False
         time.sleep(20)
+    touched = []
     if moved:
+        was = head()
         rc, out = git("pull", "--ff-only", "origin", branch)
         if rc != 0:
             say(f"pull refused, nothing changed: {out[-300:]}")
             return False
         say(f"pulled {head()[:8]}")
-    return restart()
+        touched = changed_paths(was, head())
+    ok = restart()
+    # The data server is a separate process from a separate directory, so
+    # a pull that changed it leaves it running the old code however many
+    # times the model server is restarted.
+    if any(p.startswith("local-server/") for p in touched):
+        restart_data()
+    return ok
 
 
 def main():

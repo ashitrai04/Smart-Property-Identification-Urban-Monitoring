@@ -709,6 +709,13 @@ async def _proxy_results(request: Request, jid: str = "", z: str = "", x: str = 
     return await _proxy(request, request.url.path)
 
 
+# Which commit the MODEL server is running. Proxied rather than answered
+# here, because this process and that one are restarted separately and the
+# whole point of the route is to say what the thing doing the detecting
+# actually loaded. Answering it locally would report this server's code and
+# look right while the model server ran something else - the exact
+# confusion the route exists to end.
+@app.api_route("/api/version", methods=["GET", "OPTIONS"])
 @app.api_route("/predict", methods=["POST", "OPTIONS"])
 @app.api_route("/predict-url", methods=["POST", "OPTIONS"])
 @app.api_route("/predict-fusion", methods=["POST", "OPTIONS"])
