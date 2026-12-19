@@ -177,6 +177,45 @@ def _startup():
 
 
 # ── health ───────────────────────────────────────────────────────
+_STARTED = __import__("time").time()
+
+
+def _code_version():
+    """The commit this PROCESS is running, resolved once at import.
+
+    Resolved at import and not per request, deliberately: that is what makes
+    it answer the only question worth asking, which is not "what is in the
+    checkout" but "what did the server actually load". A pulled checkout
+    whose server has not been restarted still serves the old code and looks
+    identical from outside - twice in one afternoon that turned a measured
+    result into a measurement of nothing.
+    """
+    import subprocess
+    from pathlib import Path
+    repo = Path(__file__).resolve().parents[2]
+    try:
+        r = subprocess.run(["git", "log", "--oneline", "-1"], cwd=str(repo),
+                           capture_output=True, text=True, timeout=15)
+        return (r.stdout or "").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+_VERSION = _code_version()
+
+
+@app.get("/api/version")
+def version():
+    """What this running server is: its commit, and how long it has been up.
+
+    Open, because it is read-only and reveals nothing the public repository
+    does not already say.
+    """
+    import time as _t
+    return {"commit": _VERSION, "started": _STARTED,
+            "uptime_s": round(_t.time() - _STARTED, 1)}
+
+
 @app.get("/")
 @app.get("/api/health")
 def health():

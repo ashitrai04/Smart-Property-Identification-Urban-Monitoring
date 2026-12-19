@@ -1,0 +1,254 @@
+"""Keep this machine's model server on the latest commit, by itself.
+
+For a serving machine you do not administer. It needs no service, no open
+port, no credentials and no root: you start it once from a notebook cell or
+a terminal and it watches the repository.
+
+    python urbanly-node/autoupdate.py --once     # pull and restart now, then exit
+    python urbanly-node/autoupdate.py            # watch forever
+
+Every interval it asks the remote whether `main` has moved. If it has, it
+waits for the GPU to go idle, pulls, restarts the model server, and waits
+for it to answer. If `main` has not moved it does nothing at all - no
+restart, no interruption, no log noise.
+
+Why this exists
+---------------
+A pulled checkout whose server was never restarted still serves the old
+code, and looks identical from the outside: same health response, same
+weights, same everything. Twice in one afternoon that turned a measured
+result into a measurement of nothing - once as a 25-minute run of code that
+had not been loaded, once as four "different" configurations that were all
+the default. This removes the step that was being forgotten.
+
+What it does NOT do
+-------------------
+It never restarts while a job is running or queued. A delineation run is
+tens of minutes of GPU time and killing one halfway is worse than serving
+yesterday's code for another ten minutes. It waits, and if the wait runs
+out it leaves the update for the next tick rather than forcing it.
+
+The restart inherits the environment of the server it replaces, read from
+that process rather than from whoever starts this script. That is the whole
+reason it reads /proc: a restart launched from a notebook inherits the
+notebook's environment, and any SP_DATA, SP_ROOT or GEO_DATA_DIR the
+original server had is silently lost - which moves the job database and
+every result to a different directory, where the webapp cannot find them.
+The symptom is a finished run with nothing on the map, and nothing in the
+log to explain it.
+"""
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+GPU_DIR = REPO / "gpu-server"
+PORT = int(os.environ.get("UN_MODEL_PORT", "8800"))
+BASE = f"http://127.0.0.1:{PORT}"
+
+
+def say(msg):
+    print(f"[autoupdate {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def git(*args, timeout=300):
+    r = subprocess.run(["git"] + list(args), cwd=str(REPO),
+                       capture_output=True, text=True, timeout=timeout)
+    return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
+
+
+def head():
+    return git("rev-parse", "HEAD")[1]
+
+
+def remote_head(branch):
+    git("fetch", "--quiet", "origin", branch)
+    return git("rev-parse", f"origin/{branch}")[1]
+
+
+def servers():
+    """Model server processes started from THIS checkout.
+
+    Matched on the command line and the working directory together. On a
+    shared GPU box someone else may be running their own uvicorn, and this
+    must never touch it; the directory check is what makes that safe.
+    """
+    out = []
+    try:
+        ps = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True,
+                            text=True, timeout=20).stdout
+    except Exception:
+        return out
+    want = os.path.realpath(str(GPU_DIR))
+    for line in ps.splitlines()[1:]:
+        line = line.strip()
+        pid, _, args = line.partition(" ")
+        if "uvicorn" not in args or "main:app" not in args:
+            continue
+        try:
+            pid = int(pid)
+            cwd = os.path.realpath(os.readlink(f"/proc/{pid}/cwd"))
+        except Exception:
+            continue
+        if cwd == want:
+            out.append((pid, args.strip()))
+    return out
+
+
+def env_of(pid):
+    """That process's own environment, so a restart does not lose it."""
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            raw = fh.read()
+    except Exception:
+        return None
+    env = {}
+    for chunk in raw.split(b"\0"):
+        if not chunk:
+            continue
+        k, _, v = chunk.partition(b"=")
+        try:
+            env[k.decode()] = v.decode()
+        except Exception:
+            pass
+    return env or None
+
+
+def cmd_of(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            parts = [p.decode() for p in fh.read().split(b"\0") if p]
+        return parts or None
+    except Exception:
+        return None
+
+
+def busy():
+    """True while the server has work, so a restart would destroy it."""
+    for status in ("running", "queued"):
+        try:
+            with urllib.request.urlopen(
+                    f"{BASE}/jobs?status={status}&limit=5", timeout=10) as r:
+                rows = json.load(r)
+            rows = rows if isinstance(rows, list) else rows.get("jobs") or []
+            if rows:
+                return True
+        except Exception:
+            # Unreachable is not idle. A server mid-restart or behind a
+            # stalled tunnel must not be read as "safe to kill".
+            return True
+    return False
+
+
+def wait_ready(timeout=240):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            with urllib.request.urlopen(f"{BASE}/api/health", timeout=5) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(3)
+    return False
+
+
+def restart():
+    procs = servers()
+    if not procs:
+        say("no model server from this checkout is running; not starting one")
+        return False
+    pid, args = procs[0]
+    env = env_of(pid) or dict(os.environ)
+    argv = cmd_of(pid) or [
+        sys.executable, "-u", "-m", "uvicorn", "main:app",
+        "--app-dir", "app", "--host", "0.0.0.0", "--port", str(PORT)]
+    say(f"stopping pid {pid}")
+    for p, _a in procs:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except Exception:
+            pass
+    for _ in range(40):
+        if not servers():
+            break
+        time.sleep(1)
+    for p, _a in servers():
+        try:
+            os.kill(p, signal.SIGKILL)
+        except Exception:
+            pass
+        time.sleep(2)
+
+    log_path = Path(os.environ.get(
+        "UN_MODEL_LOG", str(REPO / "urbanly-node" / "logs" / "models.log")))
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(log_path, "ab", buffering=0)
+    proc = subprocess.Popen(argv, cwd=str(GPU_DIR), env=env,
+                            stdout=fh, stderr=fh, start_new_session=True)
+    say(f"started pid {proc.pid}; log {log_path}")
+    if wait_ready():
+        try:
+            with urllib.request.urlopen(f"{BASE}/api/version", timeout=10) as r:
+                say(f"serving {json.load(r).get('commit')}")
+        except Exception:
+            say("up (this build has no /api/version)")
+        return True
+    say("the server did not answer in time - check the log")
+    return False
+
+
+def tick(branch, idle_wait):
+    local, remote = head(), remote_head(branch)
+    if not remote or local == remote:
+        return False
+    say(f"{branch} moved {local[:8]} -> {remote[:8]}")
+    end = time.time() + idle_wait
+    while busy():
+        if time.time() > end:
+            say("still busy; leaving the update for the next tick")
+            return False
+        time.sleep(20)
+    rc, out = git("pull", "--ff-only", "origin", branch)
+    if rc != 0:
+        say(f"pull refused, nothing changed: {out[-300:]}")
+        return False
+    say(f"pulled {head()[:8]}")
+    return restart()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--branch", default="main")
+    ap.add_argument("--interval", type=int, default=120,
+                    help="seconds between checks")
+    ap.add_argument("--idle-wait", type=int, default=3600,
+                    help="seconds to wait for the GPU to go idle")
+    ap.add_argument("--once", action="store_true",
+                    help="check once and exit")
+    ap.add_argument("--restart-now", action="store_true",
+                    help="restart the server without checking for a commit")
+    a = ap.parse_args()
+
+    if a.restart_now:
+        sys.exit(0 if restart() else 1)
+    if a.once:
+        tick(a.branch, a.idle_wait)
+        sys.exit(0)
+    say(f"watching {a.branch} every {a.interval}s from {REPO}")
+    while True:
+        try:
+            tick(a.branch, a.idle_wait)
+        except Exception as e:
+            say(f"tick failed, will try again: {e}")
+        time.sleep(a.interval)
+
+
+if __name__ == "__main__":
+    main()
