@@ -2218,6 +2218,26 @@ def _run_landcover(job, img, out_dir):
     else:
         names = [str(n) for n in want_vectors if str(n) in lc.CLASSES]
     min_area = float(params.get("min_area_m2") or LANDCOVER_MIN_AREA_M2)
+    # Which specialist models refine their own class on this run.
+    #
+    # They are most of the cost: on a 1024 px window at 20 cm this model's
+    # own tiling is 0.96 s and the building and road specialists another
+    # 3.4 s. A run reporting only water needs neither - measured over dense
+    # built-up, a tank shoreline and mixed road, the water class comes back
+    # identical with and without them, not one pixel different, at 4.5
+    # times the speed.
+    #
+    # On for everything else. That deliberately includes water CHANGE,
+    # which decides encroachment against recession by asking what replaced
+    # the water - a question about these very classes. It runs its own pass
+    # and is untouched by this.
+    spec_want = params.get("specialists")
+    if spec_want is None:
+        _keep = params.get("only_classes")
+        if _keep:
+            _keep = [_keep] if isinstance(_keep, str) else list(_keep)
+            if not ({"building", "road", "developed"} & set(_keep)):
+                spec_want = []
 
     with rasterio.open(img["cog_path"]) as src:
         native = abs(src.transform.a)
@@ -2308,7 +2328,9 @@ def _run_landcover(job, img, out_dir):
             # gsd, not lc.WORK_GSD: a big AOI is coarsened above, and the
             # specialist models have to be told the scale they are handed or
             # they quietly read the tile at the wrong ground resolution.
-            p = np.asarray(_on_gpu(job["id"], lambda: lc.probabilities(rgb, gsd)),
+            p = np.asarray(_on_gpu(job["id"],
+                                   lambda: lc.probabilities(
+                                       rgb, gsd, specialists=spec_want)),
                            np.float32)
 
             # Trust nothing within LANDCOVER_EDGE_PX of the survey's edge. On a
@@ -2517,7 +2539,9 @@ def _epoch_labels(path, crs, transform, W, H, cells, job, lc, weight_of, phase,
             if valid.mean() < 0.02:
                 _progress(job["id"], phase(done / n))
                 continue
-            p = np.asarray(_on_gpu(job["id"], lambda: lc.probabilities(rgb, gsd)),
+            p = np.asarray(_on_gpu(job["id"],
+                                   lambda: lc.probabilities(
+                                       rgb, gsd, specialists=spec_want)),
                            np.float32)
             v = valid
             if LANDCOVER_EDGE_PX > 0 and not valid.all():

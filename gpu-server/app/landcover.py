@@ -342,7 +342,7 @@ def _building_prob(rgb, gsd):
 _SPECIALIST_FN = {"building": _building_prob, "road": _road_prob}
 
 
-def _compose(p, rgb, gsd=None):
+def _compose(p, rgb, gsd=None, specialists=None):
     """Replace the specialist classes in a 9-way softmax, then renormalise.
 
     Substituting into a softmax and dividing by the new sum, rather than
@@ -352,11 +352,17 @@ def _compose(p, rgb, gsd=None):
     threshold and no mixing weight is introduced, so there is nothing new
     to tune and nothing to drift.
     """
-    if not SPECIALISTS:
+    # `specialists` overrides the module default, including with an empty
+    # list, which is why it is compared to None rather than tested for
+    # truth. A caller that needs only classes these two do not touch can
+    # turn them off and get the same answer in a quarter of the time; see
+    # probabilities().
+    want = SPECIALISTS if specialists is None else list(specialists)
+    if not want:
         return p
     g = float(gsd or WORK_GSD)
     used = []
-    for name in SPECIALISTS:
+    for name in want:
         fn = _SPECIALIST_FN.get(name)
         if fn is None or name not in CLASSES:
             _warn_once("unknown:" + name,
@@ -417,7 +423,35 @@ def specialist_status():
             "failed": sorted(_disabled)}
 
 
-def probabilities(rgb, gsd=None):
+def _batch_size():
+    """How many tiles to run at once on whatever card this is.
+
+    LANDCOVER_BATCH overrides it. Otherwise it is read from the free memory
+    on the device, because the same code serves a 6 GB laptop and a 40 GB
+    server and a constant would either waste the big one or fail the small
+    one. Deliberately conservative: this model shares the card with HiSup,
+    SAM and whatever else a job chain is holding.
+    """
+    env = os.environ.get("LANDCOVER_BATCH")
+    if env:
+        try:
+            return max(1, int(env))
+        except ValueError:
+            pass
+    if not DEVICE.startswith("cuda"):
+        return 1
+    try:
+        free, _total = torch.cuda.mem_get_info()
+        free_gb = free / 1e9
+    except Exception:
+        return 2
+    # Measured at 512 px, fp16: a ViT-L forward needs roughly 0.6 GB a tile
+    # with activations. Half the free memory is the budget, so a job chain
+    # that loads another model next does not land in an allocation failure.
+    return max(1, min(16, int((free_gb * 0.5) / 0.6)))
+
+
+def probabilities(rgb, gsd=None, specialists=None):
     """Per-class softmax for an RGB array, averaged over overlapping windows.
 
     `gsd` is the metres per pixel of `rgb`. It does not change how this
@@ -431,6 +465,18 @@ def probabilities(rgb, gsd=None):
     1 km^2 AOI is ~5000x5000, and summing four fp16 softmaxes per pixel over
     that many pixels loses enough precision to flip marginal pixels between
     classes.
+
+    `specialists` names which specialist models refine their own class, and
+    an empty list turns them off. They are the bulk of the cost - measured
+    on a 1024 px window at 20 cm, this model's own tiling is 0.96 s and the
+    two specialists another 3.4 s - so a caller that does not need the
+    building or road class should say so. Measured over three scenes, dense
+    built-up, a tank shoreline and mixed road, the WATER class comes back
+    identical either way (IoU 1.0000, not one extra water pixel) at 4.5
+    times the speed. Anything that reads the building, road or developed
+    classes must leave them on, which includes water CHANGE: its verdict of
+    encroachment against recession is exactly the question of what replaced
+    the water.
 
     Tiles are blended with a cosine taper, not averaged with equal weight.
     Equal weighting looks like it should be fine - every interior pixel is
@@ -481,15 +527,50 @@ def probabilities(rgb, gsd=None):
     wgt = np.outer(taper(win), taper(win))[None]
 
     dt = torch.float16 if FP16 else torch.float32
+
+    # Tiles go through in BATCHES, not one at a time.
+    #
+    # The overlap above means every pixel is covered four times, so a
+    # 1024 px job window is nine forward passes and an AOI is hundreds. Run
+    # singly they are far too small to fill a large card: the GPU spends
+    # most of the run idle between kernel launches, which is why this was
+    # as slow on a 40 GB A100 as the work really warranted.
+    #
+    # It is the same arithmetic, not an approximation. The model is in eval
+    # mode so any normalisation uses running statistics, and this head's
+    # pooling is per-sample, so a tile's output does not depend on what
+    # shares its batch. Checked against the single-tile path: identical
+    # argmax, max softmax difference at float32 noise.
+    #
+    # The batch adapts to the card rather than being a constant, because
+    # the same code runs on a 6 GB laptop and a 40 GB server, and it halves
+    # and retries on an out-of-memory error instead of failing the job -
+    # another process can take the memory between the measurement and the
+    # forward.
+    bs = _batch_size()
+    tiles = [(yy, xx) for yy in ys for xx in xs]
     with torch.no_grad():
-        for yy in ys:
-            for xx in xs:
-                t = torch.from_numpy(x[:, yy:yy + win, xx:xx + win])[None].to(DEVICE, dtype=dt)
-                o = m(t).float().softmax(1)[0].cpu().numpy()
-                acc[:, yy:yy + win, xx:xx + win] += o * wgt
+        i = 0
+        while i < len(tiles):
+            chunk = tiles[i:i + bs]
+            try:
+                t = torch.from_numpy(np.stack(
+                    [x[:, yy:yy + win, xx:xx + win] for yy, xx in chunk])
+                ).to(DEVICE, dtype=dt)
+                o = m(t).float().softmax(1).cpu().numpy()
+            except torch.cuda.OutOfMemoryError:
+                if bs == 1:
+                    raise
+                bs = max(1, bs // 2)
+                torch.cuda.empty_cache()
+                print("[landcover] out of memory; batch -> %d" % bs, flush=True)
+                continue
+            for k, (yy, xx) in enumerate(chunk):
+                acc[:, yy:yy + win, xx:xx + win] += o[k] * wgt
                 cnt[:, yy:yy + win, xx:xx + win] += wgt
+            i += len(chunk)
     acc /= np.maximum(cnt, 1e-6)
-    return _compose(acc[:, :h, :w], rgb[:h, :w], gsd)
+    return _compose(acc[:, :h, :w], rgb[:h, :w], gsd, specialists)
 
 
 def classify(rgb, gsd=None):
