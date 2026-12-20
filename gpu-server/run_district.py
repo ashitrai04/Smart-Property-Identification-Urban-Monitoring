@@ -249,8 +249,12 @@ def run(args):
     for u in servers:
         dev = "?"
         try:
-            dev = ((_get(u + "/api/health", timeout=15).get("gpu") or {})
-                   .get("device") or "?")
+            g = _get(u + "/api/health", timeout=15).get("gpu") or {}
+            # The PHYSICAL card. Under CUDA_VISIBLE_DEVICES every server sees
+            # its own card renumbered to 0, so printing torch's index makes
+            # two servers on two different cards both read "cuda:0" - which
+            # is exactly the thing this line exists to let you check.
+            dev = g.get("physical") or g.get("device") or "?"
         except Exception:                                     # noqa: BLE001
             pass
         where.append("%s on %s" % (u, dev))
