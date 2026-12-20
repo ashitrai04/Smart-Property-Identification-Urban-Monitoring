@@ -259,6 +259,25 @@ def run(args):
             pass
         where.append("%s on %s" % (u, dev))
 
+    # Never overwrite a file this runner did not write.
+    #
+    # The output name is chosen from the task and the image, and nothing
+    # stops it landing on something already in the data folder. It did:
+    # ongole_2017_buildings.gpkg held 4,772 footprints in UTM with no
+    # provenance columns - somebody's earlier work - and it survived only
+    # because this run had not yet produced a feature, since _write skips
+    # when there is nothing. The first populated tile would have replaced
+    # it with no warning and no copy.
+    out_path = Path(args.out)
+    if out_path.exists() and not state.get("owns_output"):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        keep = out_path.with_suffix(out_path.suffix + ".before-district-" + stamp)
+        out_path.rename(keep)
+        print("[district] %s already existed and was not written by this "
+              "runner; moved to %s" % (out_path.name, keep.name))
+    state["owns_output"] = True
+    _save_state(state_path, state)
+
     pending = [t for t in todo
                if done.get(t["id"], {}).get("status") not in ("done", "empty")]
     print("%s  %s  %s" % (img["name"], args.task, img.get("kind")))
@@ -275,7 +294,7 @@ def run(args):
     counter = {"n": 0, "feats": 0}
 
     def _save():
-        state_path.write_text(json.dumps(state), encoding="utf-8")
+        _save_state(state_path, state)
 
     def worker(base):
         while True:
@@ -343,6 +362,10 @@ def _assemble(gj_dir, out, layer):
             continue
     _write(feats, out, layer)
     return len(feats)
+
+
+def _save_state(path, state):
+    Path(path).write_text(json.dumps(state), encoding="utf-8")
 
 
 def _write(feats, out, layer):
