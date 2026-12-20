@@ -172,4 +172,31 @@ def extract_clean_buildings(
     )
     return clean_polys, prob, stats
 
-
+# ---------------------------------------------------------------------------
+# Co-registration, verbatim from the same script.
+#
+# The change pipeline measures its shift from MATCHED BUILDING PAIRS, which
+# is more precise when there are enough of them - but it needs eight, and
+# returns (0, 0) when there are fewer. On a 2017 scene where the detector
+# finds a couple of dozen buildings that threshold is often not met, so the
+# run silently applies no correction at all and a two-metre offset turns one
+# building into a demolition beside a new build.
+#
+# This is the fallback for that case. It correlates the two images directly,
+# so it needs no detections, and it returns its own confidence so a weak
+# match can be refused rather than trusted.
+#
+# Returns (dy, dx, score) in PIXELS of the input image - note the order.
+def estimate_shift(rgb17, rgb26, max_shift_px=50):
+    g17 = cv2.cvtColor(rgb17, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    g26 = cv2.cvtColor(rgb26, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    g17_d, g26_d = g17[::2, ::2], g26[::2, ::2]
+    pad = max(4, max_shift_px // 2)
+    if g17_d.shape[0] <= 2 * pad + 32 or g17_d.shape[1] <= 2 * pad + 32:
+        return 0.0, 0.0, 0.0
+    tmpl = g17_d[pad:-pad, pad:-pad]
+    res = cv2.matchTemplate(g26_d, tmpl, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    dy = float((max_loc[1] - pad) * 2)
+    dx = float((max_loc[0] - pad) * 2)
+    return dy, dx, float(max_val)

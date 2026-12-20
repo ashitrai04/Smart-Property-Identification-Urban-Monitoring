@@ -574,7 +574,7 @@ def veto(recs, present_a=None, present_b=None, cover=VETO_COVER):
 
 def detect(geoms_a, geoms_b, *, scores_a=None, scores_b=None, clip=None,
            present_a=None, present_b=None, repair_kw=None, match_kw=None,
-           do_align=True):
+           do_align=True, shift_hint=None):
     """The whole comparison, from two epochs of delineation to change records.
 
     `clip`, if given, is a polygon in the same CRS: a footprint is kept whole
@@ -588,8 +588,28 @@ def detect(geoms_a, geoms_b, *, scores_a=None, scores_b=None, clip=None,
 
     dx = dy = 0.0
     npair = 0
+    src_shift = "none"
     if do_align and a and b:
         dx, dy, npair = align(a, b)
+        src_shift = "pairs" if (dx or dy) else "none"
+        # Fall back to the shift measured on the IMAGES.
+        #
+        # align() needs eight confidently matched roofs and returns (0, 0)
+        # below that - which on a 2017 scene where the detector finds a
+        # couple of dozen buildings is the common case, not the rare one.
+        # The run then applies no correction at all, and the offset it
+        # failed to measure is exactly what turns one building into a
+        # demolition beside a new build. A shift measured on the pixels
+        # needs no detections, so it is available precisely when the
+        # polygon estimate is not.
+        #
+        # Pairs still win where they exist: a median over matched roofs is
+        # in the units the correction is applied in, while correlation on
+        # a 28 cm scene is flat across a few pixels.
+        if src_shift == "none" and shift_hint:
+            hx, hy = float(shift_hint[0]), float(shift_hint[1])
+            if math.hypot(hx, hy) <= MAX_SHIFT_M and (hx or hy):
+                dx, dy, src_shift = hx, hy, "image"
         if dx or dy:
             a = [affinity.translate(g, dx, dy) for g in a]
 
@@ -609,7 +629,11 @@ def detect(geoms_a, geoms_b, *, scores_a=None, scores_b=None, clip=None,
         areas[r["change"]] = areas.get(r["change"], 0.0) + r["area_m2"]
     stats = {
         "t1": rep_a, "t2": rep_b,
+        # `shift_source` says how the number was arrived at, because a
+        # measured zero and a failed estimate are different facts and both
+        # used to be reported as [0.0, 0.0].
         "shift_m": [round(dx, 3), round(dy, 3)], "shift_pairs": npair,
+        "shift_source": src_shift,
         "counts": counts, "areas_m2": {k: round(v, 1) for k, v in areas.items()},
         "overlap_m2_after": {"t1": round(overlap_area(a), 2),
                              "t2": round(overlap_area(b), 2)},

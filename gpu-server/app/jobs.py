@@ -924,7 +924,7 @@ def _measure_heights(geoms, crs, want=True, epoch=None):
         return None
 
 
-def _shadow_filter(scored_polys, rgb, gsd, min_area_m2, tally):
+def _shadow_filter(scored_polys, rgb, gsd, min_area_m2, tally, prob_map=None):
     """The v2 package's own filter, called the way its own script calls it.
 
     `shadow_shape_filter.py` is vendored byte for byte from the delivery and
@@ -938,14 +938,19 @@ def _shadow_filter(scored_polys, rgb, gsd, min_area_m2, tally):
     is given), and masks that are not building-shaped (area, width, aspect,
     solidity), then snaps what survives to 90 degrees.
 
-    prob_map and ndvi_map are not passed. The script derives both from its
-    own watershed pass over a HiSup probability raster; this pipeline gets
-    its instances from SAM 3.1 and has no equivalent raster at this point,
-    and the window is RGB with no NIR band. The filter treats both as
-    optional and simply skips the two checks that need them - so the shadow,
-    vegetation-by-excess-green and geometry rejections all run, and the
-    probability floor does not. Supplying a stand-in would be inventing
-    inputs it was not given.
+    prob_map matters more than it looks. Without it the filter sets
+    prob_mean to 1.0, and BOTH shadow rules are written as
+    `prob_mean < 0.80` and `prob_mean < 0.72` - so passing None does not
+    merely skip the confidence floor, it silently disables shadow
+    rejection altogether. Measured over five satellite runs called that
+    way: 29 to 258 thin slivers rejected, and not one shadow. That is the
+    false detection in shadow reported from the map. The caller therefore
+    computes HiSup's probability for the window with the package's own
+    predictor and hands it over.
+
+    ndvi_map is still None, and nothing is invented in its place: the
+    window is RGB with no NIR band, so the NDVI check cannot run. Excess
+    green still rejects vegetation, and it needs no NIR.
 
     Scores are not carried through, and do not need to be: the pipeline
     stashes every candidate in `scored` and rejoins confidence by geometry
@@ -964,6 +969,7 @@ def _shadow_filter(scored_polys, rgb, gsd, min_area_m2, tally):
         kept, st = SF.filter_and_regularize_buildings(
             polys,
             rgb,
+            prob_map=prob_map,
             gsd_m=float(gsd),
             min_area_m2=float(min_area_m2),
             regularize=True,
@@ -1438,11 +1444,40 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                     # another, and requiring agreement is what drops the
                     # one-off proposal that no other scale supports.
                     #
-                    # Satellite keeps its single pass. Its scales entry is
-                    # one resolution, the suite was swept at it, and the
-                    # change-detection port is verified faithful at it.
-                    suite_scales = ([gsd] if hisup_variant == "satellite"
-                                    else (scales or [gsd]))
+                    # Satellite keeps its single pass by default - its
+                    # scales entry is one resolution and the change port is
+                    # verified faithful at it - but `hisup_scales` is
+                    # honoured when a run asks for more, so the multi-scale
+                    # vote that took drone from F1 0.667 to 0.817 can be
+                    # measured here too. The v2 checkpoint was trained at 1x
+                    # AND 2x and the package's own script mean-fuses both,
+                    # so there is reason to think one pass leaves recall
+                    # unclaimed.
+                    # HiSup's own probability for this window, for the
+                    # filter's shadow rules.
+                    #
+                    # Both are written against prob_mean, which the filter
+                    # sets to 1.0 when no map is given - so without this
+                    # they never fire and shadow is never rejected. One
+                    # extra forward pass per window, at native scale, using
+                    # the package's own predictor. Satellite only, and only
+                    # when the filter will actually be used.
+                    sat_prob = None
+                    if shadow_filter and hisup_variant == "satellite":
+                        try:
+                            import satbuildings as SB
+                            sat_prob = SB.predict_prob_map_at_scale(
+                                rgb, hm, str(B.DEVICE))
+                        except Exception as e:            # noqa: BLE001
+                            print("[shadow-filter] no probability map (%s: %s);"
+                                  " shadow rules will not fire"
+                                  % (type(e).__name__, str(e)[:120]), flush=True)
+                    asked_scales = params.get("hisup_scales")
+                    if hisup_variant == "satellite":
+                        suite_scales = ([float(x) for x in asked_scales]
+                                        if asked_scales else [gsd])
+                    else:
+                        suite_scales = scales or [gsd]
                     passes = []
                     for target in suite_scales:
                         f = gsd / target
@@ -1463,7 +1498,7 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                                    for g, sc in got]
                         if shadow_filter and hisup_variant == "satellite":
                             got = _shadow_filter(got, rgb, gsd, core_m2,
-                                                 shadow_tally)
+                                                 shadow_tally, sat_prob)
                         # Stashed in the window's own pixel frame, across
                         # every scale, for _instance_confidence.
                         scored.extend(got)
@@ -3399,6 +3434,79 @@ def _live_epoch(out_dir, group):
             "layer": group}
 
 
+def _image_shift(t1, t2, params, min_score=0.12):
+    """Co-registration measured on the two IMAGES, for when pairs fail.
+
+    The change pipeline's own estimate is a median over matched roofs,
+    which is the better measurement where there are enough of them. It
+    needs eight, and on a 2017 scene the detector often finds fewer - in
+    which case the run applies no correction at all, and the offset it
+    could not measure is what turns one building into a demolition beside
+    a new build. This needs no detections.
+
+    Reads both epochs over the drawn area at a common grid, correlates
+    them with the v2 package's own estimate_shift, and converts the pixel
+    offset to metres. The sign follows the raster: a positive row offset
+    is DOWN the image, which on a north-up grid is decreasing northing, so
+    dy carries the transform's own (negative) y step rather than a bare
+    multiplication by the pixel size.
+
+    Returns (dx_m, dy_m) to move T1 onto T2, or None.
+
+    The confidence floor is deliberately low. The package's own script
+    applies this shift with no gate at all; a first attempt here set 0.35
+    and refused a real 1.1 m offset measured at 0.30 - which is an
+    ordinary correlation for two scenes nine years and a building boom
+    apart, not a bad match. The floor exists only to reject a correlation
+    that found nothing, and the magnitude is bounded separately by
+    MAX_SHIFT_M, which is the check that actually protects against a wild
+    answer.
+    """
+    try:
+        import rasterio
+        from rasterio.warp import transform_bounds
+        from rasterio.windows import from_bounds
+
+        import satbuildings as SB
+
+        aoi = params.get("aoi")
+        if not aoi:
+            return None
+        with rasterio.open(t1["cog_path"]) as s1, rasterio.open(t2["cog_path"]) as s2:
+            g = _aoi_in_crs(aoi, s1.crs)
+            if g is None or g.is_empty:
+                return None
+            b = g.bounds
+            # One grid for both, at the coarser of the two pixel sizes, so
+            # the correlation compares like with like.
+            px = max(abs(s1.transform.a), abs(s2.transform.a))
+            w = max(64, min(2048, int((b[2] - b[0]) / px)))
+            h = max(64, min(2048, int((b[3] - b[1]) / px)))
+            a1 = s1.read([1, 2, 3], window=from_bounds(*b, s1.transform),
+                         out_shape=(3, h, w), boundless=True, fill_value=0)
+            b2 = transform_bounds(s1.crs, s2.crs, *b)
+            a2 = s2.read([1, 2, 3], window=from_bounds(*b2, s2.transform),
+                         out_shape=(3, h, w), boundless=True, fill_value=0)
+        import numpy as np
+        r1 = np.ascontiguousarray(a1.transpose(1, 2, 0)).astype("uint8")
+        r2 = np.ascontiguousarray(a2.transpose(1, 2, 0)).astype("uint8")
+        dy_px, dx_px, score = SB.estimate_shift(r1, r2)
+        if score < min_score or (not dx_px and not dy_px):
+            print("[bldgchange] image co-registration refused "
+                  "(score %.2f, dx %.0f dy %.0f px)" % (score, dx_px, dy_px),
+                  flush=True)
+            return None
+        dx_m = dx_px * px
+        dy_m = -dy_px * px
+        print("[bldgchange] image co-registration %.2f, %.2f m (score %.2f)"
+              % (dx_m, dy_m, score), flush=True)
+        return (dx_m, dy_m)
+    except Exception as e:                                    # noqa: BLE001
+        print("[bldgchange] image co-registration unavailable: %s: %s"
+              % (type(e).__name__, str(e)[:140]), flush=True)
+        return None
+
+
 def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
     """Delineate both epochs the way the map does, then difference them."""
     import geopandas as gpd
@@ -3504,7 +3612,8 @@ def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
     _phase(job["id"], "matching the two dates building by building")
     aoi_b = _aoi_in_crs(params.get("aoi"), crs_b)
     out = CH.detect(geoms_a, geoms_b, clip=aoi_b,
-                    present_a=present_a, present_b=present_b)
+                    present_a=present_a, present_b=present_b,
+                    shift_hint=_image_shift(t1, t2, params))
     _progress(job["id"], 0.98)
 
     epoch = "%s → %s" % (_epoch_year(t1) or t1["name"],
@@ -3813,6 +3922,13 @@ def _run_buildingchange(job, img, out_dir):
         "area_new_m2": round(float(gdf[gdf.change_type == "NEW_CONSTRUCTION"].area_sqm.sum()) if len(gdf) else 0.0, 1),
         "area_demolished_m2": round(float(gdf[gdf.change_type == "DEMOLISHED"].area_sqm.sum()) if len(gdf) else 0.0, 1),
         "coreg_shift_m": [res["shift_dx_m"], res["shift_dy_m"]],
+        # How that shift was arrived at: "pairs" from matched roofs,
+        # "image" from correlating the two scenes, "none" when neither
+        # could measure one. A measured zero and a failed estimate were
+        # both reported as [0, 0] before, which hid the fact that four
+        # runs in six had applied no co-registration at all.
+        "coreg_source": (res.get("vector_stats") or {}).get("shift_source"),
+        "coreg_pairs": (res.get("vector_stats") or {}).get("shift_pairs"),
         "nir_check": res["has_nir_t2"],
         "height_change": hc_stats,
         "rejected": hc["filter"],
