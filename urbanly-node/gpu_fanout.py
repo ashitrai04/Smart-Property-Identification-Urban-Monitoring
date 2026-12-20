@@ -141,8 +141,15 @@ def up(args):
             if a == "--port" and i + 1 < len(argv):
                 argv[i + 1] = str(port)
         env = dict(base_env)
-        # Explicit, so this one and the first cannot drift onto one card.
-        env["SEG_DEVICE"] = "cuda:%d" % idx
+        # CUDA_VISIBLE_DEVICES, not SEG_DEVICE. Renaming the device only
+        # moves the code that reads SEG_DEVICE; everything that hardcodes
+        # "cuda" stays on card 0, and a job then dies with "Expected all
+        # tensors to be on the same device". Hiding the other cards makes
+        # bare "cuda" mean this card for every call site, including the ones
+        # nobody remembered.
+        env["CUDA_VISIBLE_DEVICES"] = str(idx)
+        env["URBANLY_PHYSICAL_GPU"] = str(idx)
+        env.pop("SEG_DEVICE", None)
         log = LOGS / ("models_cuda%d.log" % idx)
         fh = open(log, "ab", buffering=0)
         p = subprocess.Popen(argv, cwd=str(GPU_DIR), env=env,

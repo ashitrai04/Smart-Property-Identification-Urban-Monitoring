@@ -21,6 +21,10 @@ def device_info():
     # "current device" stays 0 unless something calls set_device - so this
     # reported card 0's free memory while the work ran on card 1, which is a
     # diagnostic that actively misleads.
+    # Under CUDA_VISIBLE_DEVICES torch renumbers the one visible card to 0,
+    # so its own index is always right; the PHYSICAL number is kept
+    # separately, because "cuda:0" in two different processes on this box can
+    # mean two different cards and a log that says only "cuda:0" is useless.
     want = os.environ.get("SEG_DEVICE", "")
     i = torch.cuda.current_device()
     if want.startswith("cuda:"):
@@ -29,8 +33,12 @@ def device_info():
         except ValueError:
             pass
     free, total = torch.cuda.mem_get_info(i)
-    return {"device": f"cuda:{i}", "name": torch.cuda.get_device_name(i),
-            "free_gb": round(free / 2**30, 2), "total_gb": round(total / 2**30, 2)}
+    phys = os.environ.get("URBANLY_PHYSICAL_GPU")
+    out = {"device": f"cuda:{i}", "name": torch.cuda.get_device_name(i),
+           "free_gb": round(free / 2**30, 2), "total_gb": round(total / 2**30, 2)}
+    if phys is not None:
+        out["physical"] = f"cuda:{phys}"
+    return out
 
 
 def all_devices():
@@ -56,44 +64,68 @@ def all_devices():
     return out
 
 
+def _smi_free():
+    """(index, free_MiB) per card, read WITHOUT touching torch.
+
+    It has to be nvidia-smi and not torch: asking torch how much memory a
+    card has initialises CUDA, and once CUDA is initialised
+    CUDA_VISIBLE_DEVICES is fixed for the life of the process. The whole
+    point of this module is to set that variable before anything else looks
+    at a GPU.
+    """
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.free",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=20)
+        rows = []
+        for line in (out.stdout or "").strip().splitlines():
+            idx, free = (x.strip() for x in line.split(","))
+            rows.append((int(idx), int(free)))
+        return rows
+    except Exception:                                         # noqa: BLE001
+        return []
+
+
 def autoselect():
-    """Pin this process to whichever card has the most free memory.
+    """Make the emptiest card the ONLY card this process can see.
 
-    Every model module reads SEG_DEVICE once, at import, and falls back to a
-    bare "cuda" - which is cuda:0 and nothing else. This box has two A100s
-    shared with other people, so cuda:0 is routinely the FULLER one: measured
-    at 1.9 GB free on card 0 against 8.3 GB on card 1, with the server
-    queueing onto card 0 regardless and competing for the last two gigabytes
-    while a third of the other card sat idle.
+    CUDA_VISIBLE_DEVICES, not SEG_DEVICE. The first attempt set
+    SEG_DEVICE="cuda:1" and that was wrong in a way that only showed up
+    under load: the modules that read SEG_DEVICE moved to card 1 while
+    every hardcoded "cuda" - a default argument in bldgchange_arch, a
+    one-line fallback in jobs - stayed on card 0, and the job died with
+    "Expected all tensors to be on the same device". It also quietly
+    disabled fp16 and TTA, because inference.py tests `DEVICE == "cuda"`
+    and "cuda:1" is not equal to "cuda".
 
-    Called before the model modules are imported, so their one read of
-    SEG_DEVICE sees the answer. An explicit SEG_DEVICE always wins: pinning a
-    process to a card by hand is how you keep two servers off each other.
+    Hiding the other card instead means bare "cuda" IS the chosen card,
+    every comparison against the string "cuda" stays true, and code that
+    was never told about this still lands in the right place. There is no
+    list of call sites to keep up to date, which is the only version of
+    this that stays fixed.
 
-    This is a choice made ONCE, at startup. Re-picking per job would move
-    loaded weights between cards mid-run, which costs more than it saves.
+    Must run before anything initialises CUDA. An explicit
+    CUDA_VISIBLE_DEVICES or SEG_DEVICE always wins.
     """
     import os
-    if os.environ.get("SEG_DEVICE"):
-        return os.environ["SEG_DEVICE"]
-    try:
-        if not torch.cuda.is_available():
-            return None
-        cards = all_devices()
-        if len(cards) < 2:
-            return None
-        best = max(cards, key=lambda c: c["free_gb"])
-        os.environ["SEG_DEVICE"] = best["device"]
-        print("[gpu] %d cards: %s" % (len(cards), ", ".join(
-            "%s %.1f/%.1f GB free" % (c["device"], c["free_gb"], c["total_gb"])
-            for c in cards)), flush=True)
-        print("[gpu] running on %s (the most free); set SEG_DEVICE to override"
-              % best["device"], flush=True)
-        return best["device"]
-    except Exception as e:                                    # noqa: BLE001
-        print("[gpu] could not choose a card (%s: %s); using the default"
-              % (type(e).__name__, str(e)[:120]), flush=True)
+    if os.environ.get("CUDA_VISIBLE_DEVICES") or os.environ.get("SEG_DEVICE"):
+        return os.environ.get("CUDA_VISIBLE_DEVICES")
+    cards = _smi_free()
+    if len(cards) < 2:
         return None
+    idx, free = max(cards, key=lambda c: c[1])
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(idx)
+    # Remembered because once the variable is set, torch renumbers the
+    # visible card to 0 and can no longer say which physical card it is.
+    os.environ.setdefault("URBANLY_PHYSICAL_GPU", str(idx))
+    print("[gpu] %d cards: %s" % (len(cards), ", ".join(
+        "cuda:%d %.1f GB free" % (i, f / 1024.0) for i, f in cards)), flush=True)
+    print("[gpu] using physical cuda:%d (%.1f GB free); the others are hidden "
+          "from this process. Set CUDA_VISIBLE_DEVICES to override."
+          % (idx, free / 1024.0), flush=True)
+    return str(idx)
 
 
 def is_oom(e):
