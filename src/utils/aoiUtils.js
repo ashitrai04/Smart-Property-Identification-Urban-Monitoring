@@ -146,6 +146,26 @@ function extractShpFromZip(zipBuffer) {
     return { shpBuffer, dbfBuffer, prjText };
 }
 
+// ─── Parse a KMZ — a zipped KML, which is what Google Earth actually saves ───
+// Every "export" from Google Earth and most phone GPS apps produce .kmz, not
+// .kml, so refusing it rejected the commonest boundary file a field team has.
+// The archive holds one doc.kml plus any images; only the KML is wanted.
+export async function parseKMZ(file) {
+    const files = unzipSync(new Uint8Array(await file.arrayBuffer()));
+    let kml = null;
+    for (const name of Object.keys(files)) {
+        if (name.toLowerCase().endsWith('.kml')) {
+            // doc.kml is the conventional entry point; take it over any other
+            // KML in the archive, and fall back to whichever one is there.
+            if (!kml || name.toLowerCase().endsWith('doc.kml')) {
+                kml = new TextDecoder().decode(files[name]);
+            }
+        }
+    }
+    if (!kml) throw new Error("No .kml found inside the .kmz archive");
+    return parseKMLText(kml);
+}
+
 // ─── Parse a GeoPackage (.gpkg) — SQLite-backed vector container ───
 // Uses @ngageoint/geopackage (dynamic import so the heavy lib + wasm only load
 // when a user actually uploads a GeoPackage). The sql.js wasm is served from /public.
@@ -195,7 +215,12 @@ export async function parseGeoPackage(file) {
 
 // ─── Parse a KML file ───
 export async function parseKML(file) {
-    const text = await file.text();
+    return parseKMLText(await file.text());
+}
+
+// The KML body, taken as text so a .kmz can hand it the file it unzipped
+// rather than the two paths growing their own copies of this parser.
+export function parseKMLText(text) {
     const parser = new DOMParser();
     const doc = parser.parseFromString(text, "application/xml");
 
@@ -392,8 +417,15 @@ export async function parseAOIFile(file) {
     if (name.endsWith('.kml')) {
         return parseKML(file);
     }
+    if (name.endsWith('.kmz')) {
+        return parseKMZ(file);
+    }
     if (name.endsWith('.gpkg')) {
         return parseGeoPackage(file);
     }
-    throw new Error(`Unsupported file format: ${name}. Supported: .geojson, .json, .shp, .zip, .kml, .gpkg`);
+    throw new Error(
+        `Cannot read ${name.split('.').pop()} files. Upload one of: ` +
+        `.geojson, .json, .kml, .kmz, .gpkg, or a .zip holding a shapefile ` +
+        `(a bare .shp works too, but carries no attributes and no projection, ` +
+        `so a zip with its .dbf and .prj beside it is better).`);
 }

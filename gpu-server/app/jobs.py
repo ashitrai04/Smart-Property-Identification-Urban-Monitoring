@@ -2541,7 +2541,11 @@ def _run_roadchange(job, img, out_dir):
         for r in rows:
             d = {k: v for k, v in r.items()
                  if k not in ("geometry", "surface")}
-            d.setdefault("REMARKS", REMARK[verdict])
+            # Assigned, not setdefault: the segment inherits REMARKS from the
+            # centreline it was cut from, which reads "extracted centreline"
+            # and is true of the source and useless on a finding. REMARKS is
+            # a department field and has to describe what was found here.
+            d["REMARKS"] = REMARK[verdict]
             d["change_type"] = verdict
             d["epoch_t1"] = str(ya or t1["name"])
             d["epoch_t2"] = str(yb or t2["name"])

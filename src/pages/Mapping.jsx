@@ -1945,7 +1945,7 @@ export default function Mapping() {
             <input
                 ref={aoiFileInputRef}
                 type="file"
-                accept=".geojson,.json,.shp,.zip,.kml,.gpkg"
+                accept=".geojson,.json,.shp,.zip,.kml,.kmz,.gpkg"
                 onChange={handleAOIUpload}
                 className="hidden"
             />
