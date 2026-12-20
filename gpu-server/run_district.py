@@ -253,6 +253,18 @@ def run(args):
     todo = tiles_for(bounds, args.tile_km)
     clip = (args.task in CLIP_TASKS) if args.clip == "auto" else args.clip == "yes"
     cells = {t["id"]: t["inner"] for t in todo} if clip else None
+    # --within keeps the image's own grid and only narrows which tiles are
+    # run. Same tile ids, same state file, same output: tiles already done
+    # inside the area count, and the full district can be resumed later from
+    # exactly where this left it. A tile belongs to the area when its centre
+    # is inside, so a 5 km square is 25 tiles, not the 36 it touches.
+    if args.within:
+        w0, s0, e0, n0 = args.within
+        todo = [t for t in todo
+                if w0 <= (t["inner"][0] + t["inner"][2]) / 2 < e0
+                and s0 <= (t["inner"][1] + t["inner"][3]) / 2 < n0]
+        if not todo:
+            sys.exit("--within does not cover any tile of this image")
     state_path = Path(args.state or (str(args.out) + ".state.json"))
     state = {}
     if state_path.exists():
@@ -496,6 +508,9 @@ def main():
     ap.add_argument("--tile-km", type=float, default=1.0)
     ap.add_argument("--bbox", default=None,
                     help="w,s,e,n instead of the imagery's own bounds")
+    ap.add_argument("--within", default=None,
+                    help="w,s,e,n: run only the tiles of the image's own grid "
+                         "whose centre is inside this box")
     ap.add_argument("--param", action="append", metavar="K=V",
                     help="extra job parameter, repeatable")
     ap.add_argument("--poll", type=float, default=20.0)
@@ -514,6 +529,8 @@ def main():
         a.server = ["http://127.0.0.1:8800"]
     if a.bbox:
         a.bbox = [float(x) for x in a.bbox.split(",")]
+    if a.within:
+        a.within = [float(x) for x in a.within.split(",")]
     sys.exit(run(a))
 
 
