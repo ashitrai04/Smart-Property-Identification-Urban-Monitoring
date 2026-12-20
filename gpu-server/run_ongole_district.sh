@@ -59,13 +59,27 @@ GS="$ROOT/gpu-server"
 PY="$GS/.venv/bin/python"
 OUT="${GEO_DATA_DIR:-$ROOT/../GEO_SERVE}"
 
-# Both cards. gpu_fanout prints the ports it started; 8800 is the first
-# server and 8801 the second, one per GPU, each pinned explicitly so they
-# cannot drift onto the same card.
-SERVERS="--server http://127.0.0.1:8800 --server http://127.0.0.1:8801"
-if ! curl -sf -m 5 http://127.0.0.1:8801/api/health > /dev/null 2>&1; then
-    echo "[district] only one server answering; running on 8800 alone"
-    SERVERS="--server http://127.0.0.1:8800"
+# Which servers this run may use.
+#
+# Defaults to both cards. Set DISTRICT_SERVERS to share the box with
+# another run - the land-use launcher takes 8801, and leaving THIS one on
+# both meant the two fought over that card with buildings winning, because
+# it keeps a worker on each. Land use then sat at "queued 0%" indefinitely
+# while the queue showed two hisup running. Giving each run its own card is
+# the whole point of starting two servers.
+#
+#     DISTRICT_SERVERS="http://127.0.0.1:8800" bash run_ongole_district.sh
+#
+if [ -n "${DISTRICT_SERVERS:-}" ]; then
+    SERVERS=""
+    for u in $DISTRICT_SERVERS; do SERVERS="$SERVERS --server $u"; done
+    echo "[district] restricted to:$SERVERS"
+else
+    SERVERS="--server http://127.0.0.1:8800 --server http://127.0.0.1:8801"
+    if ! curl -sf -m 5 http://127.0.0.1:8801/api/health > /dev/null 2>&1; then
+        echo "[district] only one server answering; running on 8800 alone"
+        SERVERS="--server http://127.0.0.1:8800"
+    fi
 fi
 
 echo "[district] started $(date)"
@@ -91,12 +105,25 @@ run_one () {
     echo "[district] $label finished with status $? at $(date)"
 }
 
-# Drone first, as asked. It is far the longest - 256 tiles at roughly 88 min
-# each on one card - so the satellite epochs follow it rather than competing
-# for the same two GPUs.
-run_one img_00a4297fbc "Ongole drone survey (3 cm)"      "$OUT/ongole_drone_buildings.gpkg"
-run_one img_499cb7ed73 "Ongole 2017 satellite (28 cm)"   "$OUT/ongole_2017_buildings.gpkg"
-run_one img_c37ce2892f "Ongole 2026 satellite (30 cm)"   "$OUT/ongole_2026_buildings.gpkg"
+# Which images, in which order.
+#
+# Measured on this box: a drone tile is ~88 min and a satellite tile ~8.7.
+# Drone is therefore about 85% of the work for 27% of the tiles, and doing
+# it first leaves both change-detection epochs untouched for a fortnight.
+#
+#     DISTRICT_ORDER="sat17 sat26 drone"   both epochs in ~4 days, drone after
+#     DISTRICT_ORDER="drone"               drone only
+#
+ORDER="${DISTRICT_ORDER:-drone sat17 sat26}"
+echo "[district] order: $ORDER"
+for which in $ORDER; do
+    case "$which" in
+        drone) run_one img_00a4297fbc "Ongole drone survey (3 cm)"    "$OUT/ongole_drone_buildings.gpkg" ;;
+        sat17) run_one img_499cb7ed73 "Ongole 2017 satellite (28 cm)" "$OUT/ongole_2017_buildings.gpkg" ;;
+        sat26) run_one img_c37ce2892f "Ongole 2026 satellite (30 cm)" "$OUT/ongole_2026_buildings.gpkg" ;;
+        *) echo "[district] unknown image '$which' - expected drone, sat17 or sat26" ;;
+    esac
+done
 
 echo
 echo "[district] ALL DONE $(date)"
