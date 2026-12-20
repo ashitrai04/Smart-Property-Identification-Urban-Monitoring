@@ -5,6 +5,7 @@ the heavy geometry lives in one GeoPackage per job (itself SQLite with an R-tree
 index), so bbox queries for the map stay fast.
 """
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -13,6 +14,15 @@ import uuid
 from config import DB_PATH
 
 _local = threading.local()
+
+# Which jobs belong to THIS server process. Two model servers on two cards
+# share one catalogue, and without this each took whatever was queued first -
+# so a card ran buildings, then land use, then buildings again, dropping and
+# reloading several GB of weights at every switch. A job now carries the queue
+# of the server that accepted it and only that server runs it. Unset is the
+# default queue, which also owns every job from before this existed.
+QUEUE = os.environ.get("SP_QUEUE", "").strip()
+_MINE = "coalesce(json_extract(params, '$._queue'), '') = ?"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS imagery (
@@ -65,7 +75,10 @@ def conn():
 def init():
     conn().executescript(SCHEMA)
     # A restart interrupts running jobs; put them back in the queue.
-    conn().execute("UPDATE jobs SET status='queued', message='requeued after restart' WHERE status='running'")
+    # Only this server's own: requeueing the other card's running job makes
+    # it run twice, once on each card.
+    conn().execute("UPDATE jobs SET status='queued', message='requeued after restart' "
+                   "WHERE status='running' AND " + _MINE, (QUEUE,))
     conn().commit()
 
 
@@ -125,7 +138,7 @@ def add_job(imagery_id, task, params):
     jid = new_id("job")
     conn().execute(
         "INSERT INTO jobs (id, imagery_id, task, params, status, created) VALUES (?,?,?,?, 'queued', ?)",
-        (jid, imagery_id, task, json.dumps(params or {}), time.time()))
+        (jid, imagery_id, task, json.dumps(dict(params or {}, _queue=QUEUE)), time.time()))
     conn().commit()
     return jid
 
@@ -152,4 +165,19 @@ def list_jobs(imagery_id=None):
 
 
 def next_queued():
-    return _row(conn().execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone())
+    """The oldest job queued for this server, claimed so no other can take it.
+
+    The claim is a conditional UPDATE: if two processes pick the same row, only
+    one sees its UPDATE change it, and the other moves on.
+    """
+    c = conn()
+    while True:
+        row = c.execute("SELECT * FROM jobs WHERE status='queued' AND " + _MINE +
+                        " ORDER BY created LIMIT 1", (QUEUE,)).fetchone()
+        if row is None:
+            return None
+        won = c.execute("UPDATE jobs SET status='running' WHERE id=? AND status='queued'",
+                        (row["id"],)).rowcount
+        c.commit()
+        if won:
+            return _row(row)

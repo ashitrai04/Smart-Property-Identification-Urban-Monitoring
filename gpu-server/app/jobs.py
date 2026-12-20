@@ -4507,14 +4507,19 @@ _KEEPS = {
     "segment": ("inference", "fusion"),
     "fusion": ("inference", "fusion"),
     "refine": ("fusion",),
-    "hisup": ("buildings",),
+    # Every network a task uses stays resident between jobs. Keeping only some
+    # reloaded them from disk on every tile of a district run: about 2 GB of
+    # SAM for buildings, and two of land cover's three models.
+    "hisup": ("buildings", "bldgchange_arch"),
     "roadnet": ("roadnet",), "roadnet_v2": ("roadnet",), "roadnet_param": ("roadnet",),
-    "landcover": ("landcover",),
-    "waterchange": ("landcover",),
-    "buildingchange": ("bldgchange_arch",),
-    "vegchange": ("landcover",),
+    "landcover": ("landcover", "roadnet", "buildings_dino"),
+    "water": ("landcover", "roadnet", "buildings_dino"),
+    "roadchange": ("roadnet",),
+    "waterchange": ("landcover", "roadnet", "buildings_dino"),
+    "buildingchange": ("bldgchange_arch", "buildings"),
+    "vegchange": ("landcover", "roadnet", "buildings_dino"),
     "openplot": ("openplot",),
-    "pothole": ("pothole",),
+    "pothole": ("pothole", "inference"),
 }
 
 

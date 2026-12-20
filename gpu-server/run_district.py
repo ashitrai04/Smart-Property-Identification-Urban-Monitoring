@@ -24,6 +24,7 @@ Three things make it safe to leave running for days:
 import argparse
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -51,6 +52,14 @@ LAYER_FOR = {
     "buildingchange": "new_buildings",
     "roadchange": "new_roads",
 }
+
+# Continuous cover - land use, roads, water - is cut to each tile when the
+# output is assembled. These tasks return the whole 40 m border around a tile
+# as well as the tile, so keeping a feature whole because its centre is inside
+# counted every border strip twice: up to 16 % of the area on a 1 km tile.
+# Separate objects (buildings, plots, change findings) are still kept whole by
+# their centre, so a building on a seam is not cut in two.
+CLIP_TASKS = {"landcover", "roadnet", "water", "waterchange", "vegchange"}
 
 # How far outside its tile a job is asked to look, in metres. A tile boundary
 # that cuts a building must not produce two half-buildings, so each tile is
@@ -242,6 +251,8 @@ def run(args):
         sys.exit("no layer name known for task %s; pass --layer" % args.task)
 
     todo = tiles_for(bounds, args.tile_km)
+    clip = (args.task in CLIP_TASKS) if args.clip == "auto" else args.clip == "yes"
+    cells = {t["id"]: t["inner"] for t in todo} if clip else None
     state_path = Path(args.state or (str(args.out) + ".state.json"))
     state = {}
     if state_path.exists():
@@ -329,7 +340,7 @@ def run(args):
                          (note or "")[:24], base.rsplit(":", 1)[-1]),
                       flush=True)
                 if args.write_every and counter["n"] % args.write_every == 0:
-                    _assemble(gj_dir, args.out, layer)
+                    _assemble(gj_dir, args.out, layer, cells)
 
     # One thread per server, one tile in flight each. The model server runs
     # its jobs one at a time, so a second tile sent to the same server only
@@ -343,7 +354,7 @@ def run(args):
     for th in threads:
         th.join()
 
-    n = _assemble(gj_dir, args.out, layer)
+    n = _assemble(gj_dir, args.out, layer, cells)
     ok = sum(1 for v in done.values() if v["status"] == "done")
     err = [k for k, v in done.items() if v["status"] == "error"]
     print("\n%d features from %d tiles in %.1f h -> %s (layer %s)"
@@ -354,7 +365,44 @@ def run(args):
     return 1 if err else 0
 
 
-def _assemble(gj_dir, out, layer):
+def _clip(feats, inner):
+    """Cut features to one tile, re-measuring what the cut changed."""
+    import pyproj
+    import shapely
+    from shapely.geometry import box, mapping, shape
+    from shapely.ops import transform
+    cell = box(*inner)
+    lon = (inner[0] + inner[2]) / 2.0
+    utm = 32600 + int((lon + 180) // 6) + 1 + (0 if inner[1] >= 0 else 100)
+    metre = pyproj.Transformer.from_crs(4326, utm, always_xy=True).transform
+    out = []
+    for f in feats:
+        if not f.get("geometry"):
+            continue
+        g = shape(f["geometry"])
+        if cell.contains(g):
+            out.append(f)
+            continue
+        dim = shapely.get_dimensions(g)
+        g = cell.intersection(g if g.is_valid else shapely.make_valid(g))
+        parts = [q for p in getattr(g, "geoms", [g])
+                 for q in getattr(p, "geoms", [p])
+                 if not q.is_empty and shapely.get_dimensions(q) == dim]
+        if not parts or dim == 0:
+            continue
+        g = parts[0] if len(parts) == 1 else (
+            shapely.MultiPolygon(parts) if dim == 2 else shapely.MultiLineString(parts))
+        p = dict(f.get("properties") or {})
+        m = transform(metre, g)
+        for k in ("area_m2", "area_ha", "length_m"):
+            if p.get(k) is not None:
+                p[k] = round({"area_m2": m.area, "area_ha": m.area / 1e4,
+                              "length_m": m.length}[k], 4 if k == "area_ha" else 2)
+        out.append({"type": "Feature", "geometry": mapping(g), "properties": p})
+    return out
+
+
+def _assemble(gj_dir, out, layer, cells=None):
     """Build the output from every cached tile on disk.
 
     Read back rather than accumulated in memory: with several workers writing
@@ -364,9 +412,15 @@ def _assemble(gj_dir, out, layer):
     feats = []
     for p in sorted(Path(gj_dir).glob("*.geojson")):
         try:
-            feats.extend(json.loads(p.read_text(encoding="utf-8")))
+            got = json.loads(p.read_text(encoding="utf-8"))
         except Exception:                                     # noqa: BLE001
             continue
+        # Done here rather than when the tile is saved, so the cache keeps
+        # what the server returned and tiles saved before this existed are
+        # cut the same way.
+        if cells and p.stem in cells:
+            got = _clip(got, cells[p.stem])
+        feats.extend(got)
     _write(feats, out, layer)
     return len(feats)
 
@@ -394,18 +448,33 @@ def _write(feats, out, layer):
         name = str((f.get("properties") or {}).get("layer") or "").strip()
         groups.setdefault(name or layer, []).append(f)
 
-    # One layer: keep the caller's name, which is what the serving rules
-    # were chosen for. Several: trust the server's own names.
-    if len(groups) == 1:
-        groups = {layer: next(iter(groups.values()))}
+    # The server's own layer names whenever it gave them. Renaming a lone
+    # group to `layer` filed a change run whose first tiles held only "new"
+    # findings under the task's default name, which is a different verdict.
+    if len(groups) == 1 and "" in groups:
+        groups = {layer: groups[""]}
 
-    first = True
-    for name, rows in sorted(groups.items()):
-        gdf = gpd.GeoDataFrame.from_features(rows, crs=4326)
-        gdf.to_file(out, layer=name, driver="GPKG",
-                    mode="w" if first else "a")
-        first = False
-        print("  wrote %d features to %s:%s" % (len(gdf), out, name))
+    # Written to a new file and swapped into place. Writing over the old file
+    # layer by layer was wrong: mode="w" replaces only the layer it names,
+    # so every OTHER layer survived and mode="a" then appended to it. Each
+    # rewrite - every --write-every tiles - added one more copy of every
+    # class but the alphabetically first. The tile cache was never affected,
+    # so rebuilding from it gives the right file.
+    # The temporary name does not end in .gpkg, so the data server, which
+    # rescans this folder, never picks up a half-written file.
+    import warnings
+    out = Path(out)
+    tmp = Path(str(out) + ".writing")
+    if tmp.exists():
+        tmp.unlink()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*extension.*")
+        for name, rows in sorted(groups.items()):
+            gdf = gpd.GeoDataFrame.from_features(rows, crs=4326)
+            gdf.to_file(tmp, layer=name, driver="GPKG",
+                        mode="a" if tmp.exists() else "w")
+            print("  wrote %d features to %s:%s" % (len(gdf), out, name))
+    os.replace(tmp, out)
 
 
 def main():
@@ -436,6 +505,9 @@ def main():
                     help="write the GeoPackage every N tiles, so a long run "
                          "has something readable before it finishes")
     ap.add_argument("--state", default=None)
+    ap.add_argument("--clip", choices=["auto", "yes", "no"], default="auto",
+                    help="cut each tile's features to the tile. auto: for "
+                         "land use, roads, water and their change products")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     if not a.server:

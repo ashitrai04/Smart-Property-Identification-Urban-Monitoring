@@ -269,14 +269,15 @@ DATA_DIR_SRV = REPO / "local-server"
 def restart_data():
     """Restart the data server, the half that owns the tunnel.
 
-    The Cloudflare process is NOT touched. It is a separate process
-    pointed at a port, so bringing the Python behind that port back up
-    keeps the same public URL - which matters, because the URL is what
-    the registry published and what the webapp is using right now.
+    Expect a NEW public URL. run.py starts cloudflared itself and stops it
+    on the way out, so a restart mints another quick-tunnel address. It
+    publishes that to the registry and the webapp follows it, but for a few
+    minutes another node may be the one serving. (With --no-tunnel, where
+    cloudflared is run separately, the address survives.)
 
-    Only called when the pull actually changed something under
-    local-server/. Restarting it on every commit would interrupt tile
-    and layer serving for no reason.
+    Called when a pull changed something under local-server/, or by hand
+    with --restart-data. The model servers, and any job on them, are not
+    touched.
     """
     procs = procs_in(DATA_DIR_SRV)
     if not procs:
@@ -306,6 +307,24 @@ def restart_data():
                             stdout=fh, stderr=fh, start_new_session=True)
     say(f"data server restarted as pid {proc.pid}; log {log_path}")
     return True
+
+
+def wait_data_ready(timeout=120):
+    """True once the data server answers on its own port."""
+    port = int(os.environ.get("UN_DATA_PORT", "8777"))
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/health", timeout=5) as r:
+                if r.status == 200:
+                    say(f"data server is answering on :{port}")
+                    return True
+        except Exception:
+            pass
+        time.sleep(2)
+    say(f"the data server did not answer on :{port} - check the log")
+    return False
 
 
 def changed_paths(before, after):
@@ -357,7 +376,13 @@ def main():
     ap.add_argument("--once", action="store_true",
                     help="check once and exit")
     ap.add_argument("--restart-now", action="store_true",
-                    help="restart the server without checking for a commit")
+                    help="restart the MODEL server without checking for a "
+                         "commit. Does not wait for running jobs: whatever "
+                         "is on the GPU is lost. Does not touch the data "
+                         "server - see --restart-data")
+    ap.add_argument("--restart-data", action="store_true",
+                    help="restart only the data server, then exit. Safe "
+                         "while jobs are running")
     ap.add_argument("--set-env", action="append", default=[], metavar="K=V",
                     help="give the model server this variable when it is "
                          "restarted, on top of the environment it already "
@@ -365,6 +390,9 @@ def main():
                          "down - pass a credential this way and it lives as "
                          "long as this watcher and no longer.")
     a = ap.parse_args()
+    if a.restart_data and (a.restart_now or a.once):
+        ap.error("--restart-data runs on its own; --restart-now is for the "
+                 "model server and loses any running job")
     for kv in a.set_env:
         k, _, v = kv.partition("=")
         if not k or not _:
@@ -376,6 +404,8 @@ def main():
         say("note: %s will be applied at the next restart. Add --restart-now "
             "to apply them straight away." % ", ".join(sorted(EXTRA_ENV)))
 
+    if a.restart_data:
+        sys.exit(0 if restart_data() and wait_data_ready() else 1)
     if a.restart_now:
         sys.exit(0 if restart() else 1)
     if a.once:

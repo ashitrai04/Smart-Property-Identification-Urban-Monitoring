@@ -149,6 +149,8 @@ def up(args):
         # nobody remembered.
         env["CUDA_VISIBLE_DEVICES"] = str(idx)
         env["URBANLY_PHYSICAL_GPU"] = str(idx)
+        # Its own job queue, so the two cards never run each other's work.
+        env["SP_QUEUE"] = "cuda%d" % idx
         env.pop("SEG_DEVICE", None)
         log = LOGS / ("models_cuda%d.log" % idx)
         fh = open(log, "ab", buffering=0)
