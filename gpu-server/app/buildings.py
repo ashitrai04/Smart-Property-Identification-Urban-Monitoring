@@ -952,6 +952,19 @@ AREA_TASKS = {
                                "tolerance so a roof leaning a different way on the "
                                "two passes is not read as a demolition beside a new "
                                "build. Overlay plus a polygon for every finding."},
+    "roadchange": {"label": "Road change (2 epochs)", "kind": "vector",
+                   "needs": ["imagery_id", "imagery_id_b"],
+                   "note": "New road, road that is gone, and carriageway that "
+                           "widened between two dates. The same road "
+                           "extractor runs on each date and the two networks "
+                           "are differenced - not matched as objects, because "
+                           "widening a road does not create a second road. "
+                           "Each finding is a 25 m piece of centreline, so a "
+                           "road extended at one end reports the extension "
+                           "and not the whole road. Width is only compared "
+                           "when both dates are the same kind of imagery: a "
+                           "width measured on 3 cm drone against one measured "
+                           "on 30 cm satellite reports the resolution gap."},
     "floorchange": {
         "label": "Building floor change",
         "kind": "vector",
@@ -1226,7 +1239,12 @@ async def area_start(payload: dict = Body(...)):
               # tells a missed detection from a real absence. "t1" (default)
               # guards new builds, "both" also guards demolitions at the cost
               # of another pass, false turns it off.
-              "recall"):
+              "recall",
+              # Road change. The segment length a finding is reported at, how
+              # much of a segment's corridor has to sit on the other date's
+              # surface to count as present, the width increase worth calling
+              # widening, and the shortest run kept.
+              "seg_m", "cover", "widen_m", "min_run_m"):
         if payload.get(k) not in (None, "", []):
             params[k] = payload[k]
 

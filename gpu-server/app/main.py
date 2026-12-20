@@ -926,7 +926,7 @@ def result_legend(jid: str):
     """
     j = _done_job(jid)
     task = j.get("task")
-    if task in ("waterchange", "buildingchange", "vegchange"):
+    if task in ("waterchange", "buildingchange", "vegchange", "roadchange"):
         import json as _json
         st = j.get("stats")
         if isinstance(st, str):
@@ -939,6 +939,9 @@ def result_legend(jid: str):
         if task == "buildingchange":
             import bldgchange
             return {"task": task, "classes": bldgchange.legend(st)}
+        if task == "roadchange":
+            import changeroads
+            return {"task": task, "classes": changeroads.legend(st)}
         import classchange as cc
         return {"task": task, "classes": cc.legend("vegetation", st)}
     if task == "waterquality":

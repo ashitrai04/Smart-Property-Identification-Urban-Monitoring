@@ -597,7 +597,17 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         // eslint-disable-next-line react-hooks/exhaustive-deps
         [(taskEpochs || []).map((e) => e.id).join(",")]);
     // These draw their result as a class raster rather than vectors.
-    const isRasterTask = isLand || isTwoEpoch;
+    //
+    // The server says which, in `kind`. It used to be read as "land cover, or
+    // anything comparing two dates", which held only while every change
+    // product happened to publish a raster. Road change compares two dates
+    // and publishes centrelines, so that rule would have drawn nothing at all
+    // for it and reported no error - the same way land cover once drew
+    // nothing because the default ran the other way.
+    //
+    // The fallback keeps the old rule for a server too old to report kind.
+    const taskKind = tasks.find((t) => t.id === task)?.kind || "";
+    const isRasterTask = taskKind ? taskKind === "raster" : (isLand || isTwoEpoch);
     const [lcLegend, setLcLegend] = useState(null);   // rows, with this run's shares
     // Which task actually produced the rows above. The heading has to come
     // from this and not from the select, or switching the model re-labels a

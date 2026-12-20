@@ -95,6 +95,12 @@ LAYER_RULES = [
     ("new_buildings",     r"(new|added)[_\- ]*(building|bldg|footprint)|building[_\- ]*new"),
     ("removed_buildings", r"(removed|demolish|lost)[_\- ]*(building|bldg)|building[_\- ]*(removed|lost)"),
     ("new_roads",         r"(new|added)[_\- ]*road|road[_\- ]*new"),
+    # Road change publishes three verdicts and only one of them had a slot.
+    # Without these two, "removed_roads" fell through to the plain `roads`
+    # rule - every road that is GONE drawn on the map as a road that is
+    # there, which is worse than not publishing it.
+    ("removed_roads",     r"(removed|lost|gone|closed)[_\- ]*road|road[_\- ]*(removed|lost|gone)"),
+    ("widened_roads",     r"(widened|widen|wider)[_\- ]*road|road[_\- ]*(widened|widen|wider)"),
     ("water_gained",      r"water[_\- ]*(gain|gained|increase)"),
     ("water_lost",        r"water[_\- ]*(lost|loss|decrease)"),
     ("buildings",         r"build|bldg|footprint|structure"),
@@ -102,7 +108,9 @@ LAYER_RULES = [
     ("waterbodies",       r"water|lake|tank|pond|canal|river"),
     ("openareas",         r"open|vacant|plot|barren|empty"),
 ]
-CHANGE_LAYERS = {"new_buildings", "removed_buildings", "new_roads", "water_gained", "water_lost"}
+CHANGE_LAYERS = {"new_buildings", "removed_buildings", "new_roads",
+                 "removed_roads", "widened_roads",
+                 "water_gained", "water_lost"}
 # Task each layer is published under, so the webapp's task filters match.
 TASK_FOR = {"road_damage": "pothole", "pothole_depth": "pothole",
             "waterlog": "segment", "encroachment": "segment",

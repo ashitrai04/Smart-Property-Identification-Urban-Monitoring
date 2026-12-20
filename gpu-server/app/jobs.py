@@ -1830,11 +1830,30 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
 ROADNET_MAXPIX = int(os.environ.get("ROADNET_MAX_PIXELS", str(80_000_000)))
 
 
-def _run_roadnet(job, img, out_dir, version=None):
+def _run_roadnet(job, img, out_dir, version=None, *, params_override=None,
+                 progress_span=None, phase=None):
+    """Extract the road network over an area of a registered orthomosaic.
+
+    Road change calls this once per epoch, so the network it differences is
+    the same network the map draws rather than a second extractor that drifts
+    from it - the same weights, the same threshold, the same three stages.
+    `progress_span` maps this run's 0..1 onto a slice of the parent job's bar
+    and `phase` names the epoch in the message, exactly as the building
+    equivalent does; neither changes a pixel of what the model sees.
+    """
     import roadnet as R
     import roadreg
 
-    params = job.get("params") or {}
+    params = (job.get("params") or {}) if params_override is None else params_override
+    _plo, _phi = progress_span or (0.0, 1.0)
+
+    def _prog(v):
+        v = max(0.0, min(1.0, float(v)))
+        _progress(job["id"], _plo + v * (_phi - _plo))
+
+    if phase:
+        _phase(job["id"], phase)
+
     want_reg = bool(params.get("regularize", True))
     # "neat" is the road package's own third stage - render_roads.py, ported
     # in roadneat.py - and it is the default for both drone and satellite.
@@ -1896,7 +1915,7 @@ def _run_roadnet(job, img, out_dir, version=None):
             rgb, valid = _read_rgb(src, src_win, w, h)
             done += 1
             if valid.mean() < 0.02:
-                _progress(job["id"], 0.85 * done / n)
+                _prog(0.85 * done / n)
                 continue
             prob = _on_gpu(job["id"], lambda: R.probability(rgb, version, gsd=gsd))
             prob = np.asarray(prob, np.float32)
@@ -1918,7 +1937,7 @@ def _run_roadnet(job, img, out_dir, version=None):
             wgt = np.outer(np.clip(fy / edge, 0.02, 1.0), np.clip(fx / edge, 0.02, 1.0))
             acc[y - by0:y - by0 + h, x - bx0:x - bx0 + w] += prob * wgt
             wsum[y - by0:y - by0 + h, x - bx0:x - bx0 + w] += wgt
-            _progress(job["id"], 0.85 * done / n)
+            _prog(0.85 * done / n)
 
         prob = acc / np.maximum(wsum, 1e-6)
         del acc, wsum
@@ -1941,7 +1960,7 @@ def _run_roadnet(job, img, out_dir, version=None):
 
         mask = prob >= thr
 
-        _progress(job["id"], 0.9)
+        _prog(0.9)
 
         # Geometry from the project's own ortho_roads.py chain when the
         # DINOv3 model produced the raster: skeleton graph, clean, bridge the
@@ -2046,7 +2065,7 @@ def _run_roadnet(job, img, out_dir, version=None):
                                    cprops, width_key="width_m",
                                    source_date=epoch_date)
                 sink.add("road_centrelines", list(L.geometry), cprops)
-            _progress(job["id"], 1.0)
+            _prog(1.0)
             return {"layers": sink.counts,
                     "stats": {"features": {"roads": int(len(S)), "centrelines": int(len(L))},
                               "windows": n, "gsd": gsd, "threshold": thr,
@@ -2114,7 +2133,7 @@ def _run_roadnet(job, img, out_dir, version=None):
                                source_date=epoch_date)
             sink.add("road_centrelines", cls, cprops)
 
-        _progress(job["id"], 1.0)
+        _prog(1.0)
         total_m2 = float(sum(g.area for g in geoms))
         total_km = float(sum(g.length for g in cls)) / 1000.0
 
@@ -2352,6 +2371,191 @@ def _drop_black(rgb, valid):
         return valid
     dark = rgb.max(axis=2) <= LANDCOVER_BLACK_MAX
     return valid & ~dark if dark.any() else valid
+
+
+def _read_road_epoch(gpkg):
+    """Read back one epoch's road surface and centrelines.
+
+    The epoch runs are not re-implemented here: each one writes the same
+    results.gpkg the map reads, and this reads that file. So the network
+    compared is byte-for-byte the network the single-epoch model publishes -
+    which is the whole point of running the extractor twice rather than
+    writing a second one.
+    """
+    import geopandas as gpd
+
+    surf, cl, props = [], [], []
+    if not gpkg.exists():
+        return surf, cl, props
+    # gpd.list_layers, not fiona.listlayers: this environment reads vectors
+    # through pyogrio and has no fiona at all, so importing it failed the job
+    # after both epochs had already run - the expensive half done and thrown
+    # away for a module that was never there.
+    try:
+        names = set(gpd.list_layers(str(gpkg))["name"])
+    except Exception:                                         # noqa: BLE001
+        return surf, cl, props
+    if "roads" in names:
+        g = gpd.read_file(str(gpkg), layer="roads")
+        if len(g):
+            surf = list(g.to_crs(g.crs).geometry)
+    if "road_centrelines" in names:
+        g = gpd.read_file(str(gpkg), layer="road_centrelines")
+        if len(g):
+            cl = list(g.geometry)
+            drop = {"geometry"}
+            props = [{k: v for k, v in row.items() if k not in drop}
+                     for row in g.to_dict("records")]
+    return surf, cl, props
+
+
+def _run_roadchange(job, img, out_dir):
+    """Road network change across two epochs.
+
+    The same extractor, the same weights and the same three stages as the
+    single-date road product, run once per epoch and then differenced. Nothing
+    about the model changes; what changes is that two dates are read.
+
+    Roads are not objects, so the comparison is not the instance matching the
+    building product uses - see changeroads for why, and for why a finding is
+    attributed to a 25 m piece of centreline rather than to a whole road.
+    """
+    import changeroads as CR
+    import geopandas as gpd
+
+    params = job.get("params") or {}
+    other_id = params.get("imagery_id_b")
+    if not other_id:
+        raise ValueError("road change needs two epochs: pass imagery_id_b")
+    other = db.get_imagery(other_id)
+    if not other or other["status"] != "ready":
+        raise ValueError("the second epoch (%s) is not ready" % other_id)
+    if other["id"] == img["id"]:
+        raise ValueError("both epochs are the same imagery")
+
+    ya, yb = _epoch_year(img), _epoch_year(other)
+    if ya and yb and ya != yb:
+        t1, t2 = (img, other) if ya < yb else (other, img)
+        order = "capture date (%s then %s)" % (min(ya, yb), max(ya, yb))
+    else:
+        t1, t2 = img, other
+        order = "the order given (dates not readable)"
+    print("[roadchange] epochs resolved by %s: T1=%s T2=%s"
+          % (order, t1["name"], t2["name"]), flush=True)
+
+    with rasterio.open(t2["cog_path"]) as s2:
+        if not s2.crs or not s2.crs.is_projected:
+            raise ValueError("this tool needs a projected raster (metre CRS)")
+        aoi = _aoi_in_crs(params.get("aoi"), s2.crs)
+        px_m = float(abs(s2.transform.a))
+        crs_b = s2.crs
+    if aoi is None or aoi.is_empty:
+        raise ValueError("draw an area first - comparing two whole scenes is "
+                         "not something you want to wait for")
+
+    db.update_job(job["id"], stats={"model": "roadchange", "gsd": px_m})
+    _progress(job["id"], 0.03)
+
+    # Each epoch keeps its own working resolution: the road model reads a
+    # drone epoch at its own scale and a satellite epoch at its own, which is
+    # the same thing the single-date product does. Resampling one to the
+    # other's grid to make them "comparable" would hand the model imagery it
+    # has not been trained on.
+    base = {k: v for k, v in params.items()
+            if k not in ("imagery_id_b", "seg_m", "cover", "widen_m",
+                         "min_run_m")}
+
+    d1, d2 = out_dir / "epoch_t1", out_dir / "epoch_t2"
+    d1.mkdir(parents=True, exist_ok=True)
+    d2.mkdir(parents=True, exist_ok=True)
+
+    _phase(job["id"], "finding the roads on the earlier date")
+    r1 = _run_roadnet(job, t1, d1, params_override=dict(base),
+                      progress_span=(0.03, 0.47),
+                      phase="earlier date (%s)" % (ya or t1["name"]))
+    if r1 is None:
+        return None
+    _phase(job["id"], "finding the roads on the later date")
+    r2 = _run_roadnet(job, t2, d2, params_override=dict(base),
+                      progress_span=(0.47, 0.90),
+                      phase="later date (%s)" % (yb or t2["name"]))
+    if r2 is None:
+        return None
+
+    _phase(job["id"], "comparing the two networks")
+    surf_a, cl_a, pa = _read_road_epoch(d1 / "results.gpkg")
+    surf_b, cl_b, pb = _read_road_epoch(d2 / "results.gpkg")
+
+    # Both epochs were written in EPSG:4326 by the sink, so they are put back
+    # on the later epoch's metre grid before anything is measured - a length
+    # or a width in degrees is not a number anybody wants.
+    def _to_metres(geoms):
+        if not geoms:
+            return []
+        g = gpd.GeoSeries(geoms, crs=4326).to_crs(crs_b)
+        return list(g.geometry)
+
+    surf_a, cl_a = _to_metres(surf_a), _to_metres(cl_a)
+    surf_b, cl_b = _to_metres(surf_b), _to_metres(cl_b)
+
+    same_platform = (str(t1.get("kind") or "").lower()
+                     == str(t2.get("kind") or "").lower())
+    if not same_platform:
+        print("[roadchange] epochs are different platforms (%s vs %s): width "
+              "change will not be reported"
+              % (t1.get("kind"), t2.get("kind")), flush=True)
+
+    recs, cstats = CR.detect(
+        cl_a, cl_b, surf_a, surf_b, props_a=pa, props_b=pb,
+        same_platform=same_platform,
+        shift_hint=_image_shift(t1, t2, params),
+        seg_m=float(params.get("seg_m") or CR.SEG_M),
+        cover=float(params.get("cover") or CR.COVER),
+        widen_m=float(params.get("widen_m") or CR.WIDEN_M),
+        min_run_m=float(params.get("min_run_m") or CR.MIN_RUN_M))
+
+    # One layer per verdict, named so the data server files them under the
+    # right heading when the GeoPackage is published to the layer folder.
+    sink = _Sink(out_dir / "results.gpkg", crs_b)
+    LAYER = {"new": "new_roads", "removed": "removed_roads",
+             "widened": "widened_roads"}
+    counts = {}
+    for verdict, layer in LAYER.items():
+        rows = [r for r in recs if r["change"] == verdict]
+        if not rows:
+            continue
+        geoms = [r["geometry"] for r in rows]
+        props = []
+        for r in rows:
+            d = {k: v for k, v in r.items() if k != "geometry"}
+            d.setdefault("REMARKS", {
+                "new": "road present on the later date only",
+                "removed": "road present on the earlier date only",
+                "widened": "same road, measurably wider",
+            }[verdict])
+            d["epoch_t1"] = str(ya or t1["name"])
+            d["epoch_t2"] = str(yb or t2["name"])
+            props.append(d)
+        sink.add(layer, geoms, props)
+        counts[verdict] = len(rows)
+
+    _progress(job["id"], 1.0)
+    stats = dict(cstats)
+    stats.update({
+        "model": "roadchange",
+        "gsd": px_m,
+        "features": {LAYER[k]: v for k, v in counts.items()},
+        "epochs": {"t1": {"name": t1["name"], "year": ya, "kind": t1.get("kind")},
+                   "t2": {"name": t2["name"], "year": yb, "kind": t2.get("kind")}},
+        "order": order,
+        "method": "vector",
+        "note": ("Both dates were read by the same road extractor at the same "
+                 "threshold, so a difference here is a difference in the "
+                 "imagery. Findings are per %g m of centreline: a road "
+                 "extended at one end reports only the extension."
+                 % stats.get("segment_m", CR.SEG_M)),
+    })
+    return {"layers": sink.counts, "stats": stats, "crs": crs_b}
 
 
 def _run_landcover(job, img, out_dir):
@@ -4085,6 +4289,8 @@ def run_job(job):
             res = _run_waterchange(job, img, out_dir)
         elif job["task"] == "buildingchange":
             res = _run_buildingchange(job, img, out_dir)
+        elif job["task"] == "roadchange":
+            res = _run_roadchange(job, img, out_dir)
         elif job["task"] == "floorchange":
             res = _run_floorchange(job, img, out_dir)
         elif job["task"] == "vegchange":
