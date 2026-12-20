@@ -9,8 +9,50 @@
 #     nohup bash gpu-server/run_ongole_district.sh > district.log 2>&1 &
 #
 # Progress:  tail -f district.log
-# Stop:      pkill -f run_district.py
+# Stop:      pkill -f 'run_ongole_[d]istrict' ; pkill -f 'run_[d]istrict.py'
+#
+# Both, and in that order. run_district.py is a CHILD of this script, so
+# killing it alone just lets this one move on to the next image - which is
+# how a "stop" turned into a second run of a different epoch. The bracket
+# keeps the pattern from matching the pkill command line itself, which is
+# how a "stop" once killed its own shell before the git pull beside it ran.
 set -u
+
+# Refuse to start when another copy is already going.
+#
+# Two runners share one GeoPackage and one state file: they duplicate every
+# tile, overwrite each other's progress, and queue two jobs where one was
+# wanted. That happened for real - three runners ended up live at once after
+# a restart, filling the queue with work for images nobody was collecting -
+# and it is not something a double-click should be able to do.
+#
+# flock, not a pid file: a pid file left behind by a killed process blocks
+# every later run until somebody deletes it, and the lock is released by the
+# kernel when this shell dies however it dies.
+# flock is standard on Linux and absent from Git Bash on Windows. Checked
+# rather than assumed, because `! flock -n 9` is TRUE when the command does
+# not exist - so an unguarded version refuses to start on every host that
+# lacks it, including the first copy. Tested, and it did exactly that.
+LOCK="${TMPDIR:-/tmp}/urbanly-district.lock"
+if command -v flock > /dev/null 2>&1; then
+    exec 9>"$LOCK"
+    if ! flock -n 9; then
+        echo "[district] another run is already going (lock: $LOCK)."
+        echo "[district] watch it:  tail -f district.log"
+        echo "[district] stop it:   pkill -f 'run_ongole_[d]istrict' ; pkill -f 'run_[d]istrict.py'"
+        exit 1
+    fi
+else
+    # No lock available. Fall back to asking the process table, which is
+    # weaker - two copies started in the same second can both pass - but is
+    # far better than nothing and cannot refuse a legitimate first run.
+    others=$(ps -eo pid,cmd 2>/dev/null | grep -c "run_ongole_[d]istrict" || true)
+    if [ "${others:-0}" -gt 1 ]; then
+        echo "[district] another run appears to be going already; stop it first."
+        exit 1
+    fi
+    echo "[district] no flock on this host; single-run protection is weaker."
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GS="$ROOT/gpu-server"

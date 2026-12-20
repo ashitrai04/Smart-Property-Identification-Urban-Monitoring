@@ -176,11 +176,17 @@ def up(args):
             _pid, port, idx, _log = row
             h = _health(port, timeout=5)
             if h:
-                dev = (h.get("gpu") or {}).get("device")
-                print("  port %d ready on %s" % (port, dev))
-                if dev and dev != "cuda:%d" % idx:
+                g = h.get("gpu") or {}
+                # The PHYSICAL card, not torch's index. Under
+                # CUDA_VISIBLE_DEVICES the one visible card is always
+                # renumbered to 0, so comparing against the index we asked
+                # for warned on every correctly pinned server.
+                phys = g.get("physical") or g.get("device")
+                print("  port %d ready on %s (physical %s)"
+                      % (port, g.get("device"), phys))
+                if phys and phys != "cuda:%d" % idx:
                     print("  WARNING: asked for cuda:%d, serving on %s"
-                          % (idx, dev))
+                          % (idx, phys))
                 waiting.remove(row)
     for _pid, port, _idx, log in waiting:
         print("  port %d did not answer in time - check %s" % (port, log))
