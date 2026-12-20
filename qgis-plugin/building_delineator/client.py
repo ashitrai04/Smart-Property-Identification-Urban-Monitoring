@@ -153,6 +153,26 @@ def tasks(server=DEFAULT_SERVER, timeout=15):
     return _request(server, "/area/tasks", timeout=timeout).get("tasks", [])
 
 
+def sentinel_dates(bbox, server=DEFAULT_SERVER, maxcc=60, limit=40,
+                   timeout=30):
+    """Satellite passes over `bbox`, newest first, each with its cloud cover.
+
+    Water quality reads Sentinel-2 for a date the operator picks, and which
+    dates exist is a property of the satellite's orbit and the cloud over the
+    city on the day - not something this panel can work out. Offering a free
+    calendar instead would mean most picks land on a day with no pass at all.
+
+    Returns the whole answer, not just the list: a server with no Copernicus
+    credentials reports `configured: false` and a `why`, and the panel has to
+    say that rather than show an empty box.
+
+    bbox: (minx, miny, maxx, maxy) in EPSG:4326.
+    """
+    q = "bbox=%s&maxcc=%d&limit=%d" % (
+        ",".join("%.6f" % v for v in bbox), int(maxcc), int(limit))
+    return _request(server, "/area/sentinel-dates?" + q, timeout=timeout)
+
+
 def imagery(server=DEFAULT_SERVER, timeout=15):
     """Rasters the model server can run a job on, finest first.
 

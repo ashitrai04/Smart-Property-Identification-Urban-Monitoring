@@ -421,8 +421,14 @@ def main():
 
         # ---- what the Imagery box offers -------------------------------
         # Got wrong twice by eye, so it is a pure function and it is tested.
-        from building_delineator.gui.panel import (epoch_b_entries,
-                                                    imagery_entries)
+        from building_delineator.gui.panel import (UPLOAD_TASKS,
+                                                    epoch_b_entries,
+                                                    imagery_entries,
+                                                    server_epoch_b_entries,
+                                                    task_is_raster,
+                                                    task_is_upload,
+                                                    task_needs_server_epoch_b,
+                                                    task_wants_date)
 
         QGIS_RASTERS = [("l1", "ongole_2026_sat", 0.30),
                         ("l2", "Ongole_ORI_V3_jpeg92", 0.03)]
@@ -509,6 +515,101 @@ def main():
                                 "Processing algorithm: %s" % leaked)
         check("raster-only models are not offered by the vector algorithm",
               raster_models_are_panel_only)
+
+        # ── how the panel decides to RUN each model ──────────────────
+        meta = {t.get("id"): t for t in client.tasks(server)}
+
+        def raster_follows_the_server():
+            for t in client.tasks(server):
+                _eq(task_is_raster(meta, t["id"]),
+                    (t.get("kind") or "") == "raster")
+        check("every model's raster-ness is the server's answer, not a local list",
+              raster_follows_the_server)
+
+        def upload_models_are_a_subset_of_raster_models():
+            # Every upload model draws a class map, but not the reverse. If
+            # this ever inverts, a server-side class map is being uploaded.
+            for t in UPLOAD_TASKS:
+                if t in meta:
+                    assert task_is_raster(meta, t), (
+                        "%s is uploaded but the server does not call it a "
+                        "raster product" % t)
+        check("the upload list never contains a non-raster model",
+              upload_models_are_a_subset_of_raster_models)
+
+        def water_runs_server_side():
+            # The one that matters: /landcover/predict has no only_classes
+            # field, so uploading for water detection returns the full
+            # nine-class map and calls it water. It must stay a server job.
+            if "water" in meta:
+                assert task_is_raster(meta, "water"), "water should draw a class map"
+                assert not task_is_upload("water"), (
+                    "water detection must run on the server's own imagery, "
+                    "not an upload - the upload endpoint cannot select a class")
+        check("water detection runs on the server, not an upload",
+              water_runs_server_side)
+
+        def date_picker_matches_the_server():
+            for t in client.tasks(server):
+                _eq(task_wants_date(meta, t["id"]),
+                    "date" in (t.get("picks") or []))
+            # and the live server really does ask for one somewhere, or the
+            # whole date box is dead code nothing reaches.
+            assert any(task_wants_date(meta, k) for k in meta), (
+                "no model asks for a date; the Satellite pass box is unreachable")
+        check("the date box appears for exactly the models that need a date",
+              date_picker_matches_the_server)
+
+        def dates_come_back_for_a_real_box():
+            ans = client.sentinel_dates(
+                (80.0145, 15.5032, 80.0179, 15.5066), server=server)
+            if not ans.get("configured"):
+                return                      # no credentials here; not a fault
+            rows = ans.get("dates") or []
+            assert rows, "configured but no pass found over the city"
+            assert all(len(r.get("date") or "") == 10 for r in rows), rows[:3]
+        check("the satellite pass list answers for a real area",
+              dates_come_back_for_a_real_box)
+
+        def every_two_epoch_model_can_be_given_two_epochs():
+            # The server refuses a change job with no imagery_id_b. Any model
+            # declaring that need must therefore be reachable through one of
+            # the two "Compare with" paths, or the panel is offering a model
+            # that cannot be run at all - which is what it was doing.
+            from building_delineator.gui.panel import TWO_EPOCH_TASKS
+            for t in client.tasks(server):
+                if "imagery_id_b" not in (t.get("needs") or []):
+                    continue
+                tid = t["id"]
+                assert (tid in TWO_EPOCH_TASKS
+                        or task_needs_server_epoch_b(meta, tid)), (
+                    "%s needs a second epoch and the panel has no box that "
+                    "collects one" % tid)
+        check("every two-epoch model has a way to be given its second epoch",
+              every_two_epoch_model_can_be_given_two_epochs)
+
+        def server_epoch_b_leaves_out_the_first_choice():
+            e = server_epoch_b_entries(SERVER_ROWS, SERVER_ROWS[0]["id"])
+            ids = [d for _l, d in e]
+            assert SERVER_ROWS[0]["id"] not in ids, ids
+            assert len(ids) == len(SERVER_ROWS) - 1, ids
+        check("the server compare-with box leaves out the raster already chosen",
+              server_epoch_b_leaves_out_the_first_choice)
+
+        def server_epoch_b_offers_no_auto():
+            # "Auto" is a sensible first epoch and never a sensible second.
+            e = server_epoch_b_entries(SERVER_ROWS, None)
+            assert all(d is not None for _l, d in e), e
+            assert not any("Auto" in l for l, _d in e), e
+        check("the server compare-with box never offers Auto",
+              server_epoch_b_offers_no_auto)
+
+        def one_server_raster_cannot_be_compared_with_itself():
+            e = server_epoch_b_entries(SERVER_ROWS[:1], SERVER_ROWS[0]["id"])
+            assert len(e) == 1 and e[0][1] is None, e
+            assert "nothing to compare" in e[0][0], e[0][0]
+        check("one server raster cannot be compared with itself, and the box says so",
+              one_server_raster_cannot_be_compared_with_itself)
 
     print()
     print(("FAILED: " + ", ".join(FAILS)) if FAILS else "all checks passed")

@@ -21,6 +21,19 @@ Buildings are drawn live because an area job takes minutes, and a panel that
 shows nothing until it finishes is indistinguishable from one that has hung.
 QGIS stays responsive throughout: the polling runs on a background task.
 
+**The model list is the server's, not the plugin's.** The panel asks the
+server what it can run and how each one has to be run — whether the result is
+a class map or countable features, whether it needs two dates, whether it
+needs a satellite pass chosen. Nothing here has to be released for a model
+added on the server to appear with the right controls. A model the server
+cannot run at the moment — water quality with no Copernicus credentials, for
+instance — is listed with the reason beside it rather than left out.
+
+Water quality is the one model that asks for a date: it finds the water on
+the server's own imagery and then reads Sentinel-2 for a chosen pass, so the
+**Satellite pass** box lists the passes over the area you drew with the cloud
+cover of each. Draw the area first — the list is specific to it.
+
 ## Two algorithms, in Processing ▸ Urbanly ▸ Buildings
 
 **Building footprints from a raster layer** — for imagery on your own

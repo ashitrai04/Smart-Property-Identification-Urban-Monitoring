@@ -54,7 +54,25 @@ ROAD_TASKS = ("roadnet", "roadnet_v2", "roadnet_param")
 # count - asking "how many buildings" of it is meaningless. The class GeoTIFF
 # is pulled at the end and added as a raster layer; it carries its own colour
 # table, so QGIS styles it without help.
+#
+# A FALLBACK only, for a server too old to report `kind`. The live list comes
+# from /area/tasks, which is why water detection and water quality needed no
+# entry here: they arrived as kind="raster" and were classified correctly the
+# first time the panel saw them.
 RASTER_TASKS = ("landcover", "waterchange")
+
+# Tasks that run on a raster UPLOADED from this project, rather than on the
+# server's own catalogue. This is a different question from "is the result a
+# raster", and conflating the two is what this constant exists to stop.
+#
+# Water detection draws a class map exactly as land cover does, but it is a
+# server-side area job: /landcover/predict has no only_classes field, so
+# sending water down the upload path would return the full nine-class map and
+# present it as water. Right-looking, wrong product, no error anywhere.
+#
+# There is no server field for this, so it stays a written-down list - but a
+# short one, and wrong entries fail loudly rather than quietly.
+UPLOAD_TASKS = ("landcover", "waterchange")
 
 # Tasks that compare two dates and therefore need TWO images chosen, not one.
 # Water change runs the same land-cover model over both and differences the
@@ -80,6 +98,39 @@ QUALITY = [
     ("Fast — single pass", "0.125", 1),
 ]
 
+
+
+def task_is_raster(meta, task_id):
+    """Does this task draw a class map rather than countable features?
+
+    Pure, for the same reason imagery_entries is: this decision used to live
+    in a tuple written down beside the server's own answer, and the two drifted
+    the moment the server gained a model. The server reports `kind`; the tuple
+    is only consulted for a server too old to say.
+
+    meta: {task_id: the /area/tasks dict}.
+    """
+    kind = ((meta or {}).get(task_id) or {}).get("kind")
+    if kind:
+        return kind == "raster"
+    return task_id in RASTER_TASKS
+
+
+def task_is_upload(task_id):
+    """Does this task run on a raster uploaded from the open project?
+
+    NOT the same question as task_is_raster, and the gap between them is the
+    bug this pair exists to prevent: water detection draws a class map but
+    reads the server's own COGs, and /landcover/predict - the upload endpoint -
+    has no only_classes field, so uploading for it would return the full
+    nine-class map and label it water.
+    """
+    return task_id in UPLOAD_TASKS
+
+
+def task_wants_date(meta, task_id):
+    """Does this task need a satellite pass chosen?"""
+    return "date" in (((meta or {}).get(task_id) or {}).get("picks") or [])
 
 
 def imagery_entries(is_raster, qgis_rasters, server_rows):
@@ -114,6 +165,42 @@ def imagery_entries(is_raster, qgis_rasters, server_rows):
                                     (", %.2f m" % gsd) if gsd else ""),
                     im.get("id")))
     return out
+
+
+def server_epoch_b_entries(server_rows, exclude_id=None):
+    """What "Compare with" should offer for a SERVER-SIDE change product.
+
+    Building change and vegetation change compare two of the server's own
+    rasters. The panel offered them with no way to name the second one, so
+    every run died on "building change needs two epochs: pass imagery_id_b" -
+    a model in the list that could not be run at all.
+
+    No "Auto" entry, unlike the first box: there is no sensible default
+    second epoch, and a blank is exactly the failure this replaces.
+    """
+    out = []
+    for im in server_rows or []:
+        if exclude_id is not None and im.get("id") == exclude_id:
+            continue
+        gsd = im.get("gsd_m")
+        out.append(("%s — %s%s" % (im.get("name") or im.get("id"),
+                                   im.get("kind") or "?",
+                                   (", %.2f m" % gsd) if gsd else ""),
+                    im.get("id")))
+    if not out:
+        out.append(("The server has only one raster — nothing to compare", None))
+    return out
+
+
+def task_needs_server_epoch_b(meta, task_id):
+    """Does this task want a second epoch from the SERVER's catalogue?
+
+    `needs` says two imagery ids are required; the upload list says whether
+    they come from this project instead. Both are needed to answer, which is
+    why neither alone was enough to spot that these models never ran.
+    """
+    needs = ((meta or {}).get(task_id) or {}).get("needs") or []
+    return "imagery_id_b" in needs and not task_is_upload(task_id)
 
 
 def epoch_b_entries(qgis_rasters, exclude_layer_id=None):
@@ -242,6 +329,17 @@ class DelineatorPanel(QWidget):
             "area and uploaded - the server never has to hold either of them.")
         f.addRow("Compare with", self.imagery_b)
 
+        # Which satellite pass to read. Water quality is the only task that
+        # needs one: it finds the water on this host's imagery and then reads
+        # Sentinel-2 for a date, and most calendar days have no pass at all.
+        # The list therefore comes from the catalogue, never from a date edit.
+        self.date = QComboBox()
+        self.date.setToolTip(
+            "Sentinel-2 passes over the drawn area, newest first, with the "
+            "cloud cover of each. A cloudy pass is a date that exists and "
+            "tells you nothing about the water.")
+        f.addRow("Satellite pass", self.date)
+
         self.quality = QComboBox()
         self.quality.addItems([q[0] for q in QUALITY])
         f.addRow("Quality", self.quality)
@@ -345,10 +443,41 @@ class DelineatorPanel(QWidget):
     def _is_road(self):
         return (self.model.currentData() or "") in ROAD_TASKS
 
+    def _task_meta(self, key=None, default=None):
+        """What the server said about the selected task.
+
+        The panel used to keep its own copy of every fact about every model
+        and compare notes with the server by eye. /area/tasks reports `kind`,
+        `needs` and `picks`, so the only honest source is the server that is
+        about to run the job.
+        """
+        t = (getattr(self, "_tasks_meta", {}) or {}).get(
+            self.model.currentData() or "", {})
+        return t if key is None else t.get(key, default)
+
     def _is_raster(self):
-        return (self.model.currentData() or "") in RASTER_TASKS
+        return task_is_raster(getattr(self, "_tasks_meta", {}),
+                              self.model.currentData() or "")
+
+    def _is_upload(self):
+        return task_is_upload(self.model.currentData() or "")
+
+    def _wants_date(self):
+        return task_wants_date(getattr(self, "_tasks_meta", {}),
+                               self.model.currentData() or "")
+
+    def _needs_server_epoch_b(self):
+        return task_needs_server_epoch_b(getattr(self, "_tasks_meta", {}),
+                                         self.model.currentData() or "")
 
     def _is_two_epoch(self):
+        """Two rasters uploaded from this project and compared.
+
+        Server-side change products also compare two dates, but they take two
+        imagery ids from the server's catalogue and are NOT this. Deriving
+        this from the server's `needs` would route them into the upload path,
+        which answers a different endpoint.
+        """
         return (self.model.currentData() or "") in TWO_EPOCH_TASKS
 
     def _noun(self):
@@ -375,13 +504,16 @@ class DelineatorPanel(QWidget):
         # Leaving it visible for the others would be a control that silently
         # does nothing, which is the same mistake as the spinner below.
         if hasattr(self, "imagery_b"):
-            self.imagery_b.setVisible(two)
+            # Either kind of comparison needs it: two uploads, or two of the
+            # server's own rasters. Only the source of the list differs.
+            pair = two or self._needs_server_epoch_b()
+            self.imagery_b.setVisible(pair)
             lbl = self._rows.labelForField(self.imagery_b)
             if lbl is not None:
-                lbl.setVisible(two)
+                lbl.setVisible(pair)
             lbl = self._rows.labelForField(self.imagery)
             if lbl is not None:
-                lbl.setText("Earlier date" if two else "Imagery")
+                lbl.setText("Earlier date" if pair else "Imagery")
         # Land cover reads none of the building controls, and the working
         # resolution one is worse than useless there: it is sent as a floor the
         # server may not coarsen, which is what made large AOIs fail. Hiding it
@@ -396,6 +528,15 @@ class DelineatorPanel(QWidget):
         lbl = self._rows.labelForField(self.road_reg)
         if lbl is not None:
             lbl.setVisible(road)
+        # The satellite pass box, for the one task that reads one.
+        if hasattr(self, "date"):
+            wants = self._wants_date()
+            self.date.setVisible(wants)
+            lbl = self._rows.labelForField(self.date)
+            if lbl is not None:
+                lbl.setVisible(wants)
+            if wants and self.date.count() == 0:
+                self._fill_dates()
         # Heights come from a DSM of rooftops; a road or a class map has none.
         if hasattr(self, "btn_height"):
             self.btn_height.setVisible(not road and not raster)
@@ -423,8 +564,26 @@ class DelineatorPanel(QWidget):
                    "Or set this back to \"auto\" to look the address up."))
             self.server_note.setStyleSheet("color: #b91c1c;")
             return
+        # Keep the server's own description of each task. kind, needs and
+        # picks all used to be written down here as well and compared by eye;
+        # the copy is what drifted, so there is no longer a copy.
+        self._tasks_meta = {t.get("id"): t for t in tasks}
         for t in tasks:
-            self.model.addItem(t["label"], t["id"])
+            label = t["label"]
+            if t.get("available") is False:
+                # Offered but struck through in words, not hidden. A task
+                # missing because its credentials are unset is a thing the
+                # operator can fix; silently dropping it says nothing.
+                why = t.get("unavailable_why") or "not available on this server"
+                label = "%s — %s" % (label, why)
+            self.model.addItem(label, t["id"])
+            if t.get("note"):
+                self.model.setItemData(self.model.count() - 1, t["note"],
+                                       Qt.ToolTipRole)
+            if t.get("available") is False:
+                item = self.model.model().item(self.model.count() - 1)
+                if item is not None:
+                    item.setEnabled(False)
 
         self._refresh_imagery(url)
         self._model_changed()
@@ -634,7 +793,7 @@ class DelineatorPanel(QWidget):
 
     def _run_on_qgis_layer(self, layer_id, url):
         """Classify the AOI out of a QGIS layer the server does not have."""
-        if not self._is_raster():
+        if not self._is_upload():
             self._reset_run_ui()
             QMessageBox.information(
                 self, "Not supported for this model",
@@ -827,7 +986,7 @@ class DelineatorPanel(QWidget):
             except Exception:
                 px = 0
             rasters.append((lyr.id(), lyr.name(), px))
-        entries = imagery_entries(self._is_raster(), rasters,
+        entries = imagery_entries(self._is_upload(), rasters,
                                   getattr(self, "_server_rows", []))
         self.imagery.blockSignals(True)
         self.imagery.clear()
@@ -856,7 +1015,15 @@ class DelineatorPanel(QWidget):
             rasters.append((lyr.id(), lyr.name(), px))
         self.imagery_b.blockSignals(True)
         self.imagery_b.clear()
-        for label, data in epoch_b_entries(rasters, exclude):
+        if self._needs_server_epoch_b():
+            # A server-side comparison: both epochs are the server's own
+            # rasters, so the box lists those and not the open project.
+            entries = server_epoch_b_entries(
+                getattr(self, "_server_rows", []),
+                chosen if isinstance(chosen, str) else None)
+        else:
+            entries = epoch_b_entries(rasters, exclude)
+        for label, data in entries:
             self.imagery_b.addItem(label, data)
         if want is not None:
             i = self.imagery_b.findData(want)
@@ -875,6 +1042,7 @@ class DelineatorPanel(QWidget):
     def _drawn(self, geom):
         if geom is not None:
             self.aoi_geom = geom
+            self._dates_stale()
             self._show_aoi()
             self._describe_aoi()
         if self.prev_tool is not None:
@@ -915,6 +1083,7 @@ class DelineatorPanel(QWidget):
                                     QgsProject.instance())
         g.transform(tr)
         self.aoi_geom = g
+        self._dates_stale()
         self._show_aoi()
         self._describe_aoi(f"from {layer.name()}")
 
@@ -950,6 +1119,66 @@ class DelineatorPanel(QWidget):
         self.aoi_band.reset(QgsWkbTypes.PolygonGeometry)
         self.area_note.setText("No area yet — draw one, or select a polygon layer.")
         self.area_note.setStyleSheet("color: grey;")
+
+    def _dates_stale(self):
+        """Forget the satellite passes: they were listed for another area."""
+        if hasattr(self, "date") and self.date.isVisible():
+            self._fill_dates()
+        elif hasattr(self, "date"):
+            self.date.clear()
+
+    def _aoi_bbox(self):
+        """(minx, miny, maxx, maxy) of the drawn area in EPSG:4326, or None."""
+        if self.aoi_geom is None:
+            return None
+        try:
+            d = QgsCoordinateTransform(
+                self.canvas.mapSettings().destinationCrs(), WGS84,
+                QgsProject.instance())
+            g = QgsGeometry(self.aoi_geom)
+            g.transform(d)
+            r = g.boundingBox()
+            return (r.xMinimum(), r.yMinimum(), r.xMaximum(), r.yMaximum())
+        except Exception:
+            return None
+
+    def _fill_dates(self):
+        """Ask the server which satellite passes cover the drawn area.
+
+        Needs an area: the passes are the ones over THIS box, so with nothing
+        drawn there is nothing to ask about, and the box says so rather than
+        sitting empty with no explanation.
+        """
+        if not hasattr(self, "date"):
+            return
+        self.date.clear()
+        bbox = self._aoi_bbox()
+        if bbox is None:
+            self.date.addItem("draw an area first, then press Check", None)
+            return
+        url = self.resolved or client.resolve(self.server.currentText())
+        try:
+            ans = client.sentinel_dates(bbox, server=url)
+        except client.ServerError as e:
+            self.date.addItem("could not reach the catalogue (%s)" % e, None)
+            return
+        if not ans.get("configured"):
+            self.date.addItem(
+                "unavailable - %s" % (ans.get("why")
+                                      or "no Copernicus credentials"), None)
+            return
+        rows = ans.get("dates") or []
+        if not rows:
+            self.date.addItem(
+                "no pass found - %s" % (ans.get("why") or "try a wider area"),
+                None)
+            return
+        for r in rows:
+            cc = r.get("cloud")
+            self.date.addItem(
+                "%s%s" % (r.get("date"),
+                          "" if cc is None else "  ·  %g%% cloud" % cc),
+                r.get("date"))
 
     def _aoi_geojson(self):
         d = QgsCoordinateTransform(self.canvas.mapSettings().destinationCrs(), WGS84,
@@ -998,6 +1227,23 @@ class DelineatorPanel(QWidget):
                 "regularize": self.regularize.isChecked(),
             }
 
+        # The satellite pass, for the task that reads one. Refused rather
+        # than defaulted: picking a date on the operator's behalf would hand
+        # back a quality map for a day they did not choose, and a cloudy pass
+        # looks like clean water nothing is wrong with.
+        if self._wants_date():
+            chosen_date = self.date.currentData()
+            if not chosen_date:
+                self._reset_run_ui()
+                QMessageBox.information(
+                    self, "No satellite pass chosen",
+                    "%s reads Sentinel-2 for one date. Pick a pass in the "
+                    "\u201cSatellite pass\u201d box - if it is empty, draw the "
+                    "area first and press Check, which is what fills it."
+                    % self.model.currentText())
+                return
+            params["date"] = chosen_date
+
         # Drop the previous run's result layers. Leaving them behind is how a
         # second road run reads as twice as many roads.
         for lyr in self.result_layers:
@@ -1025,7 +1271,7 @@ class DelineatorPanel(QWidget):
             # Which raster to run on. Blank means "let the server choose",
             # which is the finest one covering the area - the behaviour
             # before this control existed.
-            if (hasattr(self, "imagery") and not self._is_raster()
+            if (hasattr(self, "imagery") and not self._is_upload()
                     and self.imagery.count() <= 1):
                 # The server may have gained /area/imagery since this panel
                 # loaded. One cheap GET beats telling the operator to press
@@ -1035,7 +1281,11 @@ class DelineatorPanel(QWidget):
             chosen_img = self.imagery.currentData() if hasattr(self, "imagery") else None
 
             is_qgis = isinstance(chosen_img, tuple) and chosen_img[0] == "qgis"
-            if self._is_raster() and not is_qgis:
+            # _is_upload, not _is_raster. Water detection and water quality
+            # draw class maps but read the server's own COGs, and demanding an
+            # open QGIS layer from them would refuse to run a job the server
+            # is perfectly able to do.
+            if self._is_upload() and not is_qgis:
                 # These models run on an open QGIS raster. Falling through here
                 # would quietly queue a server job against whatever raster the
                 # server thinks is best - the opposite of choosing.
@@ -1081,6 +1331,32 @@ class DelineatorPanel(QWidget):
             if chosen_img:
                 params["imagery_id"] = chosen_img
                 self._log("Imagery: %s" % self.imagery.currentText())
+
+            # The second epoch for a server-side comparison. Checked here
+            # rather than left to the server, which answers "building change
+            # needs two epochs: pass imagery_id_b" - true, and no use to
+            # someone looking at a panel that never asked for one.
+            if self._needs_server_epoch_b():
+                other = self.imagery_b.currentData()
+                if not other or not chosen_img:
+                    self._reset_run_ui()
+                    QMessageBox.information(
+                        self, "Two epochs needed",
+                        "%s compares two dates. Choose the earlier raster in "
+                        "\u201cEarlier date\u201d and the later one in "
+                        "\u201cCompare with\u201d - both from the server's "
+                        "catalogue."
+                        % self.model.currentText())
+                    return
+                if other == chosen_img:
+                    self._reset_run_ui()
+                    QMessageBox.information(
+                        self, "Same image twice",
+                        "Both boxes name the same raster, so there is nothing "
+                        "to compare.")
+                    return
+                params["imagery_id_b"] = other
+                self._log("Compare with: %s" % self.imagery_b.currentText())
 
             self.task = AreaJobTask(url, self.model.currentData(),
                                     self._aoi_geojson(), params)
@@ -1256,14 +1532,29 @@ class DelineatorPanel(QWidget):
         self.settle_timer.stop()
         self._settle(force=True)
         if self._is_raster():
-            # No features by design; the result is the class raster.
+            # The result is the class raster. Some class-map tasks ALSO return
+            # polygons - water detection hands back one per water body - so an
+            # empty vector layer is dropped and a populated one is kept and
+            # counted, rather than every class map being assumed featureless.
             n = self._load_classes()
-            if self.layer is not None and self.layer.featureCount() == 0:
-                QgsProject.instance().removeMapLayer(self.layer.id())
-                self.layer = None
-            self.btn_export.setEnabled(bool(n))
+            feats = 0
+            if self.layer is not None:
+                try:
+                    feats = self.layer.featureCount()
+                except (AttributeError, RuntimeError):
+                    feats = 0
+                if feats == 0:
+                    QgsProject.instance().removeMapLayer(self.layer.id())
+                    self.layer = None
+            self.btn_export.setEnabled(bool(n) or feats > 0)
             noun = "change map" if self._is_two_epoch() else "class map"
-            self.count.setText(noun if n else "no result")
+            if feats:
+                self.count.setText("%d %s · %s"
+                                   % (feats,
+                                      "feature" if feats == 1 else "features",
+                                      noun))
+            else:
+                self.count.setText(noun if n else "no result")
             self._log(("Finished — %s added to the map." % noun) if n
                       else "Finished, but the raster could not be loaded.")
             if hasattr(self, "btn_height"):

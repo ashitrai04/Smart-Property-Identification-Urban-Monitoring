@@ -38,9 +38,16 @@ class DetectInAreaAlgorithm(QgsProcessingAlgorithm):
         # here would put a choice in the box that always fails at run time.
         # The dock panel, which asks the server and can collect the second
         # epoch, is where those belong.
+        #
+        # VECTOR tasks only, for the same reason: this algorithm declares
+        # vector sinks, so a task the server reports as kind="raster" would
+        # hand back an empty layer and call it success. Land cover was
+        # offered here and did exactly that; water detection and water
+        # quality are raster too and are panel-only for the same reason.
+        # test_without_qgis.py asserts this against the live server, so a
+        # raster task added here fails the suite rather than the operator.
         self._tasks = [("hisup", "Building delineation"),
                        ("roadnet", "Road extraction"),
-                       ("landcover", "Land-use classification"),
                        ("openplot", "Open plot detection")]
 
     def name(self):
