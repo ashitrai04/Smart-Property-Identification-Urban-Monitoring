@@ -25,6 +25,7 @@ import argparse
 import json
 import math
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -120,12 +121,110 @@ def _inside(geom, box):
         return True
 
 
+def _one_tile(base, t, args, img, log):
+    """Queue one tile on one server, wait for it, and return its features.
+
+    Returns (status, features). status is "done", "empty" or "error".
+    """
+    payload = {"aoi": _poly(t["outer"]), "task": args.task,
+               "imagery_id": args.imagery}
+    if args.imagery_b:
+        payload["imagery_id_b"] = args.imagery_b
+    for kv in args.param or []:
+        key, _, val = kv.partition("=")
+        try:
+            payload[key] = json.loads(val)
+        except ValueError:
+            payload[key] = val
+
+    try:
+        job = _post(base + "/area", payload)
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode()[:200]
+        except Exception:                                     # noqa: BLE001
+            pass
+        if "does not overlap" in body or "no imagery" in body:
+            return "empty", [], None, body
+        return "error", [], None, body
+    except Exception as e:                                    # noqa: BLE001
+        return "error", [], None, str(e)[:200]
+
+    jid = job["id"]
+    t0 = time.time()
+    status, msg = "queued", ""
+    misses = 0
+    while status in ("queued", "running"):
+        # The deadline is checked FIRST, before anything that can fail.
+        #
+        # This loop used to `continue` on a network error, which skipped the
+        # deadline check sitting after it - so when the server restarted
+        # mid-job and the job id stopped existing, the poll span forever with
+        # nothing written and nothing printed. A run left overnight would
+        # have been sitting on tile one in the morning.
+        if time.time() - t0 > args.timeout:
+            return "error", [], jid, "gave up after %.0f min" % ((time.time() - t0) / 60)
+        time.sleep(args.poll)
+        try:
+            # /area/{id}, not /jobs/{id}. Both exist on the model server, but
+            # the data server proxies only the /area ones - so polling /jobs
+            # works on localhost and 404s through the tunnel, which this read
+            # as "the job vanished" on the very first tile.
+            d = _get(base + "/area/" + jid, timeout=30)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                # The job is gone: the server was restarted under us. Say so
+                # and let the tile be retried, rather than waiting out the
+                # whole timeout for an answer that will never come.
+                return "error", [], jid, "job vanished (server restarted?)"
+            misses += 1
+            if misses > 20:
+                return "error", [], jid, "server unreachable: HTTP %s" % e.code
+            continue
+        except Exception as e:                                # noqa: BLE001
+            misses += 1
+            if misses > 20:
+                return "error", [], jid, "server unreachable: %s" % str(e)[:80]
+            continue
+        misses = 0
+        status, msg = d["status"], str(d.get("message") or "")
+
+    if status != "done":
+        low = msg.lower()
+        if "does not overlap" in low or "empty" in low:
+            return "empty", [], jid, msg[:200]
+        return "error", [], jid, msg[:200]
+
+    try:
+        gj = _get("%s/area/%s/result.geojson" % (base, jid), timeout=180)
+    except Exception as e:                                    # noqa: BLE001
+        return "error", [], jid, "result: %s" % str(e)[:160]
+
+    kept = []
+    for f in gj.get("features") or []:
+        if not _inside(f.get("geometry"), t["inner"]):
+            continue
+        # Where this feature came from, so the attribute table can answer it.
+        # A district layer merged from hundreds of jobs is unauditable
+        # without this, and "which tile drew this" is the first question
+        # asked of anything that looks wrong. src_server is here because with
+        # two cards running at once, "which card" is the second.
+        p = dict(f.get("properties") or {})
+        p.update({"src_tile": t["id"], "src_job": jid,
+                  "src_imagery": img["name"], "src_task": args.task,
+                  "src_server": base, "src_run": time.strftime("%Y-%m-%d")})
+        kept.append({"type": "Feature", "geometry": f["geometry"],
+                     "properties": p})
+    return "done", kept, jid, "%d of %d" % (len(kept), len(gj.get("features") or []))
+
+
 def run(args):
-    base = args.server.rstrip("/")
-    imgs = {i["id"]: i for i in _get(base + "/area/imagery")["imagery"]}
+    servers = [u.rstrip("/") for u in args.server]
+    imgs = {i["id"]: i for i in _get(servers[0] + "/area/imagery")["imagery"]}
     if args.imagery not in imgs:
         sys.exit("no imagery %s on %s (have: %s)"
-                 % (args.imagery, base, ", ".join(imgs)))
+                 % (args.imagery, servers[0], ", ".join(imgs)))
     img = imgs[args.imagery]
     bounds = args.bbox or img.get("bounds")
     if not bounds:
@@ -141,131 +240,105 @@ def run(args):
     if state_path.exists():
         state = json.loads(state_path.read_text(encoding="utf-8"))
     done = state.setdefault("tiles", {})
-
-    print("%s  %s  %s" % (img["name"], args.task, img.get("kind")))
-    print("  bounds %s" % (bounds,))
-    print("  %d tiles of %.2f km, %d already done"
-          % (len(todo), args.tile_km,
-             sum(1 for t in todo if done.get(t["id"], {}).get("status") == "done")))
-    print("  layer %r -> %s" % (layer, args.out))
-    if args.dry_run:
-        return 0
-
-    feats = []
     gj_dir = Path(str(args.out) + ".tiles")
     gj_dir.mkdir(parents=True, exist_ok=True)
 
-    for k, t in enumerate(todo, 1):
-        rec = done.get(t["id"]) or {}
-        cache = gj_dir / ("%s.geojson" % t["id"])
-        if rec.get("status") == "done" and cache.exists():
-            feats.extend(json.loads(cache.read_text(encoding="utf-8")))
-            print("[%d/%d] %s cached (%d)" % (k, len(todo), t["id"], rec.get("kept", 0)))
-            continue
-        if rec.get("status") == "empty":
-            print("[%d/%d] %s no imagery" % (k, len(todo), t["id"]))
-            continue
-
-        payload = {"aoi": _poly(t["outer"]), "task": args.task,
-                   "imagery_id": args.imagery}
-        if args.imagery_b:
-            payload["imagery_id_b"] = args.imagery_b
-        for kv in args.param or []:
-            key, _, val = kv.partition("=")
-            try:
-                payload[key] = json.loads(val)
-            except ValueError:
-                payload[key] = val
-
+    # Which cards those servers are on, so the log says something useful
+    # rather than just a port number.
+    where = []
+    for u in servers:
+        dev = "?"
         try:
-            job = _post(base + "/area", payload)
-        except urllib.error.HTTPError as e:
-            body = ""
-            try:
-                body = e.read().decode()[:200]
-            except Exception:                                 # noqa: BLE001
-                pass
-            if "does not overlap" in body or "no imagery" in body:
-                done[t["id"]] = {"status": "empty"}
-                state_path.write_text(json.dumps(state), encoding="utf-8")
-                print("[%d/%d] %s no imagery" % (k, len(todo), t["id"]))
-                continue
-            print("[%d/%d] %s REFUSED %s %s" % (k, len(todo), t["id"], e.code, body))
-            done[t["id"]] = {"status": "error", "why": body}
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            continue
+            dev = ((_get(u + "/api/health", timeout=15).get("gpu") or {})
+                   .get("device") or "?")
+        except Exception:                                     # noqa: BLE001
+            pass
+        where.append("%s on %s" % (u, dev))
 
-        jid = job["id"]
-        t0 = time.time()
-        status, msg = "queued", ""
-        while status in ("queued", "running"):
-            time.sleep(args.poll)
-            try:
-                d = _get(base + "/jobs/" + jid, timeout=30)
-            except Exception as e:                            # noqa: BLE001
-                print("    (%s)" % e)
-                continue
-            status, msg = d["status"], str(d.get("message") or "")
-            if time.time() - t0 > args.timeout:
-                print("    timed out after %.0f min; moving on"
-                      % ((time.time() - t0) / 60))
-                break
+    pending = [t for t in todo
+               if done.get(t["id"], {}).get("status") not in ("done", "empty")]
+    print("%s  %s  %s" % (img["name"], args.task, img.get("kind")))
+    print("  bounds %s" % (bounds,))
+    print("  %d tiles of %.2f km; %d to do, %d already finished"
+          % (len(todo), args.tile_km, len(pending), len(todo) - len(pending)))
+    print("  layer %r -> %s" % (layer, args.out))
+    for w in where:
+        print("  server %s" % w)
+    if args.dry_run:
+        return 0
 
-        if status != "done":
-            low = msg.lower()
-            if "does not overlap" in low or "empty" in low:
-                done[t["id"]] = {"status": "empty"}
-            else:
-                done[t["id"]] = {"status": "error", "why": msg[:200], "job": jid}
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            print("[%d/%d] %s %s %s" % (k, len(todo), t["id"], status, msg[:70]))
-            continue
+    lock = threading.Lock()
+    counter = {"n": 0, "feats": 0}
 
-        try:
-            gj = _get("%s/area/%s/result.geojson" % (base, jid), timeout=180)
-        except Exception as e:                                # noqa: BLE001
-            done[t["id"]] = {"status": "error", "why": "result: %s" % e, "job": jid}
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            print("[%d/%d] %s result unreadable: %s" % (k, len(todo), t["id"], e))
-            continue
-
-        got = gj.get("features") or []
-        kept = []
-        for f in got:
-            if not _inside(f.get("geometry"), t["inner"]):
-                continue
-            # Where this feature came from, so the attribute table can answer
-            # it. A district layer merged from 240 jobs is unauditable without
-            # this, and "which tile drew this" is the first question asked of
-            # anything that looks wrong.
-            p = dict(f.get("properties") or {})
-            p.update({"src_tile": t["id"], "src_job": jid,
-                      "src_imagery": img["name"], "src_task": args.task,
-                      "src_run": time.strftime("%Y-%m-%d")})
-            kept.append({"type": "Feature", "geometry": f["geometry"],
-                         "properties": p})
-        cache.write_text(json.dumps(kept), encoding="utf-8")
-        feats.extend(kept)
-        done[t["id"]] = {"status": "done", "job": jid,
-                         "got": len(got), "kept": len(kept),
-                         "secs": round(time.time() - t0, 1)}
+    def _save():
         state_path.write_text(json.dumps(state), encoding="utf-8")
-        print("[%d/%d] %s %d kept of %d  %.0fs  (running total %d)"
-              % (k, len(todo), t["id"], len(kept), len(got),
-                 time.time() - t0, len(feats)))
 
-        if args.write_every and k % args.write_every == 0:
-            _write(feats, args.out, layer)
+    def worker(base):
+        while True:
+            with lock:
+                if not pending:
+                    return
+                t = pending.pop(0)
+            status, kept, jid, note = _one_tile(base, t, args, img, None)
+            cache = gj_dir / ("%s.geojson" % t["id"])
+            if status == "done":
+                cache.write_text(json.dumps(kept), encoding="utf-8")
+            with lock:
+                counter["n"] += 1
+                if status == "done":
+                    counter["feats"] += len(kept)
+                    done[t["id"]] = {"status": "done", "job": jid,
+                                     "kept": len(kept), "server": base}
+                elif status == "empty":
+                    done[t["id"]] = {"status": "empty"}
+                else:
+                    done[t["id"]] = {"status": "error", "why": note, "job": jid}
+                _save()
+                print("[%d/%d] %-8s %-7s %-24s %s"
+                      % (counter["n"], len(todo), t["id"], status,
+                         (note or "")[:24], base.rsplit(":", 1)[-1]),
+                      flush=True)
+                if args.write_every and counter["n"] % args.write_every == 0:
+                    _assemble(gj_dir, args.out, layer)
 
-    _write(feats, args.out, layer)
+    # One thread per server, one tile in flight each. The model server runs
+    # its jobs one at a time, so a second tile sent to the same server only
+    # queues behind the first - the parallelism has to come from more
+    # servers, which is why this takes a list of them.
+    threads = [threading.Thread(target=worker, args=(b,), daemon=True)
+               for b in servers]
+    t0 = time.time()
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+
+    n = _assemble(gj_dir, args.out, layer)
     ok = sum(1 for v in done.values() if v["status"] == "done")
     err = [k for k, v in done.items() if v["status"] == "error"]
-    print("\n%d features from %d tiles -> %s (layer %s)"
-          % (len(feats), ok, args.out, layer))
+    print("\n%d features from %d tiles in %.1f h -> %s (layer %s)"
+          % (n, ok, (time.time() - t0) / 3600, args.out, layer))
     if err:
         print("%d tiles failed: %s" % (len(err), ", ".join(err[:12])))
         print("re-run the same command to retry only those")
     return 1 if err else 0
+
+
+def _assemble(gj_dir, out, layer):
+    """Build the output from every cached tile on disk.
+
+    Read back rather than accumulated in memory: with several workers writing
+    at once, the file on disk is the only version both of them agree on, and
+    it is also what makes the run resumable after a crash.
+    """
+    feats = []
+    for p in sorted(Path(gj_dir).glob("*.geojson")):
+        try:
+            feats.extend(json.loads(p.read_text(encoding="utf-8")))
+        except Exception:                                     # noqa: BLE001
+            continue
+    _write(feats, out, layer)
+    return len(feats)
 
 
 def _write(feats, out, layer):
@@ -282,7 +355,11 @@ def _write(feats, out, layer):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--server", default="http://127.0.0.1:8800")
+    ap.add_argument("--server", action="append", default=None,
+                    help="model server URL; repeat it once per GPU. One tile "
+                         "is in flight per server, because each server runs "
+                         "its jobs one at a time - so two cards means two "
+                         "servers, not two tiles sent to one.")
     ap.add_argument("--imagery", required=True)
     ap.add_argument("--imagery-b", default=None,
                     help="second epoch, for a change task")
@@ -305,6 +382,8 @@ def main():
     ap.add_argument("--state", default=None)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    if not a.server:
+        a.server = ["http://127.0.0.1:8800"]
     if a.bbox:
         a.bbox = [float(x) for x in a.bbox.split(",")]
     sys.exit(run(a))
