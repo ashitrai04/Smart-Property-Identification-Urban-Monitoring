@@ -425,6 +425,55 @@ export const SOP_ATTRIBUTES = [
         absent: () => "this run reported a state, not a change",
     },
     {
+        /*
+         * How many floors, and from what to what.
+         *
+         * "Vertical growth" is a verdict about method and says nothing an
+         * operator can act on. A notice is written about a building that
+         * went from two floors to four, not about one that is in the
+         * growth bucket. The server reports the signed count, the two
+         * endpoints and a phrase; all three are shown, because the phrase
+         * alone invites "taller by how much" and the count alone invites
+         * "taller than what".
+         */
+        id: "floor_change",
+        label: "Floor Change",
+        method: "AI/derived from both records",
+        read: (p) => {
+            const lab = p.change_label;
+            const d = num(p.floor_delta);
+            const a = num(p.floors_a);
+            const b = num(p.floors_b_est);
+            if (!has(lab) && d === null) return null;
+            const head = has(lab) ? String(lab)
+                : (d === 0 ? "no floor change"
+                   : `${d > 0 ? "+" : ""}${d} floor${Math.abs(d) === 1 ? "" : "s"}`);
+            if (a !== null && b !== null) return `${head}  (${a} \u2192 ${b})`;
+            return head;
+        },
+        absent: () => "no floor count on both records, so no change to state",
+    },
+    {
+        id: "height_change",
+        label: "Height Change",
+        method: "AI/measured surfaces",
+        read: (p) => {
+            const d = num(p.height_delta_m);
+            if (d === null) return null;
+            const a = num(p.height_a_m);
+            const b = num(p.height_b_m);
+            const head = `${d > 0 ? "+" : ""}${d.toFixed(2)} m`;
+            if (a !== null && b !== null) {
+                return `${head}  (${a.toFixed(2)} \u2192 ${b.toFixed(2)} m)`;
+            }
+            return head;
+        },
+        // A floor COUNT has no metres to difference. Saying so is better
+        // than an empty row that reads as a missing measurement.
+        absent: () => "one side is a counted floor total, not a measured "
+            + "surface, so there are no metres to difference",
+    },
+    {
         id: "confidence",
         label: "Confidence Score",
         method: "AI model",
