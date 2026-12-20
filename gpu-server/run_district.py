@@ -35,6 +35,13 @@ from pathlib import Path
 # a free choice. local-server/server.py matches the name against LAYER_RULES;
 # a name it cannot place is reported as "cannot tell which layer this is" and
 # the result never appears on the map.
+# Land use writes ONE LAYER PER CLASS, not one layer, so it has no single
+# entry here - the runner keeps whatever the server named each feature and
+# the data server files each by its own rule. Listing it would merge eight
+# classes under one name and lose the distinction the product exists for.
+LANDCOVER_CLASSES = ("building", "road", "water", "tree",
+                     "agriculture", "bareland", "rangeland", "developed")
+
 LAYER_FOR = {
     "hisup": "buildings",
     "roadnet": "roads",
@@ -369,14 +376,36 @@ def _save_state(path, state):
 
 
 def _write(feats, out, layer):
+    """Write the merged features, split by the layer the server gave them.
+
+    A single-layer task (buildings, roads) puts everything under `layer`.
+    Land use returns eight classes and each has to keep its own name, or
+    the data server files the lot as one thing and a land-use return stops
+    being a land-use return.
+    """
     if not feats:
         print("  nothing to write yet")
         return
     import geopandas as gpd
-    gdf = gpd.GeoDataFrame.from_features(feats, crs=4326)
     Path(out).parent.mkdir(parents=True, exist_ok=True)
-    gdf.to_file(out, layer=layer, driver="GPKG")
-    print("  wrote %d features to %s:%s" % (len(gdf), out, layer))
+
+    groups = {}
+    for f in feats:
+        name = str((f.get("properties") or {}).get("layer") or "").strip()
+        groups.setdefault(name or layer, []).append(f)
+
+    # One layer: keep the caller's name, which is what the serving rules
+    # were chosen for. Several: trust the server's own names.
+    if len(groups) == 1:
+        groups = {layer: next(iter(groups.values()))}
+
+    first = True
+    for name, rows in sorted(groups.items()):
+        gdf = gpd.GeoDataFrame.from_features(rows, crs=4326)
+        gdf.to_file(out, layer=name, driver="GPKG",
+                    mode="w" if first else "a")
+        first = False
+        print("  wrote %d features to %s:%s" % (len(gdf), out, name))
 
 
 def main():

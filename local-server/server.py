@@ -104,6 +104,20 @@ LAYER_RULES = [
     ("widened_roads",     r"(widened|widen|wider)[_\- ]*road|road[_\- ]*(widened|widen|wider)"),
     ("water_gained",      r"water[_\- ]*(gain|gained|increase)"),
     ("water_lost",        r"water[_\- ]*(lost|loss|decrease)"),
+    # The land-cover classes that are not already a layer kind here.
+    #
+    # Land use writes one layer per class, and only building, road and water
+    # had anywhere to go - tree, agriculture, bareland, rangeland and
+    # developed all fell through to "cannot tell which layer this is" and
+    # never appeared under any image. Placed ABOVE the generic rules so
+    # "developed" is not read as a building and "rangeland" not as an open
+    # area; both are land-cover classes in their own right, with their own
+    # meaning in a land-use return.
+    ("trees",             r"^tree|tree[_\- ]*cover|canopy|vegetation"),
+    ("agriculture",       r"agricultur|cropland|farmland"),
+    ("bareland",          r"bareland|bare[_\- ]*land|bare[_\- ]*soil"),
+    ("rangeland",         r"rangeland|range[_\- ]*land|grassland|scrub"),
+    ("developed",         r"^developed|built[_\- ]*up|builtup|impervious"),
     ("buildings",         r"build|bldg|footprint|structure"),
     ("roads",             r"road|street|centre?line|carriageway|lane"),
     ("waterbodies",       r"water|lake|tank|pond|canal|river"),
