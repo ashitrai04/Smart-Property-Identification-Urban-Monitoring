@@ -99,7 +99,8 @@ LAYER_RULES = [
     # Without these two, "removed_roads" fell through to the plain `roads`
     # rule - every road that is GONE drawn on the map as a road that is
     # there, which is worse than not publishing it.
-    ("removed_roads",     r"(removed|lost|gone|closed)[_\- ]*road|road[_\- ]*(removed|lost|gone)"),
+    ("demolished_roads",  r"(removed|lost|gone|closed|demolish\w*)[_\- ]*road|road[_\- ]*(removed|lost|gone|demolish\w*)"),
+    ("extended_roads",    r"(extend\w*|lengthen\w*)[_\- ]*road|road[_\- ]*(extend\w*|lengthen\w*)"),
     ("widened_roads",     r"(widened|widen|wider)[_\- ]*road|road[_\- ]*(widened|widen|wider)"),
     ("water_gained",      r"water[_\- ]*(gain|gained|increase)"),
     ("water_lost",        r"water[_\- ]*(lost|loss|decrease)"),
@@ -109,7 +110,7 @@ LAYER_RULES = [
     ("openareas",         r"open|vacant|plot|barren|empty"),
 ]
 CHANGE_LAYERS = {"new_buildings", "removed_buildings", "new_roads",
-                 "removed_roads", "widened_roads",
+                 "demolished_roads", "extended_roads", "widened_roads",
                  "water_gained", "water_lost"}
 # Task each layer is published under, so the webapp's task filters match.
 TASK_FOR = {"road_damage": "pothole", "pothole_depth": "pothole",
@@ -713,6 +714,14 @@ async def _proxy_prefixed(request: Request, rest: str = ""):
 @app.api_route("/results/{jid}/classes/{z}/{x}/{y}.png", methods=["GET", "OPTIONS"])
 @app.api_route("/results/{jid}/classes.tif", methods=["GET", "OPTIONS"])
 @app.api_route("/results/{jid}/legend", methods=["GET", "OPTIONS"])
+# The department-format exports. Only the model server can build these - they
+# are assembled from the job's own result GeoPackage against datamodel.py -
+# and they were reachable on it directly while 404ing through this proxy,
+# which is the address the webapp actually uses. Every Shapefile and
+# GeoPackage download from a model result therefore failed with "not found".
+@app.api_route("/results/{jid}/datamodel.gpkg", methods=["GET", "OPTIONS"])
+@app.api_route("/results/{jid}/datamodel.zip", methods=["GET", "OPTIONS"])
+@app.api_route("/results/{jid}/datamodel/report", methods=["GET", "OPTIONS"])
 async def _proxy_results(request: Request, jid: str = "", z: str = "", x: str = "", y: str = ""):
     return await _proxy(request, request.url.path)
 
@@ -914,13 +923,24 @@ def _orient(geoms):
          for g in geoms], dtype=object)
 
 
-@app.get("/results/{jid}/download")
-def result_download(jid: str):
+@app.api_route("/results/{jid}/download", methods=["GET", "OPTIONS"])
+async def result_download(request: Request, jid: str):
+    """This server's own GeoPackage for a folder layer, or the model's.
+
+    Two different things share this path. A synthetic job - a vector file
+    sitting in the data folder - is answered from here. A MODEL job is not
+    ours at all: its GeoPackage lives on the model server, and answering 404
+    because the id is missing from our catalogue is what made every
+    "Download GeoPackage" on a model result fail.
+
+    Ours first, because it costs a dictionary lookup; the proxy only runs
+    when the id is not a folder layer.
+    """
     job = next((j for j in refresh()["jobs"] if j["id"] == jid), None)
-    if not job or not job["_sources"]:
-        raise HTTPException(404, "no results")
-    p = next(iter(job["_sources"].values()))["path"]
-    return FileResponse(p, filename=Path(p).name)
+    if job and job.get("_sources"):
+        p = next(iter(job["_sources"].values()))["path"]
+        return FileResponse(p, filename=Path(p).name)
+    return await _proxy(request, request.url.path)
 
 
 # ── seeding a new serving node ───────────────────────────────────

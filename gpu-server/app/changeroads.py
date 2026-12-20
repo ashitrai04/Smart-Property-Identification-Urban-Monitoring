@@ -129,6 +129,55 @@ def _present(seg, surface, cover=COVER, corridor_m=CORRIDOR_M):
     return float(inter.area / corr.area)
 
 
+def _surface(seg, width_m, epoch_surface, fallback_w=5.0):
+    """The carriageway AREA for a finding, not just its centreline.
+
+    A line says a road changed; it does not say how much road. An operator
+    asking "how much new carriageway" wants square metres, and a map drawing
+    a hairline over a 12 m highway and over a 3 m lane the same way is
+    hiding the thing that matters.
+
+    Taken from the epoch's OWN surface where possible - the segment's
+    corridor intersected with what the model actually drew - so the area is
+    the detected carriageway rather than an idealised rectangle. The buffer
+    is only a fallback for where the surface is missing.
+    """
+    w = float(width_m) if width_m else float(fallback_w)
+    corr = seg.buffer(max(w, 1.0) / 2.0 + 1.0, cap_style=2)
+    if epoch_surface is not None and not epoch_surface.is_empty:
+        try:
+            got = corr.intersection(epoch_surface)
+        except Exception:                                     # noqa: BLE001
+            got = corr.buffer(0).intersection(epoch_surface.buffer(0))
+        if not got.is_empty and got.area > 0:
+            return got
+    return seg.buffer(max(w, 1.0) / 2.0, cap_style=2)
+
+
+def _touches_network(seg, lines, tol_m=CORRIDOR_M * 2):
+    """Does this segment continue an existing road, or stand alone?
+
+    An extension and a new road are different findings. A colony road
+    pushed 80 m further into a field is the same road getting longer; a
+    road laid across open ground where none ran is new. Reporting both as
+    "new" loses the distinction a planner is actually asking about.
+
+    Decided on the ENDS, not the middle: a new road crossing an old one
+    touches it, but is not a continuation of it.
+    """
+    if not lines:
+        return False
+    try:
+        a = seg.interpolate(0.0)
+        b = seg.interpolate(seg.length)
+    except Exception:                                         # noqa: BLE001
+        return False
+    for g in lines:
+        if g.distance(a) <= tol_m or g.distance(b) <= tol_m:
+            return True
+    return False
+
+
 def _runs(flagged):
     """Total length of the flagged segments, in metres."""
     return float(sum(g.length for g in flagged))
@@ -246,16 +295,35 @@ def detect(cl_a, cl_b, surf_a, surf_b, *, props_a=None, props_b=None,
                                    cover_t1=round(c, 3)))
     wide_g, wide_p = _drop_specks(wide_g, wide_p, min_run_m)
 
+    # Every finding carries its carriageway AREA as well as its line, and a
+    # new piece is split by whether it continues a road that was already
+    # there. Both were asked for, and both change what the result means:
+    # "1.2 km of new centreline" and "1.2 km extending roads that existed,
+    # 8,400 m2 of carriageway" are different statements about the same
+    # ground.
     recs = []
     for g, p in zip(new_g, new_p):
-        recs.append(dict(p, geometry=g, change="new",
-                         length_m=round(g.length, 2)))
+        w = p.get("width_m")
+        surf = _surface(g, w, sb)
+        verdict = "extended" if _touches_network(g, a_lines) else "new"
+        recs.append(dict(p, geometry=g, surface=surf, change=verdict,
+                         length_m=round(g.length, 2),
+                         width_m=round(float(w), 2) if w else None,
+                         area_m2=round(surf.area, 1)))
     for g, p in zip(gone_g, gone_p):
-        recs.append(dict(p, geometry=g, change="removed",
-                         length_m=round(g.length, 2)))
+        w = p.get("width_m")
+        surf = _surface(g, w, sa)
+        recs.append(dict(p, geometry=g, surface=surf, change="demolished",
+                         length_m=round(g.length, 2),
+                         width_m=round(float(w), 2) if w else None,
+                         area_m2=round(surf.area, 1)))
     for g, p in zip(wide_g, wide_p):
-        recs.append(dict(p, geometry=g, change="widened",
-                         length_m=round(g.length, 2)))
+        w = p.get("width_m")
+        surf = _surface(g, w, sb)
+        recs.append(dict(p, geometry=g, surface=surf, change="widened",
+                         length_m=round(g.length, 2),
+                         width_m=round(float(w), 2) if w else None,
+                         area_m2=round(surf.area, 1)))
 
     stats = {
         "segment_m": seg_m,
@@ -264,9 +332,23 @@ def detect(cl_a, cl_b, surf_a, surf_b, *, props_a=None, props_b=None,
                "km": round(sum(g.length for g in a_lines) / 1000, 3)},
         "t2": {"centrelines": len(b_lines), "segments": len(seg_b),
                "km": round(sum(g.length for g in b_lines) / 1000, 3)},
-        "new_km": round(_runs(new_g) / 1000, 3),
-        "removed_km": round(_runs(gone_g) / 1000, 3),
+        "new_km": round(sum(r["length_m"] for r in recs
+                            if r["change"] == "new") / 1000, 3),
+        "extended_km": round(sum(r["length_m"] for r in recs
+                                 if r["change"] == "extended") / 1000, 3),
+        "demolished_km": round(_runs(gone_g) / 1000, 3),
         "widened_km": round(_runs(wide_g) / 1000, 3),
+        # Carriageway area, which is what a length alone cannot say: 300 m
+        # of a 12 m highway and 300 m of a 3 m lane are the same number of
+        # metres and four times the difference on the ground.
+        "new_m2": round(sum(r["area_m2"] for r in recs
+                            if r["change"] == "new"), 1),
+        "extended_m2": round(sum(r["area_m2"] for r in recs
+                                 if r["change"] == "extended"), 1),
+        "demolished_m2": round(sum(r["area_m2"] for r in recs
+                                   if r["change"] == "demolished"), 1),
+        "widened_m2": round(sum(r["area_m2"] for r in recs
+                                if r["change"] == "widened"), 1),
         "shift_m": [round(dx, 3), round(dy, 3)],
         "shift_source": src_shift,
         "width_compared": bool(same_platform and widen_m > 0),
@@ -286,12 +368,14 @@ def detect(cl_a, cl_b, surf_a, surf_b, *, props_a=None, props_b=None,
 # because it is a change to a road that is still there and reading it as
 # either of the other two would be wrong.
 COLOURS = {
-    "new_roads":     ("#16a34a", "New road",
-                      "Carriageway on the later date with none on the earlier"),
-    "removed_roads": ("#dc2626", "Road no longer there",
-                      "Carriageway on the earlier date with none on the later"),
-    "widened_roads": ("#f59e0b", "Widened",
-                      "The same road, measurably wider than it was"),
+    "new_roads":        ("#16a34a", "New road",
+                         "Carriageway where none ran on the earlier date"),
+    "extended_roads":   ("#0ea5e9", "Extended",
+                         "An existing road carried further than it went before"),
+    "demolished_roads": ("#dc2626", "Demolished",
+                         "Carriageway on the earlier date, gone on the later"),
+    "widened_roads":    ("#f59e0b", "Widened",
+                         "The same road, measurably wider than it was"),
 }
 
 
@@ -306,8 +390,13 @@ def legend(stats=None):
     st = stats or {}
     feats = (st.get("features") or {})
     km = {"new_roads": st.get("new_km"),
-          "removed_roads": st.get("removed_km"),
+          "extended_roads": st.get("extended_km"),
+          "demolished_roads": st.get("demolished_km"),
           "widened_roads": st.get("widened_km")}
+    m2 = {"new_roads": st.get("new_m2"),
+          "extended_roads": st.get("extended_m2"),
+          "demolished_roads": st.get("demolished_m2"),
+          "widened_roads": st.get("widened_m2")}
     rows = []
     for key, (hexc, label, note) in COLOURS.items():
         n = feats.get(key)
@@ -315,7 +404,8 @@ def legend(stats=None):
             continue
         rows.append({"id": key, "label": label, "color": hexc,
                      "note": note, "features": int(n),
-                     "length_km": km.get(key)})
+                     "length_km": km.get(key),
+                     "area_m2": m2.get(key)})
     if st.get("width_compared") is False and st.get("width_note"):
         rows.append({"id": "width_not_compared", "label": "Width not compared",
                      "color": "#9ca3af", "note": st["width_note"],

@@ -2517,26 +2517,40 @@ def _run_roadchange(job, img, out_dir):
     # One layer per verdict, named so the data server files them under the
     # right heading when the GeoPackage is published to the layer folder.
     sink = _Sink(out_dir / "results.gpkg", crs_b)
-    LAYER = {"new": "new_roads", "removed": "removed_roads",
-             "widened": "widened_roads"}
+    # Two layers per verdict: the carriageway AREA and the centreline.
+    #
+    # The surface is written first and under the plain name, because that is
+    # what the map draws and what answers "how much road" - a hairline over a
+    # 12 m highway and over a 3 m lane look identical, and the difference is
+    # the whole question. The centreline keeps the measured width as an
+    # attribute so the two never disagree.
+    LAYER = {"new": "new_roads", "extended": "extended_roads",
+             "demolished": "demolished_roads", "widened": "widened_roads"}
+    REMARK = {
+        "new": "carriageway where none ran on the earlier date",
+        "extended": "an existing road carried further than it went before",
+        "demolished": "carriageway on the earlier date, gone on the later",
+        "widened": "the same road, measurably wider",
+    }
     counts = {}
     for verdict, layer in LAYER.items():
         rows = [r for r in recs if r["change"] == verdict]
         if not rows:
             continue
-        geoms = [r["geometry"] for r in rows]
         props = []
         for r in rows:
-            d = {k: v for k, v in r.items() if k != "geometry"}
-            d.setdefault("REMARKS", {
-                "new": "road present on the later date only",
-                "removed": "road present on the earlier date only",
-                "widened": "same road, measurably wider",
-            }[verdict])
+            d = {k: v for k, v in r.items()
+                 if k not in ("geometry", "surface")}
+            d.setdefault("REMARKS", REMARK[verdict])
+            d["change_type"] = verdict
             d["epoch_t1"] = str(ya or t1["name"])
             d["epoch_t2"] = str(yb or t2["name"])
             props.append(d)
-        sink.add(layer, geoms, props)
+        surfaces = [r["surface"] for r in rows]
+        if any(not g.is_empty for g in surfaces):
+            sink.add(layer, surfaces, [dict(d) for d in props])
+        sink.add(layer + "_centrelines", [r["geometry"] for r in rows],
+                 [dict(d) for d in props])
         counts[verdict] = len(rows)
 
     _progress(job["id"], 1.0)
@@ -2545,6 +2559,9 @@ def _run_roadchange(job, img, out_dir):
         "model": "roadchange",
         "gsd": px_m,
         "features": {LAYER[k]: v for k, v in counts.items()},
+        "area_m2": {LAYER[k]: round(sum(r["area_m2"] for r in recs
+                                        if r["change"] == k), 1)
+                    for k in counts},
         "epochs": {"t1": {"name": t1["name"], "year": ya, "kind": t1.get("kind")},
                    "t2": {"name": t2["name"], "year": yb, "kind": t2.get("kind")}},
         "order": order,
@@ -4735,6 +4752,56 @@ def _run_floorchange(job, img, out_dir):
         else None
         for e, f, v in zip(gdf["floors_b_est"], gdf["floors_a"], gdf["verdict"])]
 
+    # How much, in metres and in storeys, said in words on every feature.
+    #
+    # "Vertical growth" is a verdict about method; it does not tell an
+    # operator whether a building gained one floor or three, and that is the
+    # thing a notice is written about. The verdict stays - it carries the
+    # confidence and the noise bar - and the magnitude is reported beside it
+    # rather than instead of it.
+    def _height_delta(a_m, b_m):
+        try:
+            a_m, b_m = float(a_m), float(b_m)
+        except (TypeError, ValueError):
+            return None
+        if a_m != a_m or b_m != b_m:
+            return None
+        return round(b_m - a_m, 2)
+
+    gdf["height_delta_m"] = [_height_delta(a_m, b_m) for a_m, b_m
+                             in zip(gdf["height_a_m"], gdf["height_b_m"])]
+
+    def _label(d, verdict):
+        if verdict == "unassessed" or d is None or d != d:
+            return "not assessed"
+        d = int(d)
+        if d == 0:
+            return "no floor change"
+        return "%+d floor%s" % (d, "" if abs(d) == 1 else "s")
+
+    gdf["change_label"] = [_label(d, v) for d, v
+                           in zip(gdf["floor_delta"], gdf["verdict"])]
+    # A coarse band, so the map can colour by size of change rather than by
+    # verdict alone. Everything past two floors shares a band: the surfaces
+    # resolve a storey, not a storey and a half, so +4 against +5 is a
+    # distinction the measurement cannot actually support.
+    def _band(d, verdict):
+        if verdict == "unassessed" or d is None or d != d:
+            return "unassessed"
+        d = int(d)
+        if d >= 2:
+            return "up_2plus"
+        if d == 1:
+            return "up_1"
+        if d <= -2:
+            return "down_2plus"
+        if d == -1:
+            return "down_1"
+        return "same"
+
+    gdf["change_band"] = [_band(d, v) for d, v
+                          in zip(gdf["floor_delta"], gdf["verdict"])]
+
     gdf = FC.enrich_context(gdf, industrial, municipal)
     _progress(job["id"], 0.80)
 
@@ -4791,6 +4858,12 @@ def _run_floorchange(job, img, out_dir):
                 "floors_a": _i(getattr(r, "floors_a", None)),
                 "floors_b_est": _i(getattr(r, "floors_b_est", None)),
                 "floor_delta": _i(r.floor_delta),
+                # The marking asked for: how many storeys, which way, how
+                # many metres that was measured from, and a phrase that can
+                # go straight onto a map label or into a notice.
+                "change_label": getattr(r, "change_label", None),
+                "change_band": getattr(r, "change_band", None),
+                "height_delta_m": _f(getattr(r, "height_delta_m", None)),
                 "height_a_m": _f(getattr(r, "height_a_m", None)),
                 "height_b_m": _f(getattr(r, "height_b_m", None)),
                 # Kept under the old names too while the default pair is the
@@ -4876,6 +4949,21 @@ def _run_floorchange(job, img, out_dir):
         "assessed": int(len(assessed)),
         "features": totals,
         "classes": classes,
+        # How many buildings changed by how much, which is the question a
+        # verdict breakdown cannot answer. Ordered as a reader would say it:
+        # biggest gain down to biggest loss.
+        "by_floor_change": {
+            k: int((gdf["change_band"] == k).sum())
+            for k in ("up_2plus", "up_1", "same", "down_1", "down_2plus",
+                      "unassessed")
+            if int((gdf["change_band"] == k).sum())
+        },
+        "floor_change_note": (
+            "up_1 is one storey taller, up_2plus two or more. The surfaces "
+            "resolve a storey and not a half, so larger gains share a band "
+            "rather than being reported to a precision the measurement does "
+            "not have. Every feature also carries floor_delta as a signed "
+            "number, height_delta_m in metres, and change_label as text."),
         "by_ward": dict(sorted(by_ward.items(), key=lambda kv: -kv[1]["pct"])),
         "by_land_use": by_use,
         "in_industrial_zone": int(gdf["in_industrial_zone"].sum()),
