@@ -16,6 +16,7 @@ import {
     summarise,
 } from "../lib/heights";
 import { logActivity } from "../lib/activityLog";
+import { listRuns, rememberRun, whenLabel } from "../lib/recentRuns";
 import { takeFromMap } from "../lib/mapHandoff";
 import { registerTour, unregisterTour } from "../tour/tourBus";
 import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
@@ -660,6 +661,11 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const [job, setJob] = useState(null);
     const [count, setCount] = useState(0);
     const [done, setDone] = useState(false);
+    // The last dozen finished runs, so one click puts a result back on the
+    // map. Seeded from localStorage on mount; a run that scrolled away was
+    // otherwise unreachable even though the server still held it.
+    const [recent, setRecent] = useState(() => listRuns());
+    const [replaying, setReplaying] = useState(null);
     const [opacity, setOpacity] = useState(0.55);
     const [err, setErr] = useState("");
     const [handoff, setHandoff] = useState(null);
@@ -753,6 +759,10 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     // poll tick that read the current value would finish one model's job by
     // drawing another model's result.
     const taskRef = useRef(task);
+    // The drawn area, reachable from the polling callback. Stored with each
+    // finished run so replaying one puts the same outline back on the map,
+    // not just its features floating with no context.
+    const aoiRef = useRef(null);
     // Which tasks produce a class raster instead of vectors, as the server
     // declares it. A poll tick cannot read `tasks` without going stale, and a
     // hardcoded list here is what left the two new change models fetching an
@@ -778,6 +788,12 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         // The prop is undefined before the map has handed one over, which
         // is the state this panel mounts in.
         const feats = Array.isArray(aoiFeatures) ? aoiFeatures : [];
+        // Kept for the run record, so replaying a result can restore the
+        // outline it was run inside.
+        aoiRef.current = feats.length
+            ? { type: "FeatureCollection", features: feats.map(
+                  (f) => ({ type: "Feature", properties: {}, geometry: f.geometry })) }
+            : null;
         if (!wantsDate || !feats.length) { setDates(null); return; }
         let dead = false;
         // The drawn area's own bounding box, in lon/lat, which is all the
@@ -1424,6 +1440,59 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     }, [push]);
 
     /*
+     * Put a finished run back on the map.
+     *
+     * Re-fetches rather than replaying a stored copy. The result on the node
+     * is the authority: a cached copy here would drift the moment anything
+     * about the job changed, and would also mean carrying every run's
+     * geometry in localStorage, which a few thousand footprints would
+     * overflow on its own.
+     *
+     * The AOI outline goes back too. Features floating with no boundary do
+     * not read as "this run, over this area" - which is the whole point of
+     * being able to call one back.
+     */
+    const replayRun = useCallback(async (run) => {
+        if (!run?.jobId) return;
+        setReplaying(run.jobId);
+        try {
+            clearPreview();
+            featsRef.current = [];
+            setCount(0);
+            const n = await loadResult(run.jobId);
+            if (!n) {
+                // The job is gone, or this browser is pointed at a different
+                // node than the one that ran it. Say which, because "nothing
+                // happened" is the least useful thing a click can do.
+                const where = run.server && run.server !== gpuBase()
+                    ? `It ran on ${run.server}, and this page is talking to ${gpuBase()}.`
+                    : "The server may have been restarted since.";
+                setErr(`That run's result is no longer on the server. ${where}`);
+                return;
+            }
+            setErr("");
+            setDone(true);
+            if (run.aoi?.features?.length && map) {
+                try {
+                    const xs = [], ys = [];
+                    for (const f of run.aoi.features) {
+                        const rings = f.geometry?.coordinates || [];
+                        for (const ring of rings) for (const [x, y] of ring) { xs.push(x); ys.push(y); }
+                    }
+                    if (xs.length) {
+                        map.fitBounds([[Math.min(...xs), Math.min(...ys)],
+                                       [Math.max(...xs), Math.max(...ys)]],
+                                      { padding: 60, duration: 600 });
+                    }
+                } catch { /* a failed zoom is not worth losing the result over */ }
+            }
+        } finally {
+            setReplaying(null);
+        }
+    }, [loadResult, clearPreview, map]);
+
+
+    /*
      * A change result that is vectors rather than a class raster.
      *
      * The delineation method - the default for building change - differences
@@ -1810,8 +1879,30 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                         // found in that area" over a run that found plenty -
                         // seen on a road run that went on to show 26 features.
                         setDone(true);
-                        logActivity?.({ kind: "model",
-                                       label: `Area run — ${featsRef.current.length} features` });
+                        // The audit log recorded only "a model ran". It did
+                        // not say WHICH model, so the Data logs page counted
+                        // every run as an AOI analysis and showed zero
+                        // segmentations and zero change detections while two
+                        // dozen runs sat in the table.
+                        const tLabel = tasks.find((t) => t.id === taskRef.current)?.label
+                            || taskRef.current;
+                        logActivity?.({
+                            kind: "model",
+                            type: isTwoEpochRef.current ? "Change Detection" : "AI Segmentation",
+                            label: `${tLabel} — ${featsRef.current.length} features`,
+                            metrics: { Features: featsRef.current.length },
+                            meta: { job: id, task: taskRef.current },
+                        });
+                        setRecent(rememberRun({
+                            jobId: id,
+                            task: taskRef.current,
+                            taskLabel: tLabel,
+                            server: gpuBase(),
+                            aoi: aoiRef.current,
+                            count: featsRef.current.length,
+                            kind: rasterIdsRef.current.has(taskRef.current)
+                                ? "raster" : "vector",
+                        }));
                     }
                 }
             } catch { /* transient; the next tick retries */ }
@@ -2505,6 +2596,46 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                    style={{ background: "var(--danger-dim)", border: "1px solid var(--danger)", color: "var(--danger)" }}>
                     {err}
                 </p>
+            )}
+
+            {/* The last dozen runs, each one click from being back on the map.
+                A finished result already lives on the node that produced it and
+                can be fetched by id; what was missing was the list, so a run
+                that scrolled away was unreachable even though the bytes were
+                still there. */}
+            {recent.length > 0 && (
+                <div className="space-y-1 rounded-md p-2"
+                     style={{ background: "var(--surface-2)", border: "1px solid var(--line)" }}>
+                    <div className="flex items-center justify-between text-[11px]">
+                        <span style={{ color: "var(--text-primary)" }}>Recent runs</span>
+                        <span style={{ color: "var(--text-muted)" }}>{recent.length}</span>
+                    </div>
+                    {recent.map((r) => (
+                        <button
+                            key={r.jobId}
+                            type="button"
+                            disabled={!!replaying}
+                            onClick={() => replayRun(r)}
+                            title={`${r.taskLabel} · job ${r.jobId}`}
+                            className="flex w-full items-center justify-between gap-2 rounded px-1.5 py-1 text-left text-[11px] disabled:opacity-60"
+                            style={{ background: replaying === r.jobId ? "var(--surface-3)" : "transparent",
+                                     color: "var(--text-secondary)" }}>
+                            <span className="min-w-0 flex-1 truncate">
+                                {r.taskLabel}
+                            </span>
+                            <span style={{ color: "var(--text-muted)" }}>
+                                {replaying === r.jobId
+                                    ? "loading…"
+                                    : `${r.count ?? "?"} · ${whenLabel(r.when)}`}
+                            </span>
+                        </button>
+                    ))}
+                    <p className="text-[10px] leading-snug" style={{ color: "var(--text-muted)" }}>
+                        Click one to draw it again. The result is re-read from the
+                        server that ran it, so it is the real output and not a
+                        copy that has drifted from it.
+                    </p>
+                </div>
             )}
 
             {/* Land cover: a raster result, so there is no feature count to show.

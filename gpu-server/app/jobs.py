@@ -2482,6 +2482,47 @@ def _run_roadchange(job, img, out_dir):
     if r2 is None:
         return None
 
+    # The recall pass on the earlier date, and why road change needs one.
+    #
+    # The comparison assumes the detector sees both epochs equally well. It
+    # does not. Measured on one AOI: 3.527 km of centreline found on the 2017
+    # satellite against 6.480 km on the 2026 - the network did not double, the
+    # older imagery is hazier and the model finds less of it. Nearly three
+    # kilometres of "new road" was the detector, not the city.
+    #
+    # So the earlier date is read a SECOND time at a much lower threshold.
+    # That output is never published and is not the t1 network anybody sees;
+    # it exists only to answer "was there a road here at all", and
+    # over-detection is the point. A t2 segment counts as new only when it is
+    # absent from the careful read AND from the eager one.
+    #
+    # Exactly the device building change already uses, for exactly the same
+    # failure - see RECALL_PARAMS.
+    want_recall = params.get("recall", True)
+    recall_thr = float(params.get("recall_threshold") or 0.18)
+    surf_recall = []
+    if want_recall and str(want_recall).lower() not in ("false", "0", "none"):
+        _phase(job["id"], "second look at the earlier date")
+        dr = out_dir / "epoch_t1_recall"
+        dr.mkdir(parents=True, exist_ok=True)
+        try:
+            rc = dict(base)
+            rc["threshold"] = recall_thr
+            # No regularizer: this read is a question, not a product, and
+            # rebuilding a tidy network from it would cost minutes to make
+            # something nobody looks at look nicer.
+            rc["regularize"] = False
+            rc["reg_mode"] = "none"
+            rr = _run_roadnet(job, t1, dr, params_override=rc,
+                              progress_span=(0.90, 0.96),
+                              phase="second look at %s" % (ya or t1["name"]))
+            if rr is not None:
+                surf_recall, _cl, _p = _read_road_epoch(dr / "results.gpkg")
+        except Exception as e:                                # noqa: BLE001
+            print("[roadchange] recall pass unavailable (%s: %s); new road "
+                  "will include anything the first read missed"
+                  % (type(e).__name__, str(e)[:120]), flush=True)
+
     _phase(job["id"], "comparing the two networks")
     surf_a, cl_a, pa = _read_road_epoch(d1 / "results.gpkg")
     surf_b, cl_b, pb = _read_road_epoch(d2 / "results.gpkg")
@@ -2497,6 +2538,7 @@ def _run_roadchange(job, img, out_dir):
 
     surf_a, cl_a = _to_metres(surf_a), _to_metres(cl_a)
     surf_b, cl_b = _to_metres(surf_b), _to_metres(cl_b)
+    surf_recall = _to_metres(surf_recall)
 
     same_platform = (str(t1.get("kind") or "").lower()
                      == str(t2.get("kind") or "").lower())
@@ -2507,6 +2549,7 @@ def _run_roadchange(job, img, out_dir):
 
     recs, cstats = CR.detect(
         cl_a, cl_b, surf_a, surf_b, props_a=pa, props_b=pb,
+        surface_a_recall=surf_recall,
         same_platform=same_platform,
         shift_hint=_image_shift(t1, t2, params),
         seg_m=float(params.get("seg_m") or CR.SEG_M),
@@ -2556,6 +2599,15 @@ def _run_roadchange(job, img, out_dir):
         sink.add(layer + "_centrelines", [r["geometry"] for r in rows],
                  [dict(d) for d in props])
         counts[verdict] = len(rows)
+
+    # The centrelines stay in the GeoPackage - QGIS and the exports want
+    # them - but they are taken OUT of the reported layer list, because the
+    # map draws every layer it is given and was drawing the surface and the
+    # line for the same finding on top of each other. 340 features where
+    # there were 170 findings, rendered as overlapping stripes across the
+    # whole network.
+    sink.counts = {k: v for k, v in sink.counts.items()
+                   if not k.endswith("_centrelines")}
 
     _progress(job["id"], 1.0)
     stats = dict(cstats)

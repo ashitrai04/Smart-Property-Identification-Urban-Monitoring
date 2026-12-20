@@ -204,8 +204,8 @@ def _drop_specks(segs, props, min_run_m=MIN_RUN_M):
 
 
 def detect(cl_a, cl_b, surf_a, surf_b, *, props_a=None, props_b=None,
-           same_platform=True, shift_hint=None, seg_m=SEG_M, cover=COVER,
-           widen_m=WIDEN_M, min_run_m=MIN_RUN_M):
+           surface_a_recall=None, same_platform=True, shift_hint=None,
+           seg_m=SEG_M, cover=COVER, widen_m=WIDEN_M, min_run_m=MIN_RUN_M):
     """Compare two epochs of road network.
 
     cl_a / cl_b:   centreline geometries, earlier and later.
@@ -236,19 +236,39 @@ def detect(cl_a, cl_b, surf_a, surf_b, *, props_a=None, props_b=None,
 
     sa = unary_union([g for g in (surf_a or []) if g is not None and not g.is_empty])
     sb = unary_union([g for g in (surf_b or []) if g is not None and not g.is_empty])
-    if src_shift != "none" and not sa.is_empty:
-        sa = affinity.translate(sa, dx, dy)
+    # The eager second read of the earlier date. Used ONLY to veto a "new"
+    # verdict - never to measure, never to publish - because its job is to
+    # answer "was there a road here at all" and it over-detects on purpose.
+    sr = unary_union([g for g in (surface_a_recall or [])
+                      if g is not None and not g.is_empty])
+    if src_shift != "none":
+        if not sa.is_empty:
+            sa = affinity.translate(sa, dx, dy)
+        if not sr.is_empty:
+            sr = affinity.translate(sr, dx, dy)
 
     seg_a, sp_a = segments(a_lines, pa, seg_m)
     seg_b, sp_b = segments(b_lines, pb, seg_m)
 
     new_g, new_p = [], []
     kept_b, kept_bp, kept_cov = [], [], []
+    vetoed = 0
     for g, p in zip(seg_b, sp_b):
         c = _present(g, sa, cover, CORRIDOR_M)
         if c < cover:
+            # Absent from the careful read. Before calling it new, ask the
+            # eager one - a road the first pass simply did not see is not a
+            # road that was built.
+            cr = _present(g, sr, cover, CORRIDOR_M) if not sr.is_empty else 0.0
+            if cr >= cover:
+                vetoed += 1
+                kept_b.append(g)
+                kept_bp.append(p)
+                kept_cov.append(cr)
+                continue
             new_g.append(g)
-            new_p.append(dict(p, cover_t1=round(c, 3)))
+            new_p.append(dict(p, cover_t1=round(c, 3),
+                              cover_t1_recall=round(cr, 3)))
         else:
             kept_b.append(g)
             kept_bp.append(p)
@@ -351,6 +371,14 @@ def detect(cl_a, cl_b, surf_a, surf_b, *, props_a=None, props_b=None,
                                 if r["change"] == "widened"), 1),
         "shift_m": [round(dx, 3), round(dy, 3)],
         "shift_source": src_shift,
+        "recall_vetoed_segments": vetoed,
+        "recall_used": bool(not sr.is_empty),
+        # The gap between what the detector found on each date. A big gap
+        # means most "new" road is the detector and not the city, and it is
+        # reported rather than buried so nobody reads a recall difference as
+        # construction.
+        "detected_km_t1": round(sum(g.length for g in a_lines) / 1000, 3),
+        "detected_km_t2": round(sum(g.length for g in b_lines) / 1000, 3),
         "width_compared": bool(same_platform and widen_m > 0),
         "width_note": (None if same_platform else
                        "Width was NOT compared: the two epochs are different "
