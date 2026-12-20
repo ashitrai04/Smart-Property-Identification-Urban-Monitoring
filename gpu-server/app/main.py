@@ -37,6 +37,20 @@ import os
 _mpl = os.environ.get("MPLBACKEND", "")
 if not _mpl or _mpl.startswith("module://"):
     os.environ["MPLBACKEND"] = "Agg"
+
+# Which card to run on, decided BEFORE the model modules are imported.
+#
+# They each read SEG_DEVICE exactly once, at import, and fall back to a bare
+# "cuda" - which is always cuda:0. This box has two A100s shared with other
+# users, so cuda:0 is frequently the fuller of the two, and the server was
+# queueing onto it regardless of what the other card was doing.
+#
+# It has to happen here rather than beside the other imports: by the time
+# `import inference` has run, the value has already been read and pinning it
+# afterwards changes nothing.
+import gpu as _gpu                                     # noqa: E402
+_gpu.autoselect()
+
 import sys
 import uuid
 
@@ -221,6 +235,10 @@ def version():
 def health():
     return {
         "status": "ok", "server": "gpu", "device": seg.DEVICE, "gpu": gpu.device_info(),
+        # Every card, not only the one in use. On a shared box the question
+        # "why is this slow" is usually answered by what is on the OTHER card,
+        # and that was invisible from here.
+        "gpus": gpu.all_devices(),
         "perf": perf.describe(),
         "classes": seg.CLASS_NAMES, "weights": seg.LOAD_INFO, "r2": bool(R2_ACCOUNT and R2_KEY),
         "max_dim": seg.MAX_DIM,
