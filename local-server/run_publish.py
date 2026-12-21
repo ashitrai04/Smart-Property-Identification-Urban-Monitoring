@@ -35,7 +35,8 @@ _lock = threading.Lock()
 # is written by anyone who can reach the public address, so it is validated
 # field by field rather than stored as sent.
 _FIELDS = {"jobId": 40, "task": 40, "taskLabel": 80, "server": 200,
-           "imageryId": 60, "imageryName": 120, "kind": 10, "publishedAs": 160}
+           "imageryId": 60, "imageryName": 120, "kind": 10, "publishedAs": 160,
+           "status": 12}
 _NUMS = ("count", "areaKm2", "when")
 
 

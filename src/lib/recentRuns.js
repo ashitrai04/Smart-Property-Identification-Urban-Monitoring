@@ -63,6 +63,7 @@ export function rememberRun(run) {
         areaKm2: Number.isFinite(run.areaKm2) ? run.areaKm2 : null,
         kind: run.kind || null,        // "raster" | "vector", for the exports offered
         publishedAs: run.publishedAs || null,
+        status: run.status || null,    // "running" while a batch job is in progress
         when: run.when || Date.now(),
     });
     rows.sort(newestFirst);
@@ -132,6 +133,29 @@ export async function syncRuns(base) {
     write(merged);
     for (const r of onlyHere) await pushRun(base, r);
     return merged;
+}
+
+/**
+ * Settle runs still marked "running": ask the server how each is doing, and
+ * record the finished ones (with their count) in the shared list. Any open
+ * tab does this, so a run whose own tab was closed is still completed.
+ */
+export async function refreshRunning(base, rows) {
+    if (!base) return rows;
+    let changed = false;
+    for (const r of rows.filter((x) => x.status === "running")) {
+        let d;
+        try { d = await call(base, `/area/${encodeURIComponent(r.jobId)}`); } catch { continue; }
+        if (!d || d.status === "queued" || d.status === "running") continue;
+        const feats = d.stats?.features;
+        const n = d.buildings ?? (feats && typeof feats === "object"
+            ? Object.values(feats).reduce((a, v) => a + (Number(v) || 0), 0) : null);
+        const row = { ...r, status: d.status === "done" ? "done" : d.status, count: n ?? r.count };
+        patchRun(r.jobId, row);
+        await pushRun(base, row);
+        changed = true;
+    }
+    return changed ? read().sort(newestFirst) : rows;
 }
 
 export async function deleteRun(base, jobId) {
