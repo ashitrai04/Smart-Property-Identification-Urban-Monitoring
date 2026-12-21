@@ -2847,6 +2847,16 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                                 disabled={!hasAoi || !tasks.some((t) => multiPick[t.id])}>
                             <Play size={12} /> Run selected ({tasks.filter((t) => multiPick[t.id]).length})
                         </Button>
+                        {!hasAoi && (
+                            <p className="text-[10px]" style={{ color: "var(--warn)" }}>
+                                Draw or upload an area first - the models run inside it.
+                            </p>
+                        )}
+                        {hasAoi && !tasks.some((t) => multiPick[t.id]) && (
+                            <p className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                Tick at least one model.
+                            </p>
+                        )}
                         {batch.map((b) => (
                             <div key={b.jobId || b.task} className="flex items-center justify-between gap-2 text-[10.5px]"
                                  title={b.msg || ""} style={{ color: b.status === "failed" ? "var(--danger)" : "var(--text-dim)" }}>
