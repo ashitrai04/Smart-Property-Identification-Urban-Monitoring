@@ -133,6 +133,76 @@ def task_wants_date(meta, task_id):
     return "date" in (((meta or {}).get(task_id) or {}).get("picks") or [])
 
 
+def task_wants_epochs(meta, task_id):
+    """Does this task compare two height records (floor change) rather than images?"""
+    return "epoch_a" in (((meta or {}).get(task_id) or {}).get("picks") or [])
+
+
+def epoch_entries(meta, task_id, later=False):
+    """(label, id) pairs for the floor-change record boxes.
+
+    The 2017 municipal survey is a single record of counted floors, so it can
+    only be the EARLIER side; the later side lists elevation surveys only -
+    the same rule the web app applies.
+    """
+    rows = ((meta or {}).get(task_id) or {}).get("epochs") or []
+    return [(e.get("label") or e.get("id"), e.get("id")) for e in rows
+            if e.get("id") and not (later and e.get("id") == "survey_2017")]
+
+
+# The building detector's own controls. Every other vector model ignores them
+# on the server, and a control that does nothing should not be on screen.
+BUILDING_TASKS = ("hisup",)
+
+# Road change: the two colours that say which way a road changed, as in the
+# web app's legend.
+ROAD_GAIN, ROAD_LOSS = "34,197,94", "239,68,68"
+
+
+def layer_colour(name, legend=None):
+    """The fill for one result layer: the server's own key first.
+
+    legend: {layer name: "#rrggbb"} from /results/<job>/legend, when it has
+    one. Road change reads gain/loss from the layer's name the way the web app
+    does, so the map and the webapp agree on what green and red mean.
+    """
+    n = (name or "").lower()
+    if "road" in n:
+        if any(w in n for w in ("demolish", "removed", "lost", "gone", "closed")):
+            return ROAD_LOSS
+        if any(w in n for w in ("new", "extend", "widen", "added")):
+            return ROAD_GAIN
+    c = (legend or {}).get(n)
+    if isinstance(c, str) and c.startswith("#") and len(c) == 7:
+        return "%d,%d,%d" % (int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16))
+    return LAYER_STYLE.get(n, ("235,100,40", "polygon"))[0]
+
+
+def attribute_fields(features, skip=("layer",)):
+    """[(name, "double"|"string")] for every property the features carry.
+
+    A field is a number only when every non-empty value in it is one - a
+    survey id like "01" must stay text, or it loses its leading zero.
+    """
+    kinds = {}
+    order = []
+    for ft in features:
+        for k, v in (ft.get("properties") or {}).items():
+            if k in skip or isinstance(v, (dict, list)):
+                continue
+            if k not in kinds:
+                kinds[k] = None
+                order.append(k)
+            if v is None or v == "":
+                continue
+            is_num = isinstance(v, (int, float)) and not isinstance(v, bool)
+            if kinds[k] is None:
+                kinds[k] = "double" if is_num else "string"
+            elif kinds[k] == "double" and not is_num:
+                kinds[k] = "string"
+    return [(k, kinds[k] or "string") for k in order]
+
+
 def imagery_entries(is_raster, qgis_rasters, server_rows):
     """What the Imagery box should offer. (label, data) pairs, in order.
 
@@ -340,6 +410,16 @@ class DelineatorPanel(QWidget):
             "tells you nothing about the water.")
         f.addRow("Satellite pass", self.date)
 
+        # Floor change compares two RECORDS of each building's height, not two
+        # pictures: the 2017 municipal survey (floors counted on the ground)
+        # or any elevation survey the server holds, against a later one.
+        self.epoch_a = QComboBox()
+        self.epoch_a.setToolTip("The earlier record: the 2017 municipal survey or an elevation survey.")
+        f.addRow("Earlier record", self.epoch_a)
+        self.epoch_b = QComboBox()
+        self.epoch_b.setToolTip("The later record - an elevation survey.")
+        f.addRow("Later record", self.epoch_b)
+
         self.quality = QComboBox()
         self.quality.addItems([q[0] for q in QUALITY])
         f.addRow("Quality", self.quality)
@@ -470,6 +550,27 @@ class DelineatorPanel(QWidget):
         return task_needs_server_epoch_b(getattr(self, "_tasks_meta", {}),
                                          self.model.currentData() or "")
 
+    def _wants_epochs(self):
+        return task_wants_epochs(getattr(self, "_tasks_meta", {}),
+                                 self.model.currentData() or "")
+
+    def _is_building(self):
+        return (self.model.currentData() or "") in BUILDING_TASKS
+
+    def _fill_epochs(self):
+        meta, tid = getattr(self, "_tasks_meta", {}), self.model.currentData() or ""
+        # The web app's defaults - the counted survey against the newest
+        # surface - unless the operator has already chosen.
+        for box, later, default in ((self.epoch_a, False, "survey_2017"),
+                                    (self.epoch_b, True, "sat26")):
+            keep = box.currentData() or default
+            box.clear()
+            for label, eid in epoch_entries(meta, tid, later=later):
+                box.addItem(label, eid)
+            i = box.findData(keep)
+            if i >= 0:
+                box.setCurrentIndex(i)
+
     def _is_two_epoch(self):
         """Two rasters uploaded from this project and compared.
 
@@ -485,7 +586,10 @@ class DelineatorPanel(QWidget):
             return "change map"
         if self._is_raster():
             return "class map"
-        return "roads" if self._is_road() else "buildings"
+        if self._is_road():
+            return "roads"
+        return {"hisup": "buildings", "parking": "parking lots", "openplot": "open plots",
+                "floorchange": "buildings"}.get(self.model.currentData() or "", "features")
 
     def _model_changed(self):
         """Show only the parameters the selected model actually reads.
@@ -518,8 +622,10 @@ class DelineatorPanel(QWidget):
         # resolution one is worse than useless there: it is sent as a floor the
         # server may not coarsen, which is what made large AOIs fail. Hiding it
         # and sending nothing lets the job size itself.
+        # Only the building detector reads these; parking, open plots, the
+        # change products and floor change ignore them on the server.
         for w in (self.quality, self.regularize, self.core, self.gsd):
-            show = not road and not raster
+            show = self._is_building()
             w.setVisible(show)
             lbl = self._rows.labelForField(w)
             if lbl is not None:
@@ -537,13 +643,40 @@ class DelineatorPanel(QWidget):
                 lbl.setVisible(wants)
             if wants and self.date.count() == 0:
                 self._fill_dates()
-        # Heights come from a DSM of rooftops; a road or a class map has none.
+        # Floor change: two record boxes, and no imagery - it reads none.
+        if hasattr(self, "epoch_a"):
+            want_ep = self._wants_epochs()
+            for box in (self.epoch_a, self.epoch_b):
+                box.setVisible(want_ep)
+                lbl = self._rows.labelForField(box)
+                if lbl is not None:
+                    lbl.setVisible(want_ep)
+            if want_ep:
+                self._fill_epochs()
+            if hasattr(self, "imagery"):
+                self.imagery.setVisible(not want_ep)
+                lbl = self._rows.labelForField(self.imagery)
+                if lbl is not None:
+                    lbl.setVisible(not want_ep)
+        # Heights come from a DSM of rooftops; only building footprints have them.
         if hasattr(self, "btn_height"):
-            self.btn_height.setVisible(not road and not raster)
+            self.btn_height.setVisible(self._is_building())
         if self.layer is None:
             self.count.setText(f"0 {self._noun()}")
 
     def refresh_models(self):
+        # processEvents below lets a second refresh start inside this one -
+        # the one queued at start-up, or a second click on Check - and both
+        # then filled the list, so every model was offered twice.
+        if getattr(self, "_refreshing", False):
+            return
+        self._refreshing = True
+        try:
+            self._refresh_models()
+        finally:
+            self._refreshing = False
+
+    def _refresh_models(self):
         asked = self.server.currentText().strip()
         self.model.clear()
         self.server_note.setText("looking…")
@@ -1217,6 +1350,11 @@ class DelineatorPanel(QWidget):
         elif self._is_road():
             mode = ROAD_REG[self.road_reg.currentIndex()][1]
             params = {"reg_mode": mode, "regularize": mode != "none"}
+        elif not self._is_building():
+            # Parking, open plots, road change, floor change: each runs its
+            # own pipeline and reads none of the building detector's controls
+            # - the web app sends them nothing else either.
+            params = {}
         else:
             scales, votes = QUALITY[self.quality.currentIndex()][1:]
             params = {
@@ -1243,6 +1381,18 @@ class DelineatorPanel(QWidget):
                     % self.model.currentText())
                 return
             params["date"] = chosen_date
+
+        # Floor change: the two records to compare, as the web app sends them.
+        if self._wants_epochs():
+            ea, eb = self.epoch_a.currentData(), self.epoch_b.currentData()
+            if not ea or not eb or ea == eb:
+                QMessageBox.information(
+                    self, "Pick two records",
+                    "Building floor change compares two records of each "
+                    "building's height. Choose different ones in "
+                    "\u201cEarlier record\u201d and \u201cLater record\u201d.")
+                return
+            params["epoch_a"], params["epoch_b"] = ea, eb
 
         # Drop the previous run's result layers. Leaving them behind is how a
         # second road run reads as twice as many roads.
@@ -1278,7 +1428,8 @@ class DelineatorPanel(QWidget):
                 # Check. Only for server-side models - land cover's list comes
                 # from the open project and never needs the server.
                 self._refresh_imagery(url)
-            chosen_img = self.imagery.currentData() if hasattr(self, "imagery") else None
+            chosen_img = (self.imagery.currentData()
+                          if hasattr(self, "imagery") and not self._wants_epochs() else None)
 
             is_qgis = isinstance(chosen_img, tuple) and chosen_img[0] == "qgis"
             # _is_upload, not _is_raster. Water detection and water quality
@@ -1427,19 +1578,43 @@ class DelineatorPanel(QWidget):
             name = str((ft.get("properties") or {}).get("layer") or "result").lower()
             groups.setdefault(name, []).append(ft)
 
+        # The server's own colours for this job, where it has a key (change
+        # products do), so QGIS and the web app paint a class the same way.
+        legend = {}
+        try:
+            rows = (client.result_legend(self.job_id, server=self.resolved) or {}).get("classes", [])
+            legend = {str(r.get("name") or "").lower(): r.get("color") for r in rows if r.get("color")}
+        except Exception:
+            pass
+
+        # Field types by number (2 int, 6 double, 10 string): the same ids in
+        # Qt 5's QVariant and Qt 6's QMetaType, so this runs on QGIS 3 and 4.
         total = 0
+        self._full_layers = []
+        title = self.model.currentText().split(" — ")[0]
         for name, items in sorted(groups.items()):
-            colour, kind = LAYER_STYLE.get(name, ("235,100,40", "polygon"))
+            colour = layer_colour(name, legend)
+            kind = LAYER_STYLE.get(name, ("", "polygon"))[1]
             geom_kinds = {(f.get("geometry") or {}).get("type", "") for f in items}
             if kind != "line" and geom_kinds & {"LineString", "MultiLineString"}:
                 kind = "line"
-            wkb = "MultiLineString" if kind == "line" else "MultiPolygon"
+            if geom_kinds and geom_kinds <= {"Point", "MultiPoint"}:
+                kind = "point"
+            wkb = {"line": "MultiLineString", "point": "MultiPoint"}.get(kind, "MultiPolygon")
             lyr = QgsVectorLayer(f"{wkb}?crs=EPSG:4326",
-                                 f"Urbanly {name.replace('_', ' ')}", "memory")
+                                 f"{title} — {name.replace('_', ' ')}", "memory")
             dp = lyr.dataProvider()
-            dp.addAttributes([QgsField("fid", 2), QgsField("area_m2", 6),
-                              QgsField("length_m", 6), QgsField("layer", 10)])
+            # Every attribute the server wrote - survey fields, heights,
+            # change verdicts - not just an id and an area. The layer is the
+            # result; dropping its columns made it a picture of one.
+            fields = attribute_fields(items)
+            qf = [QgsField("fid", 2), QgsField("layer", 10)]
+            qf += [QgsField(k, 6 if t == "double" else 10)
+                   for k, t in fields if k not in ("fid",)]
+            dp.addAttributes(qf)
             lyr.updateFields()
+            names = [k for k, _ in fields if k != "fid"]
+            types = dict(fields)
             made = []
             for i, ft in enumerate(items):
                 g = QgsGeometry.fromWkt(_geojson_wkt(ft.get("geometry")))
@@ -1449,9 +1624,12 @@ class DelineatorPanel(QWidget):
                 f.setGeometry(g)
                 props = ft.get("properties") or {}
                 f["fid"] = i + 1
-                f["area_m2"] = float(props.get("area_m2") or 0)
-                f["length_m"] = float(props.get("length_m") or 0)
-                f["layer"] = name[:10]
+                f["layer"] = name
+                for k in names:
+                    v = props.get(k)
+                    if v is None or v == "":
+                        continue
+                    f[k] = float(v) if types.get(k) == "double" else str(v)
                 made.append(f)
             if not made:
                 continue
@@ -1459,16 +1637,33 @@ class DelineatorPanel(QWidget):
             if kind == "line":
                 lyr.renderer().setSymbol(
                     QgsLineSymbol.createSimple({"color": colour, "width": "0.6"}))
+            elif kind == "point":
+                pass                       # QGIS's default marker reads fine
             else:
                 lyr.renderer().setSymbol(QgsFillSymbol.createSimple(
                     {"color": colour + ",90", "outline_color": colour,
                      "outline_width": "0.3"}))
+            lyr.setOpacity(self.opacity.value() / 100.0)
             lyr.updateExtents()
             QgsProject.instance().addMapLayer(lyr)
             self.result_layers.append(lyr)
+            self._full_layers.append(lyr)
             total += len(made)
             self._log(f"{len(made)} {name.replace('_', ' ')}")
         return total
+
+    def _adopt_full_result(self):
+        """Make the fully attributed layer the one Export and heights use."""
+        full = getattr(self, "_full_layers", []) or []
+        if not full:
+            return
+        if self.layer is not None and self.layer not in full:
+            try:
+                QgsProject.instance().removeMapLayer(self.layer.id())
+            except Exception:
+                pass
+        self.pending = []
+        self.layer = max(full, key=lambda l: l.featureCount())
 
     def _load_classes(self):
         """Pull a finished land-cover job's class raster and add it to the map.
@@ -1480,9 +1675,8 @@ class DelineatorPanel(QWidget):
         import tempfile
         if not self.job_id:
             return 0
-        two = self._is_two_epoch()
-        kind = "waterchange" if two else "landcover"
-        title = "Water change" if two else "Land cover"
+        kind = self.model.currentData() or "classes"
+        title = self.model.currentText().split(" — ")[0] or "Class map"
         dest = os.path.join(tempfile.gettempdir(), "%s_%s.tif" % (kind, self.job_id))
         try:
             client.download_classes(self.job_id, dest, server=self.resolved)
@@ -1537,6 +1731,18 @@ class DelineatorPanel(QWidget):
             # empty vector layer is dropped and a populated one is kept and
             # counted, rather than every class map being assumed featureless.
             n = self._load_classes()
+            if not n:
+                # Some change products answer with polygons and no raster -
+                # building change by delineation does. "Could not load the
+                # raster" was the wrong verdict for a run that succeeded.
+                vec = self._load_result()
+                if vec:
+                    self._adopt_full_result()
+                    self.btn_export.setEnabled(True)
+                    self.count.setText("%d features" % vec)
+                    self._log("Finished — %d features added to the map." % vec)
+                    self.task = None
+                    return
             feats = 0
             if self.layer is not None:
                 try:
@@ -1561,13 +1767,17 @@ class DelineatorPanel(QWidget):
                 self.btn_height.setEnabled(False)
             self.task = None
             return
-        n = self.layer.featureCount() if self.layer else 0
-        if n == 0:
-            # Nothing streamed. Either the task publishes only at the end - the
-            # road model does - or it genuinely found nothing. Asking costs one
-            # request and is the difference between a result and a blank map.
-            n = self._load_result()
-            if self.layer is not None and self.layer.featureCount() == 0:
+        # The finished result, with every attribute the server wrote. What
+        # streamed in during the run is a preview - outline and area only - so
+        # it is replaced by the real thing when there is one. Tasks that
+        # publish only at the end (roads, parking, change products) have no
+        # preview, and this is the only way their result reaches the map.
+        n = self._load_result()
+        if n:
+            self._adopt_full_result()
+        else:
+            n = self.layer.featureCount() if self.layer else 0
+            if self.layer is not None and n == 0:
                 QgsProject.instance().removeMapLayer(self.layer.id())
                 self.layer = None
         self.btn_export.setEnabled(n > 0)
@@ -1878,6 +2088,10 @@ def _geojson_wkt(geom):
         return "MULTILINESTRING(" + ring(c) + ")"
     if t == "MultiLineString":
         return "MULTILINESTRING(" + ", ".join(ring(r) for r in c) + ")"
+    if t == "Point":
+        return "MULTIPOINT((%s %s))" % (c[0], c[1])
+    if t == "MultiPoint":
+        return "MULTIPOINT(" + ", ".join("(%s %s)" % (p[0], p[1]) for p in c) + ")"
     return ""
 
 

@@ -611,6 +611,63 @@ def main():
         check("one server raster cannot be compared with itself, and the box says so",
               one_server_raster_cannot_be_compared_with_itself)
 
+    # ── every model the server lists can be run from the panel ──
+    from building_delineator.gui.panel import (attribute_fields, epoch_entries,
+                                               layer_colour, task_wants_epochs)
+    META = {"floorchange": {"picks": ["epoch_a", "epoch_b"], "epochs": [
+        {"id": "survey_2017", "label": "2017 municipal survey"},
+        {"id": "sat17", "label": "2017 satellite nDSM"},
+        {"id": "sat26", "label": "2026 satellite nDSM"}]},
+        "hisup": {"kind": "vector"}}
+
+    def floor_change_asks_for_two_records():
+        assert task_wants_epochs(META, "floorchange")
+        assert not task_wants_epochs(META, "hisup")
+        early = [i for _l, i in epoch_entries(META, "floorchange")]
+        late = [i for _l, i in epoch_entries(META, "floorchange", later=True)]
+        assert early == ["survey_2017", "sat17", "sat26"], early
+        assert "survey_2017" not in late and late == ["sat17", "sat26"], late
+    check("floor change offers two records, the counted survey only as the earlier",
+          floor_change_asks_for_two_records)
+
+    def road_change_reads_gain_and_loss():
+        _eq(layer_colour("new_roads"), "34,197,94")
+        _eq(layer_colour("widened_roads"), "34,197,94")
+        _eq(layer_colour("demolished_roads"), "239,68,68")
+        _eq(layer_colour("encroached", {"encroached": "#DC2626"}), "220,38,38")
+    check("road change is green for gained road and red for lost, legend colours used",
+          road_change_reads_gain_and_loss)
+
+    def attributes_keep_their_types():
+        f = attribute_fields([
+            {"properties": {"area_m2": 12.5, "LU_CODE": "01", "WARD_NO": 35, "layer": "b"}},
+            {"properties": {"area_m2": None, "LU_CODE": "02", "WARD_NO": "NA", "note": None}}])
+        d = dict(f)
+        _eq(d["area_m2"], "double")
+        _eq(d["LU_CODE"], "string")            # "01" keeps its leading zero
+        _eq(d["WARD_NO"], "string")            # mixed: text wins, nothing is lost
+        _eq(d["note"], "string")
+        assert "layer" not in d
+    check("every result attribute comes through, numbers as numbers and codes as text",
+          attributes_keep_their_types)
+
+    try:
+        live = client.tasks(client.resolve("auto"), timeout=15)
+    except Exception as e:                                    # noqa: BLE001
+        live = None
+        print(f"  skip  live model list ({e})")
+    if live:
+        def every_live_model_has_its_inputs():
+            meta = {t["id"]: t for t in live}
+            for t in live:
+                picks = t.get("picks") or []
+                if "epoch_a" in picks:
+                    assert epoch_entries(meta, t["id"]) and epoch_entries(meta, t["id"], later=True), t["id"]
+                for p in picks:
+                    assert p in ("date", "epoch_a", "epoch_b"), (t["id"], p)
+        check("every model on the live server has a box for each thing it needs",
+              every_live_model_has_its_inputs)
+
     print()
     print(("FAILED: " + ", ".join(FAILS)) if FAILS else "all checks passed")
     return 1 if FAILS else 0

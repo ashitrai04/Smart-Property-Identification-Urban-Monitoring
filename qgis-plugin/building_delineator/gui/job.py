@@ -40,7 +40,13 @@ class AreaJobTask(QgsTask):
             return False
         self.job_id = job["id"]
         self.started_job.emit(self.job_id)
-        self.note.emit(f"Job {self.job_id} queued on {job['imagery']['name']}")
+        img = job.get("imagery") or {}
+        where = img.get("name") or img.get("id")
+        # A large area is split on the server into ~1 km pieces that run in
+        # parallel and are joined into one seamless result; say so, because
+        # nothing streams in while the pieces run.
+        self.note.emit(f"Job {self.job_id} queued" + (f" on {where}" if where else "")
+                       + (" - large area, run in pieces and joined" if str(self.job_id).startswith("split_") else ""))
 
         since = 0
         while True:

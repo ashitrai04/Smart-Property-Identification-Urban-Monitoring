@@ -1,9 +1,9 @@
 [general]
 name=Building Delineator
 qgisMinimumVersion=3.22
-description=Individual building footprints from drone or satellite imagery, delineated by a model trained on Indian low-rise urban fabric.
+description=Urbanly's urban models in QGIS: building footprints, roads, parking lots, open plots, land use, water and water quality, and change between dates for buildings, floors, roads, water and vegetation.
 about=Sends imagery or a drawn area to an Urbanly model server and returns one polygon per building - not a semantic mask. Built for dense terraced housing, where neighbours share walls and a mask merges a whole block into one shape. Footprints are returned already regularized to rectilinear outlines. The plugin itself contains no model: inference runs on the server you point it at, so QGIS needs no PyTorch and no GPU.
-version=0.9.3
+version=0.10.0
 author=Urbanly
 email=tarunsurya890@gmail.com
 tracker=https://github.com/ashitrai04/Smart-Property-Identification-Urban-Monitoring/issues
@@ -11,6 +11,19 @@ repository=https://github.com/ashitrai04/Smart-Property-Identification-Urban-Mon
 homepage=https://github.com/ashitrai04/Smart-Property-Identification-Urban-Monitoring
 category=Analysis
 changelog=
+  0.10.0 Every model the server runs can be run from the panel, and every
+         result comes back whole. Building floor change gets the two record
+         boxes it needs (the 2017 municipal survey or an elevation survey,
+         against a later one). Results are loaded with every attribute the
+         server wrote - survey ids, land use, ward, heights, change verdicts
+         - instead of an id and an area. Change products are coloured from
+         the server's own key, road change green for road gained and red for
+         road lost. A change run that answers with polygons rather than a
+         raster is loaded as polygons. Parking and open plots no longer get
+         the building detector's settings. Large areas are split on the
+         server into pieces run in parallel and joined into one seamless
+         result; the panel says so. The model list no longer shows every
+         model twice after Check.
   0.9.3  Water detection and water quality are offered, and the model list
          is no longer a second copy of the server's. The panel asked the
          server what it could run and then decided how to run it from names
@@ -71,4 +84,4 @@ experimental=False
 deprecated=False
 license=GPL-2.0-or-later
 hasProcessingProvider=yes
-tags=raster,vector,buildings,footprints,segmentation,remote sensing,drone,deep learning
+tags=raster,vector,buildings,footprints,roads,parking,land use,water,change detection,segmentation,remote sensing,drone,deep learning
