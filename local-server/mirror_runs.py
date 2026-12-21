@@ -101,8 +101,8 @@ def mirror(base, dest):
             if why is None:
                 got += 1
                 print("  saved %-26s %s" % (name, folder.name), flush=True)
-            elif why == "HTTP 404" and name != "results.gpkg":
-                pass               # that model has no such export
+            elif why == "HTTP 404" and (name != "results.gpkg" or task in RASTER):
+                pass               # that model has no such export (a raster run has no GeoPackage)
             else:
                 failed += 1
                 print("  ! %s for %s: %s" % (name, jid, why), flush=True)
