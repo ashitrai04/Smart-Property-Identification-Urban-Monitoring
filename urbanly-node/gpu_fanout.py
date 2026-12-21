@@ -243,6 +243,31 @@ def up(args):
     return 0
 
 
+def watch(args):
+    """Keep adding model servers as GPU memory comes free. Never stops one.
+
+    The cards are shared: what is free changes minute to minute as other
+    people's jobs start and end. Every `interval` seconds this starts another
+    server on any card with at least --min-free-gb free, up to --per-card
+    servers on that card - so whatever capacity exists is used, more of it
+    in parallel when the cards empty, and at least one server keeps working
+    when they are busy. Servers that crashed are replaced the same way, and
+    the jobs they held are requeued by the servers themselves.
+    """
+    print("[watch] every %ds: up to %d server(s) per card, starting one when a "
+          "card has %.0f GB free" % (args.interval, args.per_card, args.min_free_gb), flush=True)
+    while True:
+        try:
+            if _servers():
+                up(args)
+            else:
+                print("[watch] no model server from this checkout is running; "
+                      "start the first one, then this adds the rest", flush=True)
+        except Exception as e:                                # noqa: BLE001
+            print("[watch] tick failed, will try again: %s" % e, flush=True)
+        time.sleep(args.interval)
+
+
 def down():
     """Stop only the EXTRA servers, never the first one."""
     rows = _servers()
@@ -271,9 +296,16 @@ def main():
     ap.add_argument("--down", action="store_true")
     ap.add_argument("--per-card", type=int, default=int(os.environ.get("UN_PER_CARD", "1")),
                     help="model servers per card (default 1)")
-    ap.add_argument("--min-free-gb", type=float, default=float(os.environ.get("UN_MIN_FREE_GB", "12")),
+    # 4 GB, not 12: the cards are shared and rarely empty. A server started
+    # on a busier card waits for memory inside its job rather than failing.
+    ap.add_argument("--min-free-gb", type=float, default=float(os.environ.get("UN_MIN_FREE_GB", "4")),
                     help="do not start a server on a card with less free memory than this")
+    ap.add_argument("--watch", action="store_true",
+                    help="keep running: add servers whenever memory comes free")
+    ap.add_argument("--interval", type=int, default=60)
     a = ap.parse_args()
+    if a.watch:
+        watch(a)
     if a.down:
         sys.exit(down())
     if a.up:

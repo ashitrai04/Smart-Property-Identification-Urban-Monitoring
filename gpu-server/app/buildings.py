@@ -1404,6 +1404,24 @@ def area_cancel(jid: str):
     return {"id": jid, "status": "cancelled"}
 
 
+@area_router.post("/{jid}/resume")
+@router.post("/area/{jid}/resume")
+def area_resume(jid: str):
+    """Run a cancelled or failed job again, from the start, on the queue."""
+    import db
+    import jobs
+    row = db.get_job(jid)
+    if not row:
+        raise HTTPException(404, "no such job")
+    st = dict(row).get("status")
+    if st in ("cancelled", "failed", "stopped"):
+        db.update_job(jid, status="queued", progress=0.0, message="resumed",
+                      started=None, finished=None)
+        jobs.ensure_worker()
+        return {"id": jid, "status": "queued"}
+    return {"id": jid, "status": st}
+
+
 @area_router.get("/{jid}/live")
 @router.get("/area/{jid}/live")
 def area_live(jid: str, since: int = 0):

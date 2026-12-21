@@ -176,6 +176,56 @@ def list_jobs(imagery_id=None):
     return [_row(r) for r in rows]
 
 
+def _owner_alive(owner):
+    """Is the server that owns a running job still answering?
+
+    Owners are named after their port ("port8802"); the unnamed owner is the
+    first server on UN_MODEL_PORT. Unknown names count as alive, so nothing
+    is requeued on a guess.
+    """
+    import urllib.request
+    if owner == OWNER:
+        return True
+    if owner == "":
+        port = int(os.environ.get("UN_MODEL_PORT", "8800"))
+    elif owner.startswith("port") and owner[4:].isdigit():
+        port = int(owner[4:])
+    else:
+        return True
+    for path in ("/api/health", "/health"):
+        try:
+            urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, path), timeout=4)
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def requeue_orphans():
+    """Put back in the queue any job held by a server that has stopped.
+
+    A server that dies mid-job leaves that job "running" for ever - nothing
+    else will take it, and a split run waits on it without end. Every server
+    checks this periodically, so whichever is alive frees the work of
+    whichever is not. Returns the ids requeued.
+    """
+    c = conn()
+    rows = c.execute("SELECT id, coalesce(owner, '') AS owner FROM jobs "
+                     "WHERE status='running'").fetchall()
+    dead_owners = {o for o in {r["owner"] for r in rows} if not _owner_alive(o)}
+    out = []
+    for r in rows:
+        if r["owner"] in dead_owners:
+            n = c.execute("UPDATE jobs SET status='queued', progress=0, "
+                          "message='requeued: the server running it stopped' "
+                          "WHERE id=? AND status='running' AND coalesce(owner,'')=?",
+                          (r["id"], r["owner"])).rowcount
+            if n:
+                out.append(r["id"])
+    c.commit()
+    return out
+
+
 def next_queued():
     """The oldest job queued for this server, claimed so no other can take it.
 

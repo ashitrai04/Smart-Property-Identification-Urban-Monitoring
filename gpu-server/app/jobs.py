@@ -4416,8 +4416,20 @@ def worker():
     raised inside run_job's `finally`. A job that fails is recorded as failed
     and the next one starts.
     """
+    last_sweep = 0.0
     while not _stop.is_set():
         try:
+            # Once a minute: free the jobs of any server that has stopped, so
+            # a crash never leaves a piece of a large area waiting for ever.
+            if time.time() - last_sweep > 60:
+                last_sweep = time.time()
+                try:
+                    back = db.requeue_orphans()
+                    if back:
+                        print("[worker] requeued %d job(s) from stopped servers: %s"
+                              % (len(back), ", ".join(back[:8])), flush=True)
+                except Exception as e:                       # noqa: BLE001
+                    print("[worker] orphan sweep failed: %s" % e, flush=True)
             job = db.next_queued()
             if job:
                 run_job(job)
