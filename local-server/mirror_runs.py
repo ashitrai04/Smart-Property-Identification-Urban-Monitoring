@@ -1,0 +1,132 @@
+"""Keep a copy of every finished model run on this machine.
+
+Reads the shared Recent runs list from the serving host and downloads each
+finished run's results - the GeoPackage, the shapefile data model where the
+model has one, the class GeoTIFF and its key for raster models - into one
+folder per run, with a run.json describing it and an index of all runs.
+
+Safe to run again and again: what is already here is skipped, so it only
+fetches new runs. The default folder starts with "_" so the local data
+server's scanner ignores it and nothing is listed twice.
+
+    python mirror_runs.py                       # into D:\\GEO_SERVE\\_runs_a100
+    python mirror_runs.py --dest E:\\backup      # elsewhere
+    python mirror_runs.py --every 30            # keep going, every 30 minutes
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+REGISTRY = "https://asashit-smart-property-backend.hf.space/api/gpu-server"
+UA = {"User-Agent": "urbanly-mirror/1"}
+RASTER = {"landcover", "water", "waterquality", "waterchange", "vegchange", "segment", "fusion", "classchange"}
+DATAMODEL = {"hisup", "roadnet", "buildingchange", "floorchange", "parking", "openplot", "roadchange"}
+
+
+def get(url, timeout=120):
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
+        return r.read()
+
+
+def download(url, path, timeout=1800):
+    """Stream to a temporary name, then rename - a broken download never looks finished."""
+    tmp = path.with_suffix(path.suffix + ".part")
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r, open(tmp, "wb") as f:
+            while True:
+                b = r.read(1 << 20)
+                if not b:
+                    break
+                f.write(b)
+    except urllib.error.HTTPError as e:
+        tmp.unlink(missing_ok=True)
+        return "HTTP %d" % e.code
+    except Exception as e:                                       # noqa: BLE001
+        tmp.unlink(missing_ok=True)
+        return str(e)[:120]
+    if tmp.stat().st_size == 0:
+        tmp.unlink()
+        return "empty"
+    os.replace(tmp, path)
+    return None
+
+
+def slug(s):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(s or "")).strip("_")[:60]
+
+
+def server(host):
+    d = json.loads(get(REGISTRY))
+    s = (d.get("servers") or {}).get(host) if host else None
+    url = (s or {}).get("url") or d.get("url")
+    if not url:
+        sys.exit("no serving host found in the registry")
+    return url.rstrip("/")
+
+
+def mirror(base, dest):
+    dest.mkdir(parents=True, exist_ok=True)
+    runs = json.loads(get(base + "/runs")).get("runs") or []
+    index, got, skipped, failed = [], 0, 0, 0
+    for r in runs:
+        jid = r.get("jobId")
+        if not jid:
+            continue
+        status = r.get("status") or ("done" if r.get("count") is not None else "running")
+        index.append({**r, "status": status})
+        if status != "done":
+            continue
+        when = time.strftime("%Y%m%d-%H%M", time.localtime((r.get("when") or 0) / 1000))
+        folder = dest / ("%s_%s_%s_%s" % (when, slug(r.get("task")), slug(r.get("imageryName")), jid))
+        folder.mkdir(exist_ok=True)
+        (folder / "run.json").write_text(json.dumps(r, indent=1), encoding="utf-8")
+        task = r.get("task") or ""
+        want = [("results.gpkg", "/results/%s/download" % jid)]
+        if task in DATAMODEL:
+            want.append(("datamodel_shapefile.zip", "/results/%s/datamodel.zip" % jid))
+        if task in RASTER or r.get("kind") == "raster":
+            want += [("classes.tif", "/results/%s/classes.tif" % jid), ("legend.json", "/results/%s/legend" % jid)]
+        for name, path in want:
+            out = folder / name
+            if out.exists() and out.stat().st_size > 0:
+                skipped += 1
+                continue
+            why = download(base + path, out)
+            if why is None:
+                got += 1
+                print("  saved %-26s %s" % (name, folder.name), flush=True)
+            elif why == "HTTP 404" and name != "results.gpkg":
+                pass               # that model has no such export
+            else:
+                failed += 1
+                print("  ! %s for %s: %s" % (name, jid, why), flush=True)
+    (dest / "runs_index.json").write_text(json.dumps(index, indent=1), encoding="utf-8")
+    print("%s  %d runs listed, %d files saved, %d already here, %d failed  -> %s"
+          % (time.strftime("%H:%M"), len(index), got, skipped, failed, dest), flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dest", default=os.path.join(os.environ.get("GEO_DATA_DIR", r"D:\GEO_SERVE"), "_runs_a100"))
+    ap.add_argument("--host", default="tbiaiserver", help="which serving host to copy from")
+    ap.add_argument("--url", help="the host's address, instead of looking it up")
+    ap.add_argument("--every", type=float, default=0, help="repeat every N minutes")
+    a = ap.parse_args()
+    while True:
+        try:
+            mirror(a.url.rstrip("/") if a.url else server(a.host), Path(a.dest))
+        except Exception as e:                                   # noqa: BLE001
+            print("mirror failed: %s" % e, flush=True)
+        if not a.every:
+            break
+        time.sleep(a.every * 60)
+
+
+if __name__ == "__main__":
+    main()

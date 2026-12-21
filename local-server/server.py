@@ -27,7 +27,7 @@ import pyogrio
 import rasterio
 import shapely
 import shapely.ops
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -1344,6 +1344,21 @@ def ask_get(q: str = Query(..., min_length=2, max_length=400)):
         print("[ask]", repr(e)[:160], flush=True)
         return JSONResponse({"ok": False, "answer": "The question could not be answered.",
                              "error": str(e)[:200], "roads": []}, status_code=200)
+
+
+@app.post("/ask/filter")
+def ask_filter(body: dict = Body(...)):
+    """A question about a run's attributes -> a filter plan the webapp applies."""
+    import ask_filter as _af
+    q = str(body.get("q") or "").strip()[:400]
+    if len(q) < 2:
+        raise HTTPException(400, "ask a question")
+    try:
+        return _af.run(q, body.get("fields") or [])
+    except Exception as e:                                       # noqa: BLE001
+        print("[ask/filter]", repr(e)[:160], flush=True)
+        return JSONResponse({"conditions": [], "match": "all", "sort": {"field": "", "order": "desc"},
+                             "limit": 0, "source": "error", "explain": "", "error": str(e)[:200]})
 
 
 @app.get("/ask/health")
