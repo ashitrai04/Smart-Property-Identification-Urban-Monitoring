@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import mapboxgl from "mapbox-gl";
-import { Download, Play, Ruler, Square } from "lucide-react";
+import { Download, Play, Ruler, Square, Trash2 } from "lucide-react";
 import { Button, Pill } from "./ui";
 import {
     beginGpuWork,
@@ -268,6 +268,24 @@ const SETTLE_MS = 700;
 // obviously separate when they are different colours. Hue is spread by the
 // golden angle so neighbours drawn one after another never come out alike.
 let hueCursor = Math.random() * 360;
+/*
+ * Road change in two colours: road gained and road lost.
+ *
+ * Each verdict - new, extended, widened, removed - and its centreline used
+ * to take the next colour off the rotating ring, so a single street came out
+ * as a rainbow of 25 m pieces and the colour said nothing. What a reader asks
+ * of a road change map is whether there is more road or less, so that is
+ * what the colour says; the verdict itself is in each piece's attributes.
+ */
+const ROAD_GAIN = "#22C55E";
+const ROAD_LOSS = "#EF4444";
+function roadChangeColour(layer) {
+    if (!/road/.test(layer)) return null;
+    if (/(demolish|removed|lost|gone|closed)/.test(layer)) return ROAD_LOSS;
+    if (/(new|extend|widen|added)/.test(layer)) return ROAD_GAIN;
+    return null;
+}
+
 function nextColour() {
     hueCursor = (hueCursor + 137.508) % 360;
     return `hsl(${hueCursor.toFixed(0)}, 70%, 58%)`;
@@ -1439,17 +1457,56 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                         // the ground - so without it each polygon took the next
                         // colour off the ring and the map disagreed with its
                         // own legend.
-                        colour: colours?.[layer] || LAYER_COLOURS[layer] || nextColour(),
+                        colour: roadChangeColour(layer) || colours?.[layer]
+                            || LAYER_COLOURS[layer] || nextColour(),
                         stage: "reg", t: 0, id: i, floorBin: 0,
                     },
                 };
             });
+            // A road change result gets a two-row key saying what the two
+            // colours mean, with how many pieces of each.
+            const up = featsRef.current.filter((f) => f.properties.colour === ROAD_GAIN).length;
+            const down = featsRef.current.filter((f) => f.properties.colour === ROAD_LOSS).length;
+            if (up || down) {
+                setLcLegend([
+                    { name: "road_gain", color: ROAD_GAIN, label: `Road added - new, extended or widened (${up})`,
+                      note: "more road than on the earlier date" },
+                    { name: "road_loss", color: ROAD_LOSS, label: `Road removed (${down})`,
+                      note: "road on the earlier date that is gone" },
+                ]);
+            }
             setCount(featsRef.current.length);
             push();
             return featsRef.current.length;
         } catch { /* the job still finished; this only costs the overlay */ }
         return 0;
     }, [push]);
+
+
+
+    /*
+     * A change result that is vectors rather than a class raster.
+     *
+     * The delineation method - the default for building change - differences
+     * two finished footprint layers, so what it writes is polygons and a
+     * GeoPackage, and no classes.tif. The panel used to add the class tile
+     * layer for every two-epoch model regardless: every tile request came
+     * back 404, and the operator was left with a legend reporting real
+     * hectares over an empty map. Measured on job_9c8118e75f - nine new
+     * buildings, five redeveloped plots, and nothing drawn.
+     *
+     * The legend is still the server's, and it now also supplies the fill
+     * colours, so a polygon on the map and its row in the key cannot
+     * disagree. The polygons carry the full change record - both heights,
+     * both storey counts, the match score, the SOP fields - which is the
+     * other reason to prefer them: a raster answers no questions on click.
+     */
+    const showChangeVectors = useCallback(async (id) => {
+        const rows = await loadLegend(id);
+        const colours = {};
+        for (const c of rows || []) if (c.name && c.color) colours[c.name] = c.color;
+        return loadResult(id, colours);
+    }, [loadLegend, loadResult]);
 
     /*
      * Put a finished run back on the map.
@@ -1468,10 +1525,45 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         if (!run?.jobId) return;
         setReplaying(run.jobId);
         try {
+            clearLayer();
             clearPreview();
             featsRef.current = [];
             setCount(0);
-            const n = await loadResult(run.jobId);
+            setLcLegend(null);
+            /*
+             * Drawn the way a live run is drawn when it finishes, so a replay
+             * is the same map: the same class raster or change key, and the
+             * same attribute table on click. The click handler is bound to
+             * the current job, and a replay used to set none - so clicking a
+             * replayed building showed nothing at all.
+             */
+            const id = run.jobId;
+            const t = run.task || "";
+            const two = (tasks.find((x) => x.id === t)?.needs || []).includes("imagery_id_b");
+            taskRef.current = t;
+            isTwoEpochRef.current = two;
+            let st = null;
+            try {
+                const r = await gpuOnlyFetch(`/area/${id}`);
+                if (r.ok) st = (await r.json()).stats || {};
+            } catch { /* answered below */ }
+            let n = 0;
+            if (st) {
+                setJob({ id, status: "done", percent: 100, replay: true });
+                if (rasterIdsRef.current.has(t)) {
+                    const hasRaster = st.class_raster
+                        ?? (st.method ? st.method !== "vector" : !two);
+                    if (hasRaster) {
+                        await showLandcover(id);
+                        n = 1;
+                        if (two && !featsRef.current.length) n = await showChangeVectors(id) || 1;
+                    } else {
+                        n = await showChangeVectors(id);
+                    }
+                } else {
+                    n = await loadResult(id);
+                }
+            }
             if (!n) {
                 // The job is gone, or this browser is pointed at a different
                 // node than the one that ran it. Say which, because "nothing
@@ -1501,32 +1593,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         } finally {
             setReplaying(null);
         }
-    }, [loadResult, clearPreview, map]);
-
-
-    /*
-     * A change result that is vectors rather than a class raster.
-     *
-     * The delineation method - the default for building change - differences
-     * two finished footprint layers, so what it writes is polygons and a
-     * GeoPackage, and no classes.tif. The panel used to add the class tile
-     * layer for every two-epoch model regardless: every tile request came
-     * back 404, and the operator was left with a legend reporting real
-     * hectares over an empty map. Measured on job_9c8118e75f - nine new
-     * buildings, five redeveloped plots, and nothing drawn.
-     *
-     * The legend is still the server's, and it now also supplies the fill
-     * colours, so a polygon on the map and its row in the key cannot
-     * disagree. The polygons carry the full change record - both heights,
-     * both storey counts, the match score, the SOP fields - which is the
-     * other reason to prefer them: a raster answers no questions on click.
-     */
-    const showChangeVectors = useCallback(async (id) => {
-        const rows = await loadLegend(id);
-        const colours = {};
-        for (const c of rows || []) if (c.name && c.color) colours[c.name] = c.color;
-        return loadResult(id, colours);
-    }, [loadLegend, loadResult]);
+    }, [loadResult, clearPreview, clearLayer, showLandcover, showChangeVectors, tasks, map]);
 
     /*
      * Replay a run that was done once and saved, for the guided tour.
@@ -3063,6 +3130,16 @@ function RecentRunRow({ run, replaying, onReplay, onChange, onError }) {
                         className="rounded px-1 py-1" style={{ color: "var(--text-muted)" }}>
                     <Download size={12} />
                 </button>
+                <button type="button" title="Delete this run from Recent runs" disabled={!!busy}
+                        onClick={async () => {
+                            if (run.publishedAs) {
+                                try { await unpublishRun(base, run.jobId); } catch { /* still removed from the list */ }
+                            }
+                            onChange(await deleteRun(base, run.jobId));
+                        }}
+                        className="rounded px-1 py-1" style={{ color: "var(--text-muted)" }}>
+                    <Trash2 size={12} />
+                </button>
             </div>
             {open && (
                 <div className="flex flex-wrap items-center gap-x-1 gap-y-0.5 px-1.5 pb-1.5 text-[10px]">
@@ -3079,9 +3156,6 @@ function RecentRunRow({ run, replaying, onReplay, onChange, onError }) {
                             title={run.publishedAs ? `Listed under ${run.publishedAs}` : "List this run under the image it was run on"}>
                         {busy === "layers" ? "…" : run.publishedAs ? "Remove from layers" : "Add to layers"}
                     </button>
-                    <button type="button" title="Remove from Recent runs" disabled={!!busy}
-                            onClick={async () => onChange(await deleteRun(base, run.jobId))}
-                            className="rounded px-1 py-0.5" style={{ color: "var(--text-muted)" }}>✕</button>
                 </div>
             )}
         </div>

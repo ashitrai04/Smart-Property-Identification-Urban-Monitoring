@@ -511,6 +511,11 @@ export default function Mapping() {
     const mapContainerRef = useRef(null);
     const mapRef = useRef(null);
 
+    // Bumped once the map has loaded. Panels get the map as mapRef.current, a
+    // ref, which does not re-render anything when it is set - so a panel used
+    // before any other state changed held null and drew nothing (a Recent run
+    // clicked straight after opening the page came back empty).
+    const [, setMapLoaded] = useState(0);
     const [selectedState, setSelectedState] = useState("Andhra Pradesh");
     const [selectedDistrict, setSelectedDistrict] = useState(null);
     // Note: If you implement village-level feature server later
@@ -682,6 +687,7 @@ export default function Mapping() {
 
         map.on("load", () => {
             mapRef.current = map;
+            setMapLoaded((n) => n + 1);
             // Re-apply the AOI after a base-map (style) rebuild so it never disappears.
             if (aoiFeaturesRef.current && renderAOIRef.current) {
                 try { renderAOIRef.current(map, aoiFeaturesRef.current); } catch (_) { }
