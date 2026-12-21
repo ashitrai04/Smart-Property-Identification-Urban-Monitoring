@@ -62,6 +62,9 @@ export const LAYER_COLOUR = {
     rangeland: "#CABF6A",
     bareland: "#D6A06B",
     developed: "#A1A1AA",
+    lu_built: "#C084FC",            // land-use built-up area, not footprints
+    lu_road: "#94A3B8",
+    lu_water: "#60A5FA",
     water_quality: "#0EA5E9",       // the water the quality grades were read over
     demolished_roads: "#B91C1C",    // road change: gone / longer / wider
     extended_roads: "#FDE68A",
