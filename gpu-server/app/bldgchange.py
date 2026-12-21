@@ -536,9 +536,11 @@ def detect_change(t1_path, t2_path, out_dir, aoi_bounds=None, *,
             p17_px = A.extract_epoch_buildings(
                 rgb17_al, hisup_model, seg_engine, backend=backend, device=device,
                 tile_size=tile_size, overlap=tile_overlap, min_area_px=A.MIN_AREA_PX,
-                on_tile=lambda d, n: say(p_base + 0.5 * p_slice * d / max(1, n)))
+                on_tile=lambda d, n: say(p_base + 0.5 * p_slice * d / max(1, n)),
+                px_size_m=px_m, post_filter=True)
             for p in p17_px:
-                gp = Polygon([c_tf * pt for pt in p.exterior.coords])
+                # Pixel centres, as the V3 package writes map coordinates.
+                gp = Polygon([c_tf * (pt[0] + 0.5, pt[1] + 0.5) for pt in p.exterior.coords])
                 if gp.is_valid and gp.area >= 4.0:
                     all_17_geo.append({"geometry": gp, "score": 1.0, "source": f"ai_{backend}_t1"})
 
@@ -562,9 +564,10 @@ def detect_change(t1_path, t2_path, out_dir, aoi_bounds=None, *,
                 p26_px = A.extract_epoch_buildings(
                     rgb26, hisup_model, seg_engine, backend=backend, device=device,
                     tile_size=tile_size, overlap=tile_overlap, min_area_px=A.MIN_AREA_PX,
-                    on_tile=lambda d, n: say(p_base + p_slice * (0.5 + 0.5 * d / max(1, n))))
+                    on_tile=lambda d, n: say(p_base + p_slice * (0.5 + 0.5 * d / max(1, n))),
+                    px_size_m=px_m, post_filter=True)
                 for p in p26_px:
-                    gp = Polygon([c_tf * pt for pt in p.exterior.coords])
+                    gp = Polygon([c_tf * (pt[0] + 0.5, pt[1] + 0.5) for pt in p.exterior.coords])
                     if gp.is_valid and gp.area >= 4.0:
                         recs26_chunk.append({"geometry": gp, "score": 1.0, "source": f"ai_{backend}_t2"})
 

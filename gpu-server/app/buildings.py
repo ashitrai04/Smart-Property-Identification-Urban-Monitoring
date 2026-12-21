@@ -116,14 +116,21 @@ _SAT_V1 = os.path.join(_SAT_DIR, "hisup_finetuned.pth")
 # and 0.0925 on 2026 - which is the same "finds next to nothing on 2017"
 # this platform measured independently - against 0.6086 and 0.6670 for v2,
 # mean IoU 0.0485 to 0.6378.
+# The satellite V3 package's checkpoint (21 Dec 2026) is preferred: multi-
+# contrast + soft-Dice fine-tune on 2017 and 2026, val IoU 0.616 (2017) and
+# 0.672 (2026), shadow IoU 0.746. ImageNet statistics, like v2.
+_SAT_V3 = os.path.join(_SAT_DIR, "hisup_sat_v3.pth")
 WEIGHTS_SAT = os.environ.get(
     "HISUP_WEIGHTS_SAT",
-    _SAT_V2 if os.path.exists(_SAT_V2) else _SAT_V1)
+    _SAT_V3 if os.path.exists(_SAT_V3)
+    else _SAT_V2 if os.path.exists(_SAT_V2) else _SAT_V1)
 # The statistics follow the FILE, as with the drone pair above. v2 was
 # trained with ImageNet normalisation and the previous checkpoint is read
 # here at 128/50; feeding either one the other's numbers is the quiet
 # failure that looks like a bad model.
-_SAT_IS_V2 = os.path.basename(WEIGHTS_SAT).lower() == os.path.basename(_SAT_V2).lower()
+# "v2" here means the ImageNet-normalised family: v2 and v3 both.
+_SAT_IS_V2 = os.path.basename(WEIGHTS_SAT).lower() in (
+    os.path.basename(_SAT_V2).lower(), os.path.basename(_SAT_V3).lower())
 DEVICE = os.environ.get("SEG_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
 
 # The tuned operating point. These were swept per-checkpoint; a new checkpoint
@@ -239,7 +246,8 @@ VARIANTS = {
         # footprint may have. Both were swept against THIS checkpoint at
         # 12.5 cm and are not transferable to the other one.
         "tile": TILE, "overlap": OVERLAP, "core_m2": CORE_M2,
-        "note": ("fine-tuned on the Ongole drone ortho" if _IS_V1 else
+        "note": ("v3, fine-tuned on 36,844 Ongole drone buildings" if "v3" in os.path.basename(WEIGHTS)
+                 else "fine-tuned on the Ongole drone ortho" if _IS_V1 else
                  "v2, fine-tuned on the Ongole drone ortho at 0.12-0.24 m/px"),
     },
     "satellite": {

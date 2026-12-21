@@ -1332,12 +1332,14 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                 # was measured at F1 0.817.
                 if (use_suite and hisup_variant == "satellite"
                         and sat_detector == "hisup"):
-                    import satbuildings as SB
+                    # The satellite V3 package's pipeline, unchanged - see
+                    # satbuildings_v3.py.
+                    import satbuildings_v3 as SB3
                     hm = B._load("satellite")
-                    polys, prob, st = SB.extract_clean_buildings(
+                    polys, rej = SB3.extract_buildings(
                         rgb, hm, str(B.DEVICE), gsd_m=float(gsd), ndvi=None,
-                        min_area_m2=float(core_m2))
-                    for reason, n in (st.get("rejected") or {}).items():
+                        year=_epoch_year(img))
+                    for reason, n in (rej or {}).items():
                         shadow_tally[reason] = shadow_tally.get(reason, 0) + n
                     got = [(g, 0.0) for g in polys
                            if g is not None and not g.is_empty
