@@ -38,6 +38,7 @@ const DETECTIONS = [
     // District runs. The model's own footprints are a separate layer from
     // "Buildings", which under the 2017 image is the municipal survey.
     { layer: "detected_buildings", label: "Buildings (detected)", sub: "the model's footprints", color: C.detected_buildings, task: ["segment"], minzoom: 15, icon: Building2 },
+    { layer: "parking", label: "Parking lots", sub: "confirmed by parked vehicles", color: C.parking, task: ["segment"], minzoom: 14, icon: LandPlot },
     { layer: "lu_built", label: "Built-up area", sub: "land use, not footprints", color: C.lu_built, task: ["segment"], minzoom: 13, icon: LandPlot },
     { layer: "lu_road", label: "Road area", sub: "land use", color: C.lu_road, task: ["segment"], minzoom: 13, icon: LandPlot },
     { layer: "lu_water", label: "Water area", sub: "land use", color: C.lu_water, task: ["segment"], minzoom: 13, icon: LandPlot },

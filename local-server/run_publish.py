@@ -151,7 +151,7 @@ TAG = {"buildingchange": "bchg", "vegchange": "vegchg", "floorchange": "floorchg
 # Single-image runs: a tag that matches no serving rule, so each layer is
 # named from its own layer name - except land cover, whose tag names it as a
 # land-use file so its building/road/water classes stay land-use classes.
-SINGLE = {"hisup": "det", "roadnet": "rdx", "openplot": "opl", "water": "wtr",
+SINGLE = {"hisup": "det", "roadnet": "rdx", "openplot": "opl", "water": "wtr", "parking": "prk",
           "landcover": "landuse", "pothole": "pth"}
 RULE_WORDS = (r"build|bldg|footprint|structure|road|street|centre?line|carriageway|"
               r"lane|water|lake|tank|pond|canal|river|open|vacant|plot|barren|empty|"

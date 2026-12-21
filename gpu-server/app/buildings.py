@@ -81,9 +81,16 @@ _DRONE_V1 = os.path.join(HERE, "weights", "hisup_ongole.pth")
 # with the checkpoint that has the recall is the point of the pairing.
 #
 # HISUP_WEIGHTS still selects v2 for a comparison, with its own statistics.
+# v3 replaces both as the drone default (21 Dec 2026): fine-tuned on the
+# merged 36,844-building Ongole drone set, mean val IoU 0.827 on 461 held-out
+# chips. Same HRNetV2-W48 architecture and the same 128/50 input statistics
+# as v2, so it is a file swap - _IS_V1 below stays false for it. A node that
+# has the code before the file falls back to v1, then v2, as before.
+_DRONE_V3 = os.path.join(HERE, "weights", "hisup_drone_v3.pth")
 WEIGHTS = os.environ.get(
     "HISUP_WEIGHTS",
-    _DRONE_V1 if os.path.exists(_DRONE_V1) else _DRONE_V2)
+    _DRONE_V3 if os.path.exists(_DRONE_V3)
+    else _DRONE_V1 if os.path.exists(_DRONE_V1) else _DRONE_V2)
 # Which file is loaded, not which slot it sits in. The two drone checkpoints
 # want different input statistics, so the statistics have to follow the file:
 # a node that fell back to the previous checkpoint, or an operator who set
@@ -902,6 +909,10 @@ AREA_TASKS = {
                         "imagery as well as the drone survey, so it reads the "
                         "hazier older imagery far better than before and no "
                         "longer mistakes railway track for road."},
+    "parking": {"label": "Parking lot detection", "kind": "vector",
+                "note": "parking lots as polygons, each confirmed by the vehicles "
+                        "parked in it and kept off the streets. Needs the drone "
+                        "survey: a vehicle has to be visible at 6 cm"},
     "openplot": {"label": "Open plot detection", "kind": "vector",
                  "note": "vacant and undeveloped plots as separate polygons, each "
                          "with its own boundary and a confidence score"},
