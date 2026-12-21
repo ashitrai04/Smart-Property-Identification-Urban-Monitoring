@@ -43,10 +43,14 @@ WEIGHT_DIR = os.environ.get("BLDGCHANGE_WEIGHTS") or os.path.join(HERE, "weights
 # loaded so the caller can do that without guessing from the path.
 _SAT_V2 = os.path.join(WEIGHT_DIR, "hisup_sat_v2.pth")
 _SAT_V1 = os.path.join(WEIGHT_DIR, "hisup_finetuned.pth")
+_SAT_V3 = os.path.join(WEIGHT_DIR, "hisup_sat_v3.pth")
 HISUP_WEIGHTS = os.environ.get(
     "BLDGCHANGE_HISUP_WEIGHTS",
+    _SAT_V3 if os.path.exists(_SAT_V3) else
     _SAT_V2 if os.path.exists(_SAT_V2) else _SAT_V1)
-SAT_IS_V2 = os.path.basename(HISUP_WEIGHTS).lower() == os.path.basename(_SAT_V2).lower()
+# The ImageNet-normalised family: v2 and the V3 package's checkpoint.
+SAT_IS_V2 = os.path.basename(HISUP_WEIGHTS).lower() in (
+    os.path.basename(_SAT_V2).lower(), os.path.basename(_SAT_V3).lower())
 SAM3_WEIGHTS = os.path.join(WEIGHT_DIR, "sam3.1_multiplex_fp16.safetensors")
 # SAM 2.1, for the drone pipeline. A different job from SAM 3.1's: there the
 # model is told the word "building" and proposes buildings; here it is told
@@ -380,6 +384,9 @@ def extract_epoch_buildings(
     max_area_px=25_000,
     big_area_px=4_500,
     transform=None,
+    ndvi=None,
+    px_size_m=None,
+    post_filter=False,
 ):
     """Building footprints for one epoch of one macro-chunk, tile by tile.
 
@@ -580,4 +587,12 @@ def extract_epoch_buildings(
             tree = STRtree(final_polys)
     if with_scores:
         return list(zip(final_polys, final_scores))
+    # The V3 package's change pipeline ends extraction with the shadow /
+    # vegetation / shape filter and CAD regularisation. Asked for by the
+    # change runs; delineation applies the same filter itself afterwards.
+    if post_filter and final_polys:
+        from shadow_shape_filter import filter_and_regularize_buildings
+        final_polys, _ = filter_and_regularize_buildings(
+            final_polys, rgb, ndvi_map=ndvi, gsd_m=px_size_m or 0.30,
+            min_area_m2=12.0, regularize=True)
     return final_polys
