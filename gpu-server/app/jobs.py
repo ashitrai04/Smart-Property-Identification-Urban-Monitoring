@@ -4401,10 +4401,50 @@ def run_job(job):
             db.update_job(jid, status="cancelled", message="cancelled",
                           finished=time.time())
             return
+        if gpu.is_oom(e) and _oom_tries.get(jid, 0) < OOM_RETRIES:
+            # The card is shared: another user filling it is not this job's
+            # fault. Put it back in the queue (any server may take it) and
+            # make this server wait a little before claiming again, instead
+            # of recording a failure the user would have to resume by hand.
+            _oom_tries[jid] = _oom_tries.get(jid, 0) + 1
+            print("[worker] %s ran out of GPU memory (try %d of %d); back in "
+                  "the queue" % (jid, _oom_tries[jid], OOM_RETRIES), flush=True)
+            db.update_job(jid, status="queued", owner="", progress=0,
+                          message="waiting for GPU memory (the card is shared)")
+            _backoff[0] = time.time() + 90
+            return
         traceback.print_exc()
         db.update_job(jid, status="failed", message=str(e)[:500], finished=time.time())
     finally:
         gpu.release()
+
+
+# A shared card can be full for minutes at a time. Jobs that hit that are
+# queued again rather than failed, and a server does not take a new job while
+# its card has less than SP_MIN_FREE_GB free (its own cached blocks count as
+# free - they are released before the next job loads).
+OOM_RETRIES = int(os.environ.get("SP_OOM_RETRIES", "8"))
+MIN_FREE_GB = float(os.environ.get("SP_MIN_FREE_GB", "2"))
+_oom_tries = {}
+_backoff = [0.0]
+
+
+def _room_on_card():
+    """(enough, free_gb). Never raises; on a CPU box always enough."""
+    try:
+        import torch
+        if not torch.cuda.is_available() or os.environ.get("SEG_DEVICE", "").startswith("cpu"):
+            return True, None
+        i = torch.cuda.current_device()
+        want = os.environ.get("SEG_DEVICE", "")
+        if want.startswith("cuda:"):
+            i = int(want.split(":", 1)[1])
+        free, _ = torch.cuda.mem_get_info(i)
+        free += torch.cuda.memory_reserved(i) - torch.cuda.memory_allocated(i)
+        gb = free / 2**30
+        return gb >= MIN_FREE_GB, round(gb, 2)
+    except Exception:                                        # noqa: BLE001
+        return True, None
 
 
 def worker():
@@ -4417,6 +4457,7 @@ def worker():
     and the next one starts.
     """
     last_sweep = 0.0
+    waiting = False
     while not _stop.is_set():
         try:
             # Once a minute: free the jobs of any server that has stopped, so
@@ -4430,6 +4471,21 @@ def worker():
                               % (len(back), ", ".join(back[:8])), flush=True)
                 except Exception as e:                       # noqa: BLE001
                     print("[worker] orphan sweep failed: %s" % e, flush=True)
+            if time.time() < _backoff[0]:
+                _stop.wait(5)
+                continue
+            ok, free_gb = _room_on_card()
+            if not ok:
+                if not waiting:
+                    print("[worker] card has %.1f GB free (< %.1f); waiting before "
+                          "taking a job" % (free_gb, MIN_FREE_GB), flush=True)
+                waiting = True
+                _stop.wait(30)
+                continue
+            if waiting:
+                print("[worker] card has %.1f GB free again; taking jobs" % free_gb,
+                      flush=True)
+                waiting = False
             job = db.next_queued()
             if job:
                 run_job(job)

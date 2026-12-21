@@ -374,6 +374,16 @@ def _compose(p, rgb, gsd=None, specialists=None):
         try:
             q = fn(rgb, g)
         except Exception as e:                       # noqa: BLE001 - see below
+            # Out of memory on a SHARED card is temporary: another user
+            # filled it. Giving up the specialist for the rest of the process
+            # would quietly lower the quality of every later piece, so the job
+            # goes back in the queue instead (jobs.run_job requeues on OOM).
+            if isinstance(e, torch.cuda.OutOfMemoryError) or "out of memory" in str(e).lower():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                raise
             # Deliberately broad. A specialist is an improvement on one
             # class out of nine; losing it must cost that improvement and
             # nothing else. A missing file, a CUDA OOM beside two other
