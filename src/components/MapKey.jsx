@@ -32,6 +32,13 @@ const LABEL = {
     water_gained: "Water gained",
     water_lost: "Water lost",
     waterbodies_removed: "Removed water",
+    detected_buildings: "Buildings (detected)",
+    trees: "Trees", agriculture: "Agriculture", rangeland: "Rangeland & scrub",
+    bareland: "Bare land", developed: "Developed land", water_quality: "Water quality",
+    demolished_roads: "Removed roads", extended_roads: "Extended roads", widened_roads: "Widened roads",
+    altered_buildings: "Altered buildings", veg_gained: "Green cover gained",
+    veg_built_over: "Green cover built over", veg_bare: "Green cover now bare",
+    veg_lost: "Green cover lost", floor_growth: "Floors added", floor_removal: "Possible removal",
 };
 
 /*

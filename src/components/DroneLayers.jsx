@@ -34,7 +34,16 @@ const DETECTIONS = [
     // step-3 products: measured on the DSM/DTM, not predicted from the image
     { layer: "pothole_depth", label: "Pothole depth", sub: "measured from the DSM", color: C.pothole_depth, task: ["pothole"], minzoom: 16, icon: ScanSearch },
     { layer: "waterlog", label: "Waterlogging risk", sub: "ponding, slope and flow", color: C.waterlog, task: ["segment"], minzoom: 14, icon: Droplets },
-    { layer: "encroachment", label: "Encroachment", sub: "obstructions in the road", color: C.encroachment, task: ["segment"], minzoom: 15, icon: LandPlot },
+    { layer: "encroachment", label: "Encroachment", sub: "obstructions in the road, or water built over", color: C.encroachment, task: ["segment"], minzoom: 15, icon: LandPlot },
+    // District runs. The model's own footprints are a separate layer from
+    // "Buildings", which under the 2017 image is the municipal survey.
+    { layer: "detected_buildings", label: "Buildings (detected)", sub: "the model's footprints", color: C.detected_buildings, task: ["segment"], minzoom: 15, icon: Building2 },
+    { layer: "trees", label: "Trees", sub: "land use", color: C.trees, task: ["segment"], minzoom: 13, icon: LandPlot },
+    { layer: "agriculture", label: "Agriculture", sub: "land use", color: C.agriculture, task: ["segment"], minzoom: 13, icon: LandPlot },
+    { layer: "rangeland", label: "Rangeland & scrub", sub: "land use", color: C.rangeland, task: ["segment"], minzoom: 13, icon: LandPlot },
+    { layer: "bareland", label: "Bare land", sub: "land use", color: C.bareland, task: ["segment"], minzoom: 13, icon: LandPlot },
+    { layer: "developed", label: "Developed land", sub: "land use", color: C.developed, task: ["segment"], minzoom: 13, icon: LandPlot },
+    { layer: "water_quality", label: "Water quality", sub: "water graded from Sentinel-2", color: C.water_quality, task: ["segment"], minzoom: 12, icon: Droplets },
 ];
 // Districts with their own drone section in the rail (kept out of "Server imagery").
 // Change detection between two dates (task "change", stored on the newer image).
@@ -44,6 +53,16 @@ const CHANGES = [
     { layer: "new_roads", label: "New roads", color: C.new_roads, task: ["change"], minzoom: 13, icon: Route },
     { layer: "water_gained", label: "Water gained", color: C.water_gained, task: ["change"], minzoom: 12, icon: Droplets },
     { layer: "water_lost", label: "Water lost", color: C.water_lost, task: ["change"], minzoom: 12, icon: Droplets },
+    { layer: "demolished_roads", label: "Removed roads", color: C.demolished_roads, task: ["change"], minzoom: 13, icon: Route },
+    { layer: "extended_roads", label: "Extended roads", color: C.extended_roads, task: ["change"], minzoom: 13, icon: Route },
+    { layer: "widened_roads", label: "Widened roads", color: C.widened_roads, task: ["change"], minzoom: 13, icon: Route },
+    { layer: "altered_buildings", label: "Altered buildings", sub: "enlarged, reduced or redeveloped", color: C.altered_buildings, task: ["change"], minzoom: 13, icon: Building2 },
+    { layer: "veg_gained", label: "Green cover gained", color: C.veg_gained, task: ["change"], minzoom: 13, icon: LandPlot },
+    { layer: "veg_built_over", label: "Green cover built over", color: C.veg_built_over, task: ["change"], minzoom: 13, icon: LandPlot },
+    { layer: "veg_bare", label: "Green cover now bare", color: C.veg_bare, task: ["change"], minzoom: 13, icon: LandPlot },
+    { layer: "veg_lost", label: "Green cover lost", sub: "replacement unclear", color: C.veg_lost, task: ["change"], minzoom: 13, icon: LandPlot },
+    { layer: "floor_growth", label: "Floors added", sub: "since the 2017 survey", color: C.floor_growth, task: ["change"], minzoom: 14, icon: Building2 },
+    { layer: "floor_removal", label: "Possible removal", sub: "lower than the 2017 survey", color: C.floor_removal, task: ["change"], minzoom: 14, icon: Building2 },
 ];
 
 export const DRONE_DISTRICTS = ["ongole", "guntur"];

@@ -55,6 +55,25 @@ export const LAYER_COLOUR = {
     water_gained: "#06B6D4",       // cyan - kept distinct from waterbodies
     water_lost: "#B45309",         // brown - a tank that dried or was filled
 
+    // --- district runs: model detections and the other change verdicts ----
+    detected_buildings: "#E879F9",  // orchid - the model's footprints, beside the survey's magenta
+    trees: "#16A34A",               // land-use classes, green to grey
+    agriculture: "#65A30D",
+    rangeland: "#CABF6A",
+    bareland: "#D6A06B",
+    developed: "#A1A1AA",
+    water_quality: "#0EA5E9",       // the water the quality grades were read over
+    demolished_roads: "#B91C1C",    // road change: gone / longer / wider
+    extended_roads: "#FDE68A",
+    widened_roads: "#F59E0B",
+    altered_buildings: "#F0ABFC",   // enlarged, reduced or redeveloped
+    veg_gained: "#4ADE80",
+    veg_built_over: "#E11D48",
+    veg_bare: "#D97706",
+    veg_lost: "#9333EA",
+    floor_growth: "#F43F5E",        // floors added since the 2017 survey
+    floor_removal: "#FB923C",
+
     // --- other -----------------------------------------------------------
     waterbodies_removed: "#94A3B8", // slate - cleaned out of a refined result
     boundary: "#CCFF00",
