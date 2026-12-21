@@ -196,9 +196,12 @@ export default function GpuNodesMenu({ tight, tiny }) {
                         <div className="px-3 pb-1 pt-0.5 text-[9px] uppercase tracking-[0.14em]"
                              style={{ color: "var(--text-mute)" }}>
                             Queue on {servingHost || "the serving machine"}
+                            {Array.isArray(queue) && queue.length > 0 ? ` · ${queue.length}` : ""}
                         </div>
 
-                        <div className="px-3 pb-1 text-[11px]" style={{ color: "var(--text-dim)" }}>
+                        {/* Scrolls: a large area runs as dozens of pieces, and
+                            the list must not push the Cancel button off screen. */}
+                        <div className="max-h-[260px] overflow-y-auto px-3 pb-1 text-[11px]" style={{ color: "var(--text-dim)" }}>
                             {queue === undefined
                                 ? "Checking…"
                                 : queue === "error"
