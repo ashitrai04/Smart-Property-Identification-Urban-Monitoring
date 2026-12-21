@@ -22,6 +22,14 @@ _local = threading.local()
 # of the server that accepted it and only that server runs it. Unset is the
 # default queue, which also owns every job from before this existed.
 QUEUE = os.environ.get("SP_QUEUE", "").strip()
+# Which server process holds a running job. Several servers share one queue
+# (several per card, both cards), so "requeue the running jobs after a
+# restart" has to mean THIS server's running jobs: requeueing a neighbour's
+# would run it twice. A server keeps its owner name across restarts (it is
+# set by whoever starts it, from its port), so a restarted server still finds
+# the jobs it was running when it went down. Unset is the first server, which
+# also owns every job from before this column existed.
+OWNER = os.environ.get("SP_OWNER", "").strip()
 _MINE = "coalesce(json_extract(params, '$._queue'), '') = ?"
 
 SCHEMA = """
@@ -74,11 +82,15 @@ def conn():
 
 def init():
     conn().executescript(SCHEMA)
-    # A restart interrupts running jobs; put them back in the queue.
-    # Only this server's own: requeueing the other card's running job makes
-    # it run twice, once on each card.
+    try:
+        conn().execute("ALTER TABLE jobs ADD COLUMN owner TEXT")
+    except sqlite3.OperationalError:
+        pass                                    # already there - another server added it
+    # A restart interrupts running jobs; put them back in the queue - only the
+    # ones THIS server was running (see OWNER).
     conn().execute("UPDATE jobs SET status='queued', message='requeued after restart' "
-                   "WHERE status='running' AND " + _MINE, (QUEUE,))
+                   "WHERE status='running' AND coalesce(owner, '') = ? AND " + _MINE,
+                   (OWNER, QUEUE))
     conn().commit()
 
 
@@ -176,8 +188,8 @@ def next_queued():
                         " ORDER BY created LIMIT 1", (QUEUE,)).fetchone()
         if row is None:
             return None
-        won = c.execute("UPDATE jobs SET status='running' WHERE id=? AND status='queued'",
-                        (row["id"],)).rowcount
+        won = c.execute("UPDATE jobs SET status='running', owner=? WHERE id=? AND status='queued'",
+                        (OWNER, row["id"])).rowcount
         c.commit()
         if won:
             return _row(row)

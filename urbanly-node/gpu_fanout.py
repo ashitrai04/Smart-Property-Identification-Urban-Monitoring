@@ -97,9 +97,27 @@ def status():
     return 0
 
 
+def _free_gb():
+    """{card: free GB} from nvidia-smi, without touching CUDA here."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.free",
+                              "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=20).stdout
+        return {int(a): int(b) / 1024.0 for a, b in
+                (l.split(",") for l in out.strip().splitlines() if "," in l)}
+    except Exception:                                         # noqa: BLE001
+        return {}
+
+
+# What one more server is assumed to need once it has loaded the models a
+# district or webapp job uses. Building delineation with SAM is the largest.
+SERVER_GB = float(os.environ.get("UN_SERVER_GB", "8"))
+
+
 def up(args):
     cards = _cards()
-    if len(cards) < 2:
+    per_card = max(1, int(args.per_card))
+    if len(cards) < 2 and per_card < 2:
         print("only %d card here; nothing to fan out to" % len(cards))
         return 1
     rows = _servers()
@@ -118,23 +136,38 @@ def up(args):
     taken = {p for _pid, _a, p in rows if p}
     LOGS.mkdir(parents=True, exist_ok=True)
 
-    # The card the first server ended up on, so the extras take the others.
+    # The card the first server ended up on. The PHYSICAL card: under
+    # CUDA_VISIBLE_DEVICES every server sees its own card as cuda:0, so the
+    # torch index says nothing about which card that is.
     h = _health(first_port) if first_port else None
-    first_dev = ((h or {}).get("gpu") or {}).get("device") or "cuda:0"
+    g0 = (h or {}).get("gpu") or {}
+    first_dev = g0.get("physical") or g0.get("device") or "cuda:0"
     try:
         first_idx = int(first_dev.split(":", 1)[1])
     except Exception:                                         # noqa: BLE001
         first_idx = 0
     print("server on port %s is using %s" % (first_port, first_dev))
 
+    # Slots: per_card servers on every card, the first server being slot 0 of
+    # its card. Ports are fixed per slot (8800 + card + 2*slot), so running
+    # --up again starts only the slots that are missing.
+    free = _free_gb()
+    plan = [(slot, idx) for slot in range(per_card) for idx in cards
+            if not (idx == first_idx and slot == 0)]
     started = []
-    for idx in cards:
-        if idx == first_idx:
+    for slot, idx in plan:
+        port = BASE_PORT + idx + 2 * slot
+        if port in taken:
+            print("port %d (cuda:%d slot %d) is already serving" % (port, idx, slot))
             continue
-        port = BASE_PORT + idx
-        while port in taken:
-            port += 1
+        if free and free.get(idx, 0.0) < args.min_free_gb:
+            print("cuda:%d has %.1f GB free, under %.0f GB - not starting slot %d "
+                  "there (other users need the card too)"
+                  % (idx, free.get(idx, 0.0), args.min_free_gb, slot))
+            continue
         taken.add(port)
+        if free:
+            free[idx] = free.get(idx, 0.0) - SERVER_GB
 
         argv = list(first_argv)
         for i, a in enumerate(argv):
@@ -149,10 +182,13 @@ def up(args):
         # nobody remembered.
         env["CUDA_VISIBLE_DEVICES"] = str(idx)
         env["URBANLY_PHYSICAL_GPU"] = str(idx)
-        # Its own job queue, so the two cards never run each other's work.
-        env["SP_QUEUE"] = "cuda%d" % idx
+        # One shared queue - every server takes the next job, so webapp jobs
+        # run on whichever card is free - and its own owner name, so a
+        # restart requeues only the jobs THIS server was running.
+        env.pop("SP_QUEUE", None)
+        env["SP_OWNER"] = "port%d" % port
         env.pop("SEG_DEVICE", None)
-        log = LOGS / ("models_cuda%d.log" % idx)
+        log = LOGS / ("models_cuda%d_%d.log" % (idx, port))
         fh = open(log, "ab", buffering=0)
         p = subprocess.Popen(argv, cwd=str(GPU_DIR), env=env,
                              stdout=fh, stderr=fh, start_new_session=True)
@@ -225,6 +261,10 @@ def main():
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--up", action="store_true")
     ap.add_argument("--down", action="store_true")
+    ap.add_argument("--per-card", type=int, default=int(os.environ.get("UN_PER_CARD", "1")),
+                    help="model servers per card (default 1)")
+    ap.add_argument("--min-free-gb", type=float, default=float(os.environ.get("UN_MIN_FREE_GB", "12")),
+                    help="do not start a server on a card with less free memory than this")
     a = ap.parse_args()
     if a.down:
         sys.exit(down())
