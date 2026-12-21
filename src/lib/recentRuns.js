@@ -1,5 +1,5 @@
 /*
- * The last fifty model runs, kept so one click puts a finished result back
+ * Every model run - nothing is dropped automatically, only by Delete - kept so one click puts a finished result back
  * on the map exactly as it came out - and the same list on every device.
  *
  * A run already survives on the node that produced it: the job keeps its
@@ -19,7 +19,8 @@
  */
 const KEY = "urbanly.recentRuns.v1";
 
-export const MAX_RUNS = 50;
+// No limit: every run is kept until it is deleted by hand.
+export const MAX_RUNS = Infinity;
 
 function read() {
     try {
@@ -33,8 +34,16 @@ function read() {
 
 function write(rows) {
     try {
-        localStorage.setItem(KEY, JSON.stringify(rows.slice(0, MAX_RUNS)));
-    } catch { /* a full or disabled store is not worth failing a run over */ }
+        localStorage.setItem(KEY, JSON.stringify(rows));
+        return;
+    } catch { /* full: keep every run, but lighter - see below */ }
+    // A browser gives a site a few megabytes. When the list outgrows that,
+    // the older runs are kept here without their drawn outline (the shared
+    // list on the server still has it), rather than any run being dropped.
+    try {
+        localStorage.setItem(KEY, JSON.stringify(
+            rows.map((r, i) => (i < 100 ? r : { ...r, aoi: null }))));
+    } catch { /* a disabled store is not worth failing a run over */ }
 }
 
 const newestFirst = (a, b) => (b.when || 0) - (a.when || 0);
@@ -68,7 +77,7 @@ export function rememberRun(run) {
     });
     rows.sort(newestFirst);
     write(rows);
-    return rows.slice(0, MAX_RUNS);
+    return rows;
 }
 
 /** Patch one run in the local copy (e.g. after publishing it). */
@@ -129,7 +138,7 @@ export async function syncRuns(base) {
     const byId = new Map(shared.map((r) => [r.jobId, r]));
     const onlyHere = local.filter((r) => !byId.has(r.jobId));
     for (const r of onlyHere) byId.set(r.jobId, r);
-    const merged = [...byId.values()].sort(newestFirst).slice(0, MAX_RUNS);
+    const merged = [...byId.values()].sort(newestFirst);
     write(merged);
     for (const r of onlyHere) await pushRun(base, r);
     return merged;

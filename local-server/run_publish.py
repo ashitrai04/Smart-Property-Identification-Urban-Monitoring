@@ -28,7 +28,8 @@ import warnings
 from pathlib import Path
 
 RUNS_KEY = "runtime/recent_runs.json"
-RUNS_MAX = 50
+# No limit: every run is kept until it is deleted by hand.
+RUNS_MAX = None
 _lock = threading.Lock()
 
 # What a stored run may carry, and how long each text field may be. The list
@@ -93,7 +94,7 @@ class Store:
             return []
 
     def _write(self, rows):
-        body = json.dumps(rows[:RUNS_MAX]).encode()
+        body = json.dumps(rows).encode()
         if self._r2:
             s3, bucket = self._r2
             s3.put_object(Bucket=bucket, Key=RUNS_KEY, Body=body,
@@ -116,7 +117,7 @@ class Store:
             rows.insert(0, run)
             rows.sort(key=lambda r: -(r.get("when") or 0))
             self._write(rows)
-            return rows[:RUNS_MAX]
+            return rows
 
     def update(self, jid, **fields):
         with _lock:
