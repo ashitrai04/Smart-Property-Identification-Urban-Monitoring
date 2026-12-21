@@ -140,6 +140,8 @@ LAYER_RULES = [
     ("waterbodies",       r"water|lake|tank|pond|canal|river"),
     ("openareas",         r"open|vacant|plot|barren|empty"),
 ]
+# Land-use classes that share a name with a detection layer get their own.
+LANDUSE_KIND = {"building": "lu_built", "road": "lu_road", "water": "lu_water"}
 CHANGE_LAYERS = {"altered_buildings", "veg_gained", "veg_built_over", "veg_bare",
                  "veg_lost", "floor_growth", "floor_removal",
                  "new_buildings", "removed_buildings", "new_roads",
@@ -241,6 +243,12 @@ def _vector_layers(p):
             continue
         # name the layer from the file name first, falling back to the layer name
         norm = _layer_of(Path(p).stem) or _layer_of(ln)
+        # A land-use file's building, road and water classes are areas of a
+        # classified raster, not the footprints, carriageways and water
+        # bodies those layer kinds mean. Filed as "buildings" they replaced
+        # the empty footprint layer under the 2026 image with land-use blobs.
+        if re.search(r"land[_\- ]?(use|cover)", Path(p).stem, re.I):
+            norm = LANDUSE_KIND.get(ln.lower(), norm)
         out.append({"src_layer": ln, "layer": norm, "bounds": [float(v) for v in b],
                     "features": int(info.get("features") or 0),
                     "gtype": str(info.get("geometry_type") or ""),
