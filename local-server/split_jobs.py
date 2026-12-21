@@ -252,6 +252,39 @@ class SplitRuns:
             with self.lock:
                 self._save(m)
 
+    def resume(self, pid):
+        """Run the pieces of a cancelled or failed split run that did not finish.
+
+        Finished pieces are kept; only the rest are queued again, as new jobs.
+        """
+        m = self.get(pid)
+        if not m:
+            return None
+        if m["status"] in ("running", "merging"):
+            return {"id": pid, "status": "running"}
+        again = 0
+        for p in m["parts"]:
+            if p["status"] in ("cancelled", "failed", "queued", "running"):
+                p["job"] = _http(self.gpu + "/area", dict(m["payload"], aoi=self._feature(p["ask"])))["id"]
+                p.update(status="queued", progress=0.0, tries=1)
+                p.pop("why", None)
+                again += 1
+        if not again and m["status"] == "done":
+            return {"id": pid, "status": "done"}
+        m["status"], m["message"] = "running", None
+        m.pop("stats", None)
+        out = self._dir(pid) / "results.gpkg"
+        if out.exists():
+            out.unlink()
+        for f in ("classes.tif",):
+            q = self._dir(pid) / f
+            if q.exists():
+                q.unlink()
+        self.tile_cache.clear()
+        with self.lock:
+            self._save(m)
+        return {"id": pid, "status": "queued", "pieces_resumed": again}
+
     def cancel(self, pid):
         m = self.get(pid)
         if not m:

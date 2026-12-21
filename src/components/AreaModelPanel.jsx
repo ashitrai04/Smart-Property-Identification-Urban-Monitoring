@@ -3340,6 +3340,29 @@ function RecentRunRow({ run, replaying, onReplay, onChange, onError }) {
                     {link(`${base}/results/${jid}/download`, "GeoPackage")}
                     {DATAMODEL_EXPORT.has(run.task) && link(`${base}/results/${jid}/datamodel.zip`, "Shapefile")}
                     {(run.kind === "raster" || RASTER_EXPORT.has(run.task)) && link(`${base}/results/${jid}/classes.tif`, "GeoTIFF")}
+                    {(run.status === "failed" || run.status === "cancelled") && (
+                        <button type="button" disabled={!!busy}
+                                className="rounded px-1.5 py-0.5"
+                                style={{ background: "var(--surface-3)", color: "var(--signal)" }}
+                                title="Run it again - a large area reruns only the pieces that did not finish"
+                                onClick={async () => {
+                                    setBusy("resume");
+                                    try {
+                                        const r = await fetch(`${base}/area/${jid}/resume`, { method: "POST" });
+                                        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                                        const row = { ...run, status: "running", why: undefined, count: null, when: run.when };
+                                        onChange(rememberRun(row));
+                                        pushRun(base, row);
+                                        onError("");
+                                    } catch (e) {
+                                        onError(`Could not resume it: ${e.message}`);
+                                    } finally {
+                                        setBusy("");
+                                    }
+                                }}>
+                            {busy === "resume" ? "…" : "Resume"}
+                        </button>
+                    )}
                     <button type="button" onClick={toggleLayers} disabled={!!busy}
                             className="ml-auto rounded px-1.5 py-0.5"
                             style={{ background: "var(--surface-3)", color: run.publishedAs ? "var(--text-dim)" : "var(--signal)" }}

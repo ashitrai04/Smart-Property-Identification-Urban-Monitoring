@@ -786,6 +786,8 @@ async def _area_routes(request: Request, rest: str = ""):
             st = sj.live(head)
         elif tail == "cancel":
             st = sj.cancel(head)
+        elif tail == "resume":
+            st = await run_in_threadpool(sj.resume, head)
         elif tail == "result.geojson":
             if not sj.get(head) or sj.get(head)["status"] != "done":
                 raise HTTPException(409, "that run is not finished")
