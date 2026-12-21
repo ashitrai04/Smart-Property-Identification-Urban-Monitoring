@@ -62,6 +62,7 @@ export const LAYER_COLOUR = {
     rangeland: "#CABF6A",
     bareland: "#D6A06B",
     developed: "#A1A1AA",
+    parking: "#F59E0B",             // amber - parking lots, confirmed by parked vehicles
     lu_built: "#C084FC",            // land-use built-up area, not footprints
     lu_road: "#94A3B8",
     lu_water: "#60A5FA",

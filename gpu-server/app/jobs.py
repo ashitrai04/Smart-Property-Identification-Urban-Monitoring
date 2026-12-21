@@ -4370,6 +4370,8 @@ def run_job(job):
             res = _run_waterchange(job, img, out_dir, kind="vegetation")
         elif job["task"] == "openplot":
             res = _run_openplot(job, img, out_dir)
+        elif job["task"] == "parking":
+            res = _run_parking(job, img, out_dir)
         elif job["task"] == "pothole":
             res = _run_pothole(job, img, out_dir)
         elif job["task"] == "refine":
@@ -4496,6 +4498,8 @@ _RESIDENT = [
     # so these must be droppable like anything else.
     ("bldgchange_arch", "_HISUP"),
     ("bldgchange_arch", "_SAM"),
+    # The parking UNet and its vehicle verifier, in one dict.
+    ("parking", "_models"),
 ]
 
 
@@ -4519,6 +4523,7 @@ _KEEPS = {
     "buildingchange": ("bldgchange_arch", "buildings"),
     "vegchange": ("landcover", "roadnet", "buildings_dino"),
     "openplot": ("openplot",),
+    "parking": ("parking",),
     "pothole": ("pothole", "inference"),
 }
 
@@ -5221,3 +5226,34 @@ def _run_openplot(job, img, out_dir):
                                 "instead. Every plot says which, in "
                                 "`boundary`.")) if reg_tally else
                                 {"state": "off"}}}
+
+
+def _run_parking(job, img, out_dir):
+    """Parking lots in the drawn area - the parking bundle's hybrid v4. See parking.py."""
+    import parking as PK
+    params = job.get("params") or {}
+    if not PK.available():
+        raise ValueError("the parking weights are not on this server (weights/parking/)")
+    with rasterio.open(img["cog_path"]) as src:
+        if not src.crs or not src.crs.is_projected:
+            raise ValueError("parking detection needs projected imagery")
+        aoi = _aoi_in_crs(params.get("aoi"), src.crs)
+        if aoi is None:
+            raise ValueError("parking detection runs inside a drawn area: pass an aoi")
+        db.update_job(job["id"], stats={"model": "parking"})
+        sink = _Sink(out_dir / "results.gpkg", src.crs)
+        lots = _on_gpu(job["id"], lambda: PK.detect(
+            src, aoi, cancelled=lambda: _cancelled(job["id"]),
+            progress=lambda f: _progress(job["id"], f)))
+        if lots is None:
+            return None
+        if lots:
+            sink.add("parking", [g for g, _ in lots],
+                     [dict(p, captured=img.get("captured")) for _, p in lots])
+    total = round(sum(p["area_m2"] for _, p in lots), 1)
+    return {"layers": sink.counts,
+            "stats": {"model": "parking", "features": {"parking": len(lots)},
+                      "lots": len(lots), "area_m2": total,
+                      "note": ("Parking surface found at 0.20 m, kept where it is "
+                               "not a street and holds at least two vehicles "
+                               "seen at 0.06 m; lots closer than 10 m merged.")}}

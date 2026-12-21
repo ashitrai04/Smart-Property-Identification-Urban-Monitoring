@@ -33,6 +33,7 @@ const LABEL = {
     water_lost: "Water lost",
     waterbodies_removed: "Removed water",
     detected_buildings: "Buildings (detected)",
+    parking: "Parking lots",
     lu_built: "Built-up area (land use)", lu_road: "Road area (land use)", lu_water: "Water area (land use)",
     trees: "Trees", agriculture: "Agriculture", rangeland: "Rangeland & scrub",
     bareland: "Bare land", developed: "Developed land", water_quality: "Water quality",

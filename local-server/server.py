@@ -98,6 +98,7 @@ LAYER_RULES = [
     # survey, and two files offering one kind show only the larger.
     # Also a building run published from the webapp's Recent runs (tag "det").
     ("detected_buildings", r"^ongole_(2017|2026_sat_aligned|ori_drone|drone)_buildings$|_run_[a-z0-9]+_det$"),
+    ("parking",            r"parking|_run_[a-z0-9]+_prk$"),
     ("altered_buildings",  r"bchg[_\- ]*(expanded|reduced|redeveloped)"),
     ("veg_gained",         r"vegchg[_\- ]*gained"),
     ("veg_built_over",     r"vegchg[_\- ]*built[_\- ]*over"),
@@ -717,8 +718,86 @@ async def _proxy(request, path):
                              media_type=resp.headers.get("content-type"))
 
 
+# ── large areas: split across every model server, rejoined ───────
+# See split_jobs.py. An area above SPLIT_KM2 is run as pieces and answered
+# here as one job; anything smaller goes to the model server untouched.
+import split_jobs as _SJ                                     # noqa: E402
+
+_SPLIT = {"m": None}
+
+
+def _splits():
+    if _SPLIT["m"] is None:
+        _SPLIT["m"] = _SJ.SplitRuns(DATA_DIR, GPU_SERVER)
+    return _SPLIT["m"]
+
+
+async def _proxy_body(request, path, raw):
+    """_proxy, for a request whose body has already been read."""
+    import httpx
+    url = f"{GPU_SERVER}{path}"
+    if request.url.query:
+        url += f"?{request.url.query}"
+    skip = {"host", "content-length", "connection", "keep-alive", "transfer-encoding"}
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in skip}
+    headers.setdefault("accept-encoding", "identity")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(GPU_TIMEOUT, connect=30.0)) as client:
+        try:
+            resp = await client.request(request.method, url, headers=headers, content=raw)
+        except Exception as e:
+            return JSONResponse({"detail": f"The model server is not reachable at {GPU_SERVER}. "
+                                           f"({type(e).__name__})"}, status_code=503)
+    drop = {"transfer-encoding", "connection", "keep-alive", "content-encoding", "content-length"}
+    return Response(resp.content, status_code=resp.status_code,
+                    headers={k: v for k, v in resp.headers.items() if k.lower() not in drop},
+                    media_type=resp.headers.get("content-type"))
+
+
 @app.api_route("/area", methods=["POST", "OPTIONS"])
+async def _area_submit(request: Request):
+    if request.method != "POST":
+        return await _proxy(request, request.url.path)
+    raw = await request.body()
+    try:
+        payload = json.loads(raw or b"{}")
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        try:
+            started = await run_in_threadpool(_splits().maybe_split, payload)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except Exception as e:
+            raise HTTPException(502, f"could not start the pieces of that area: {str(e)[:200]}")
+        if started:
+            return started
+    return await _proxy_body(request, request.url.path, raw)
+
+
 @app.api_route("/area/{rest:path}", methods=["GET", "POST", "OPTIONS"])
+async def _area_routes(request: Request, rest: str = ""):
+    head = rest.split("/", 1)[0]
+    if _SJ.SplitRuns.is_split(head):
+        sj = _splits()
+        tail = rest[len(head):].strip("/")
+        if tail == "":
+            st = sj.status(head)
+        elif tail == "live":
+            st = sj.live(head)
+        elif tail == "cancel":
+            st = sj.cancel(head)
+        elif tail == "result.geojson":
+            if not sj.get(head) or sj.get(head)["status"] != "done":
+                raise HTTPException(409, "that run is not finished")
+            return JSONResponse(await run_in_threadpool(sj.geojson, head))
+        else:
+            raise HTTPException(404, "not a route of a split run")
+        if st is None:
+            raise HTTPException(404, "no such job")
+        return JSONResponse(st)
+    return await _proxy(request, request.url.path)
+
+
 @app.api_route("/hisup/{rest:path}", methods=["GET", "POST", "OPTIONS"])
 @app.api_route("/roadnet/{rest:path}", methods=["GET", "POST", "OPTIONS"])
 @app.api_route("/pothole/{rest:path}", methods=["GET", "POST", "OPTIONS"])
@@ -765,6 +844,31 @@ async def _proxy_prefixed(request: Request, rest: str = ""):
 @app.api_route("/results/{jid}/datamodel.zip", methods=["GET", "OPTIONS"])
 @app.api_route("/results/{jid}/datamodel/report", methods=["GET", "OPTIONS"])
 async def _proxy_results(request: Request, jid: str = "", z: str = "", x: str = "", y: str = ""):
+    if _SJ.SplitRuns.is_split(jid):
+        sj, path = _splits(), request.url.path
+        if path.endswith("/legend"):
+            d = await run_in_threadpool(sj.legend, jid)
+            return JSONResponse(d) if d is not None else JSONResponse({"detail": "no such job"}, 404)
+        if path.endswith(".png"):
+            data = await run_in_threadpool(sj.tile, jid, int(z), int(x), int(y))
+            return Response(data, media_type="image/png") if data else Response(status_code=204)
+        if path.endswith("classes.tif"):
+            p = await run_in_threadpool(sj.classes_tif, jid)
+            if not p:
+                raise HTTPException(404, "this run has no class raster")
+            return FileResponse(p, filename=f"{jid}_classes.tif", media_type="image/tiff")
+        if path.endswith("datamodel.zip"):
+            data = await run_in_threadpool(sj.shapefile_zip, jid)
+            if not data:
+                raise HTTPException(404, "no results yet")
+            return Response(data, media_type="application/zip",
+                            headers={"Content-Disposition": f'attachment; filename="{jid}_shapefile.zip"'})
+        if path.endswith("datamodel.gpkg"):
+            p = sj.gpkg(jid)
+            if not p:
+                raise HTTPException(404, "no results yet")
+            return FileResponse(p, filename=f"{jid}.gpkg")
+        raise HTTPException(404, "not available for a split run")
     return await _proxy(request, request.url.path)
 
 
@@ -880,6 +984,8 @@ async def result_layer_route(request: Request, jid: str, layer: str,
     blocks, so it goes to the threadpool it would have run in anyway had
     this stayed a sync route.
     """
+    if _SJ.SplitRuns.is_split(jid):
+        return JSONResponse(await run_in_threadpool(_splits().geojson, jid, layer))
     if not await run_in_threadpool(_knows_layer, jid, layer):
         return await _proxy(request, request.url.path)
     return await run_in_threadpool(_result_layer_local, jid, layer,
@@ -978,6 +1084,11 @@ async def result_download(request: Request, jid: str):
     Ours first, because it costs a dictionary lookup; the proxy only runs
     when the id is not a folder layer.
     """
+    if _SJ.SplitRuns.is_split(jid):
+        p = _splits().gpkg(jid)
+        if not p:
+            raise HTTPException(404, "no vector results yet")
+        return FileResponse(p, filename=f"{jid}.gpkg")
     job = next((j for j in refresh()["jobs"] if j["id"] == jid), None)
     if job and job.get("_sources"):
         p = next(iter(job["_sources"].values()))["path"]
@@ -1150,8 +1261,11 @@ def runs_publish(jid: str):
     """List a finished run under the image it was run on."""
     if not _JID.fullmatch(jid):
         raise HTTPException(400, "bad job id")
+    split = _SJ.SplitRuns.is_split(jid)
     try:
-        job = _model_json(f"/jobs/{jid}")
+        job = _splits().job_row(jid) if split else _model_json(f"/jobs/{jid}")
+        if job is None:
+            raise KeyError(jid)
     except Exception:
         raise HTTPException(404, "the model server does not have that run")
     if job.get("status") != "done":
@@ -1174,7 +1288,16 @@ def runs_publish(jid: str):
         raise HTTPException(404, "no image in the data folder matches the one that run used")
     tmp = None
     try:
-        tmp = _RP.fetch_to_temp(f"{GPU_SERVER}/results/{jid}/download")
+        if split:
+            import shutil as _sh
+            src = _splits().gpkg(jid)
+            if not src:
+                raise RuntimeError("the joined result is not written yet")
+            fd, tmp = __import__("tempfile").mkstemp(suffix=".gpkg")
+            os.close(fd)
+            _sh.copyfile(src, tmp)
+        else:
+            tmp = _RP.fetch_to_temp(f"{GPU_SERVER}/results/{jid}/download")
         files = _RP.publish(tmp, job.get("task"), jid, host["name"], DATA_DIR,
                             date=params.get("date"))
     except Exception as e:

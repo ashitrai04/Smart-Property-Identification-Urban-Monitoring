@@ -77,3 +77,6 @@ urbanly-node.zip
 # Remote host addresses for local-server/remote.bat - per-machine, and this
 # repo is public. Copy remotes.local.cmd.example to remotes.local.cmd.
 local-server/remotes.local.cmd
+
+# Parking model data travels with its weights, not in the repo
+gpu-server/weights/parking/
