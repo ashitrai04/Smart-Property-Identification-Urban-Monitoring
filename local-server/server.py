@@ -96,7 +96,8 @@ LAYER_RULES = [
     # The model's building detections get their own kind: under the 2017
     # image a plain "buildings" layer is the 48,968-building municipal
     # survey, and two files offering one kind show only the larger.
-    ("detected_buildings", r"^ongole_(2017|2026_sat_aligned|ori_drone|drone)_buildings$"),
+    # Also a building run published from the webapp's Recent runs (tag "det").
+    ("detected_buildings", r"^ongole_(2017|2026_sat_aligned|ori_drone|drone)_buildings$|_run_[a-z0-9]+_det$"),
     ("altered_buildings",  r"bchg[_\- ]*(expanded|reduced|redeveloped)"),
     ("veg_gained",         r"vegchg[_\- ]*gained"),
     ("veg_built_over",     r"vegchg[_\- ]*built[_\- ]*over"),
@@ -1094,6 +1095,117 @@ def raw_file(rel: str, request: Request):
     _raw_auth(request)
     p = _raw_resolve(rel)
     return FileResponse(p, filename=p.name, media_type="application/octet-stream")
+
+
+# ── recent runs, shared; and publishing a run under its image ────
+#
+# See run_publish.py. The list is one document in R2 (or a file here when R2
+# is not configured), so every browser and every serving host shows the same
+# runs. Publishing copies a finished run's GeoPackage into the data folder
+# under the name of the image it was run on, so it is listed under that image
+# and no other. Nothing here runs a model or changes a result.
+import run_publish as _RP                                     # noqa: E402
+
+_RUNS = {"store": None}
+_JID = re.compile(r"[A-Za-z0-9_\-]{4,40}")
+
+
+def _runs_store():
+    if _RUNS["store"] is None:
+        _RUNS["store"] = _RP.Store(DATA_DIR)
+    return _RUNS["store"]
+
+
+def _model_json(path):
+    import urllib.request
+    with urllib.request.urlopen(f"{GPU_SERVER}{path}", timeout=60) as r:
+        return json.load(r)
+
+
+@app.get("/runs")
+def runs_list():
+    st = _runs_store()
+    return {"runs": st.list(), "store": st.where, "max": _RP.RUNS_MAX}
+
+
+@app.post("/runs")
+async def runs_add(request: Request):
+    try:
+        body = await request.json()
+        rows = await run_in_threadpool(_runs_store().add, body)
+    except ValueError:
+        raise HTTPException(400, "that is not a run")
+    return {"runs": rows}
+
+
+@app.delete("/runs/{jid}")
+def runs_remove(jid: str):
+    if not _JID.fullmatch(jid):
+        raise HTTPException(400, "bad job id")
+    return {"runs": _runs_store().remove(jid)}
+
+
+@app.post("/runs/{jid}/publish")
+def runs_publish(jid: str):
+    """List a finished run under the image it was run on."""
+    if not _JID.fullmatch(jid):
+        raise HTTPException(400, "bad job id")
+    try:
+        job = _model_json(f"/jobs/{jid}")
+    except Exception:
+        raise HTTPException(404, "the model server does not have that run")
+    if job.get("status") != "done":
+        raise HTTPException(409, f"that run is {job.get('status')}, not done")
+    params = job.get("params") or {}
+    if isinstance(params, str):
+        try:
+            params = json.loads(params)
+        except ValueError:
+            params = {}
+    # A two-date run belongs to the LATER image: a 2017 -> 2026 change is a
+    # finding about 2026, and is listed there and nowhere else.
+    img_id = params.get("imagery_id_b") or job.get("imagery_id")
+    try:
+        img = _model_json(f"/imagery/{img_id}")
+    except Exception:
+        raise HTTPException(404, "the image that run used is not on the model server")
+    host = _RP.host_image(img, refresh()["imagery"])
+    if not host:
+        raise HTTPException(404, "no image in the data folder matches the one that run used")
+    tmp = None
+    try:
+        tmp = _RP.fetch_to_temp(f"{GPU_SERVER}/results/{jid}/download")
+        files = _RP.publish(tmp, job.get("task"), jid, host["name"], DATA_DIR,
+                            date=params.get("date"))
+    except Exception as e:
+        raise HTTPException(502, f"could not copy that run's result: {str(e)[:200]}")
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    if not files:
+        raise HTTPException(404, "that run produced no features to list")
+    refresh(force=True)
+    try:
+        _runs_store().update(jid, publishedAs=host["name"])
+    except Exception:                                         # noqa: BLE001
+        pass
+    return {"host": host["id"], "host_name": host["name"], "files": files}
+
+
+@app.delete("/runs/{jid}/publish")
+def runs_unpublish(jid: str):
+    if not _JID.fullmatch(jid):
+        raise HTTPException(400, "bad job id")
+    gone = _RP.unpublish(jid, DATA_DIR)
+    refresh(force=True)
+    try:
+        _runs_store().update(jid, publishedAs="")
+    except Exception:                                         # noqa: BLE001
+        pass
+    return {"removed": gone}
 
 
 # ── ask ──────────────────────────────────────────────────────────

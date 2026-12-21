@@ -1,27 +1,25 @@
 /*
- * The last dozen model runs, kept so one click puts a finished result back
- * on the map exactly as it came out.
+ * The last fifty model runs, kept so one click puts a finished result back
+ * on the map exactly as it came out - and the same list on every device.
  *
  * A run already survives on the node that produced it: the job keeps its
- * result GeoJSON and can be fetched by id for as long as that server is up.
- * What was missing is the LIST - nothing on the page remembered which jobs
- * had been run, so a result that scrolled away was gone even though the
- * bytes were still sitting on the server.
+ * result and can be fetched by id for as long as that server is up. What was
+ * missing first was the LIST, and then that the list lived in one browser's
+ * localStorage, so two devices each saw only their own runs.
  *
- * So this stores the handle, not the data: job id, which server ran it, the
- * area that was drawn, and enough description to recognise it in a list. The
- * geometry is re-fetched on click, which means a replot is the real result
- * and not a stale copy that has drifted from it.
+ * So the list is stored by the serving host (in R2, see
+ * local-server/run_publish.py) and mirrored here. localStorage stays as the
+ * instant copy shown before the server answers, and as the record while no
+ * server is reachable; whatever was remembered offline is sent up on the next
+ * sync.
  *
- * localStorage, because it has to survive a reload and be there instantly.
- * The activity log already writes to the cloud and is the cross-device
- * record; this is the per-browser index that makes one click work.
+ * This stores the handle, not the data: job id, the area drawn, and enough
+ * description to recognise it. The geometry is re-fetched on click, so a
+ * replot is the real result and not a stale copy.
  */
 const KEY = "urbanly.recentRuns.v1";
 
-// Twelve. Enough to cover a working session, few enough that the list stays
-// readable without a scrollbar of its own.
-export const MAX_RUNS = 12;
+export const MAX_RUNS = 50;
 
 function read() {
     try {
@@ -39,16 +37,15 @@ function write(rows) {
     } catch { /* a full or disabled store is not worth failing a run over */ }
 }
 
+const newestFirst = (a, b) => (b.when || 0) - (a.when || 0);
+
 export function listRuns() {
     return read();
 }
 
 /**
- * Remember a finished run.
- *
- * Keyed on jobId: re-recording the same job (a re-render, a second poll tick
- * that arrives after `done`) updates the entry in place instead of filling
- * the list with one run twelve times.
+ * Remember a finished run locally. Keyed on jobId, so re-recording the same
+ * job updates it in place. Send it to the shared list with pushRun.
  */
 export function rememberRun(run) {
     if (!run || !run.jobId) return read();
@@ -64,11 +61,20 @@ export function rememberRun(run) {
         bbox: run.bbox || null,
         count: Number.isFinite(run.count) ? run.count : null,
         areaKm2: Number.isFinite(run.areaKm2) ? run.areaKm2 : null,
-        kind: run.kind || null,        // "raster" | "vector", for the icon
+        kind: run.kind || null,        // "raster" | "vector", for the exports offered
+        publishedAs: run.publishedAs || null,
         when: run.when || Date.now(),
     });
+    rows.sort(newestFirst);
     write(rows);
     return rows.slice(0, MAX_RUNS);
+}
+
+/** Patch one run in the local copy (e.g. after publishing it). */
+export function patchRun(jobId, fields) {
+    const rows = read().map((r) => (r.jobId === jobId ? { ...r, ...fields } : r));
+    write(rows);
+    return rows;
 }
 
 export function forgetRun(jobId) {
@@ -80,6 +86,72 @@ export function forgetRun(jobId) {
 export function clearRuns() {
     write([]);
     return [];
+}
+
+async function call(base, path, init) {
+    const r = await fetch(`${base}${path}`, init);
+    if (!r.ok) {
+        let why = `HTTP ${r.status}`;
+        try { why = (await r.json()).detail || why; } catch { /* not JSON */ }
+        throw new Error(why);
+    }
+    return r.json();
+}
+
+/** Send one run to the shared list. Never throws: the local copy is kept. */
+export async function pushRun(base, run) {
+    if (!base || !run?.jobId) return null;
+    try {
+        return (await call(base, "/runs", {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify(run),
+        })).runs;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Merge the shared list with this browser's copy, send up anything only this
+ * browser has, and return the merged list. Falls back to the local copy when
+ * the host is unreachable or predates the shared list.
+ */
+export async function syncRuns(base) {
+    const local = read();
+    if (!base) return local;
+    let shared;
+    try {
+        shared = (await call(base, "/runs")).runs || [];
+    } catch {
+        return local;
+    }
+    const byId = new Map(shared.map((r) => [r.jobId, r]));
+    const onlyHere = local.filter((r) => !byId.has(r.jobId));
+    for (const r of onlyHere) byId.set(r.jobId, r);
+    const merged = [...byId.values()].sort(newestFirst).slice(0, MAX_RUNS);
+    write(merged);
+    for (const r of onlyHere) await pushRun(base, r);
+    return merged;
+}
+
+export async function deleteRun(base, jobId) {
+    const rows = forgetRun(jobId);
+    if (base) {
+        try { await call(base, `/runs/${encodeURIComponent(jobId)}`, { method: "DELETE" }); } catch { /* local copy already updated */ }
+    }
+    return rows;
+}
+
+/** List a run under the image it was run on. Returns the image's name. */
+export async function publishRun(base, jobId) {
+    const d = await call(base, `/runs/${encodeURIComponent(jobId)}/publish`, { method: "POST" });
+    patchRun(jobId, { publishedAs: d.host_name });
+    return d.host_name;
+}
+
+export async function unpublishRun(base, jobId) {
+    await call(base, `/runs/${encodeURIComponent(jobId)}/publish`, { method: "DELETE" });
+    patchRun(jobId, { publishedAs: null });
 }
 
 /** "2 min ago", "3 h ago", "Dec 19" - short enough for a narrow list. */
