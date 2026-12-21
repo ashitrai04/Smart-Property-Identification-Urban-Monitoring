@@ -1550,10 +1550,19 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             taskRef.current = t;
             isTwoEpochRef.current = two;
             let st = null;
+            let jobState = null;
             try {
                 const r = await gpuOnlyFetch(`/area/${id}`);
-                if (r.ok) st = (await r.json()).stats || {};
+                if (r.ok) { jobState = await r.json(); st = jobState.stats || {}; }
             } catch { /* answered below */ }
+            // A run that failed or is still going has no result to draw yet:
+            // say which, rather than that the result has gone missing.
+            if (jobState && jobState.status !== "done") {
+                setErr(jobState.status === "queued" || jobState.status === "running"
+                    ? `That run is still going (${Math.round(jobState.percent || 0)}%${jobState.message ? ` - ${jobState.message}` : ""}). It will appear here when it finishes.`
+                    : `That run ${jobState.status === "cancelled" ? "was cancelled" : "failed"}: ${jobState.message || "no reason given"}`);
+                return;
+            }
             let n = 0;
             if (st) {
                 setJob({ id, status: "done", percent: 100, replay: true });
@@ -3288,10 +3297,13 @@ function RecentRunRow({ run, replaying, onReplay, onChange, onError }) {
                         {run.taskLabel}
                         {run.publishedAs && <span style={{ color: "var(--ok)" }}> · in layers</span>}
                     </span>
-                    <span style={{ color: "var(--text-muted)" }}>
+                    <span title={run.why || ""} style={{ color: run.status === "failed" || run.status === "cancelled"
+                        ? "var(--danger)" : "var(--text-muted)" }}>
                         {replaying === run.jobId ? "loading…"
                             : run.status === "running" ? `running · ${whenLabel(run.when)}`
-                                : `${run.count ?? "?"} · ${whenLabel(run.when)}`}
+                                : run.status === "failed" || run.status === "cancelled"
+                                    ? `${run.status} · ${whenLabel(run.when)}`
+                                    : `${run.count ?? "?"} · ${whenLabel(run.when)}`}
                     </span>
                 </button>
                 <button type="button" onClick={() => setOpen((o) => !o)} title="Export, add to layers"

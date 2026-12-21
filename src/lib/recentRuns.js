@@ -143,14 +143,17 @@ export async function syncRuns(base) {
 export async function refreshRunning(base, rows) {
     if (!base) return rows;
     let changed = false;
-    for (const r of rows.filter((x) => x.status === "running")) {
+    // Also any run with no count and no status: recorded before statuses
+    // were kept, so it may have failed without the list knowing.
+    for (const r of rows.filter((x) => x.status === "running" || (!x.status && x.count == null))) {
         let d;
         try { d = await call(base, `/area/${encodeURIComponent(r.jobId)}`); } catch { continue; }
         if (!d || d.status === "queued" || d.status === "running") continue;
         const feats = d.stats?.features;
         const n = d.buildings ?? (feats && typeof feats === "object"
             ? Object.values(feats).reduce((a, v) => a + (Number(v) || 0), 0) : null);
-        const row = { ...r, status: d.status === "done" ? "done" : d.status, count: n ?? r.count };
+        const row = { ...r, status: d.status === "done" ? "done" : d.status, count: n ?? r.count,
+                      why: d.status === "done" ? undefined : String(d.message || "").slice(0, 200) };
         patchRun(r.jobId, row);
         await pushRun(base, row);
         changed = true;
