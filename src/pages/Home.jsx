@@ -2,7 +2,8 @@ import React, { useEffect, useRef, useState, useMemo } from "react";
 import mapboxgl from "mapbox-gl";
 import "mapbox-gl/dist/mapbox-gl.css";
 import StatCard from "../components/StatCard";
-import { Building, Building2, Droplets, GitCompareArrows, LandPlot, Route } from "lucide-react";
+import { Building, Building2, Car, Droplets, GitCompareArrows, Layers, LandPlot, Route, Trees } from "lucide-react";
+import ONG from "../data/ongoleDashboard.json";
 import { Pill } from "../components/ui";
 import { addArcGISFeatureLayer, removeLayerGroup } from "../utils/mapLayers";
 import { registerTour, unregisterTour } from "../tour/tourBus";
@@ -69,7 +70,28 @@ const AP_TOTAL = {
     monthly: [{ month: "Jul", properties: 1120000, changes: 720 }, { month: "Aug", properties: 1145000, changes: 810 }, { month: "Sep", properties: 1168000, changes: 640 }, { month: "Oct", properties: 1192000, changes: 920 }, { month: "Nov", properties: 1218000, changes: 780 }, { month: "Dec", properties: 1248000, changes: 870 }],
 };
 
-const DISTRICT_NAMES = Object.keys(DISTRICT_DATA);
+// ── Ongole: measured, not dummy ──
+// Every figure below comes from finished model runs over one area of the city
+// (src/data/ongoleDashboard.json, written by local-server/dashboard_stats.py
+// from the runs copied to the laptop). Re-run that script after new runs and
+// the page follows.
+const ONGOLE = "Ongole";
+const fmt = (v, d = 0) => (v === null || v === undefined || Number.isNaN(v))
+    ? "—" : Number(v).toLocaleString("en-IN", { maximumFractionDigits: d, minimumFractionDigits: d });
+const sumVals = (o) => Object.values(o || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+const titleCase = (t) => String(t).replace(/[_-]+/g, " ").replace(/^./, (c) => c.toUpperCase());
+
+const BC_COLOURS = { new: "#00E676", expanded: "#FF9100", redeveloped: "#D500F9", reduced: "#FFD600", demolished: "#FF1744" };
+const RC_COLOURS = { new: "#22c55e", extended: "#4ade80", widened: "#86efac", demolished: "#ef4444" };
+
+const ONG_ROW = {
+    properties: fmt(ONG.buildings?.count),
+    plots: fmt(ONG.open_plots?.count),
+    water: fmt(ONG.water?.patches),
+    changes: fmt(sumVals(ONG.building_change?.count)),
+};
+
+const DISTRICT_NAMES = [ONGOLE, ...Object.keys(DISTRICT_DATA)];
 
 // Chart chrome in the console palette
 const AXIS = { fontSize: 10, fill: "#64748B", fontFamily: "JetBrains Mono, monospace" };
@@ -80,7 +102,8 @@ export default function Home() {
     const mapContainerRef = useRef(null);
     const mapRef = useRef(null);
     const boundaryIdRef = useRef(null);
-    const [selectedDistrict, setSelectedDistrict] = useState("");
+    const [selectedDistrict, setSelectedDistrict] = useState(ONGOLE);
+    const isOngole = selectedDistrict === ONGOLE;
 
     // Expose district selection to the guided tour
     useEffect(() => {
@@ -89,9 +112,39 @@ export default function Home() {
     }, []);
 
     // Current data based on selection
-    const data = selectedDistrict ? DISTRICT_DATA[selectedDistrict] : AP_TOTAL;
+    const data = (selectedDistrict && DISTRICT_DATA[selectedDistrict]) || AP_TOTAL;
     const s = data.stats;
     const t = data.trends;
+
+    const ONG_STATS = [
+        { icon: Building2, label: "Buildings detected", value: fmt(ONG.buildings?.count), color: "#2DD4BF" },
+        { icon: Building, label: "Built footprint (km²)", value: fmt(ONG.buildings?.footprint_km2, 2), color: "#A78BFA" },
+        { icon: LandPlot, label: `Open plots (${fmt(ONG.open_plots?.area_ha)} ha)`, value: fmt(ONG.open_plots?.count), color: "#34D399" },
+        { icon: Droplets, label: "Water (ha)", value: fmt(ONG.water?.area_ha, 1), color: "#38BDF8" },
+        { icon: Route, label: "Road network (km)", value: fmt(ONG.roads?.centreline_km, 1), color: "#FBBF24" },
+        { icon: Car, label: "Parking lots", value: fmt(ONG.parking?.count), color: "#F472B6" },
+    ];
+    const bc = ONG.building_change?.count || {};
+    const rc = ONG.road_change?.km || {};
+    const wc = ONG.water_change?.area_ha || {};
+    const gc = ONG.green_change?.area_ha || {};
+    const fc = ONG.floor_change?.count || {};
+    const ONG_CHANGE = [
+        { icon: Building2, label: "New buildings", value: fmt(bc.new), color: "#00E676" },
+        { icon: GitCompareArrows, label: "Buildings demolished", value: fmt(bc.demolished), color: "#FF1744" },
+        { icon: Layers, label: "Surveyed buildings with added floors", value: fmt(fc["vertical-growth"]), color: "#F5A524" },
+        { icon: Route, label: "New + extended roads (km)", value: fmt((rc.new || 0) + (rc.extended || 0), 1), color: "#22c55e" },
+        { icon: Droplets, label: "Water encroached (ha)", value: fmt(wc.encroached, 1), color: "#ef4444" },
+        { icon: Trees, label: "Green built over (ha)", value: fmt(gc.built_over, 1), color: "#E3000F" },
+    ];
+    const bcBars = ["new", "expanded", "redeveloped", "reduced", "demolished"]
+        .filter((k) => bc[k] !== undefined).map((k) => ({ name: titleCase(k), value: bc[k], fill: BC_COLOURS[k] }));
+    const rcBars = ["new", "extended", "widened", "demolished"]
+        .filter((k) => rc[k] !== undefined).map((k) => ({ name: titleCase(k), value: rc[k], fill: RC_COLOURS[k] }));
+    const ongLandUse = (ONG.land_use?.classes || []).map((c) => ({
+        name: titleCase(c.name), value: c.percent, ha: c.area_ha,
+        color: c.color && c.color.toUpperCase() !== "#FFFFFF" ? c.color : "#CBD5E1",
+    }));
 
     const STATS = [
         { icon: Building2, label: "Total properties", value: s.properties, trend: t.properties, color: "#2DD4BF" },
@@ -103,7 +156,7 @@ export default function Home() {
     ];
 
     const districtBarData = useMemo(() =>
-        DISTRICT_NAMES.map(name => ({ name, Properties: parseInt(DISTRICT_DATA[name].stats.properties.replace(/,/g, "")) })),
+        Object.keys(DISTRICT_DATA).map(name => ({ name, Properties: parseInt(DISTRICT_DATA[name].stats.properties.replace(/,/g, "")) })),
         []);
 
     useEffect(() => {
@@ -131,7 +184,37 @@ export default function Home() {
             boundaryIdRef.current = null;
         }
 
-        if (selectedDistrict && DISTRICT_DATA[selectedDistrict]) {
+        const ONG_IDS = ["home-ongole-area-line", "home-ongole-area-fill", "home-ongole-boundary-line"];
+        const clearOngole = () => {
+            if (!map.getStyle()) return;
+            ONG_IDS.forEach((id) => { if (map.getLayer(id)) map.removeLayer(id); });
+            ["home-ongole-area", "home-ongole-boundary"].forEach((id) => { if (map.getSource(id)) map.removeSource(id); });
+        };
+        if (map.isStyleLoaded()) clearOngole();
+
+        if (selectedDistrict === ONGOLE) {
+            const [w, s, e, n] = ONG.area?.bounds || [80.0126, 15.4801, 80.0592, 15.5253];
+            map.fitBounds([[w, s], [e, n]], { padding: 24, duration: 1500 });
+            const add = () => {
+                clearOngole();
+                // The survey outline, where this deployment has it; the measured square either way.
+                fetch("/data/ongole_boundary.geojson").then((r) => (r.ok ? r.json() : null)).then((gj) => {
+                    if (!gj || mapRef.current !== map || !map.getSource("home-ongole-area") || map.getSource("home-ongole-boundary")) return;
+                    map.addSource("home-ongole-boundary", { type: "geojson", data: gj });
+                    map.addLayer({ id: "home-ongole-boundary-line", type: "line", source: "home-ongole-boundary",
+                        paint: { "line-color": "#CCFF00", "line-width": 1.6, "line-opacity": 0.75, "line-dasharray": [2, 2] } },
+                        map.getLayer("home-ongole-area-fill") ? "home-ongole-area-fill" : undefined);
+                }).catch(() => {});
+                map.addSource("home-ongole-area", { type: "geojson", data: { type: "Feature", properties: {},
+                    geometry: { type: "Polygon", coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]] } } });
+                map.addLayer({ id: "home-ongole-area-fill", type: "fill", source: "home-ongole-area",
+                    paint: { "fill-color": "#2DD4BF", "fill-opacity": 0.08 } });
+                map.addLayer({ id: "home-ongole-area-line", type: "line", source: "home-ongole-area",
+                    paint: { "line-color": "#2DD4BF", "line-width": 2 } });
+            };
+            if (map.isStyleLoaded()) add();
+            else map.once("load", add);
+        } else if (selectedDistrict && DISTRICT_DATA[selectedDistrict]) {
             const d = DISTRICT_DATA[selectedDistrict];
             map.flyTo({ center: d.center, zoom: d.zoom, duration: 1500 });
 
@@ -163,6 +246,7 @@ export default function Home() {
     }, [selectedDistrict]);
 
     const scope = selectedDistrict || "Andhra Pradesh";
+    const measuredOn = ONG.runs?.hisup?.finished || ONG.generated;
 
     return (
         <div className="flex flex-col gap-4">
@@ -171,7 +255,11 @@ export default function Home() {
                 <div>
                     <div className="page-eyebrow">Overview</div>
                     <h1 className="page-title">{scope} urban monitoring</h1>
-                    <p className="page-sub">Property identification and land use, extracted by the segmentation model from satellite and drone imagery.</p>
+                    <p className="page-sub">
+                        {isOngole
+                            ? <>Measured by the model runs over {fmt(ONG.area?.km2, 1)} km² of central Ongole (the teal square on the map), finished {measuredOn}. Change figures compare 2017 with 2026.</>
+                            : "Property identification and land use, extracted by the segmentation model from satellite and drone imagery."}
+                    </p>
                 </div>
                 <div className="flex items-end gap-2">
                     <label>
@@ -198,11 +286,35 @@ export default function Home() {
 
             {/* Stat cards — keyed by scope so they replay their entrance on change */}
             <div key={scope} className="stagger grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))" }}>
-                {STATS.map((st) => <StatCard key={st.label} {...st} />)}
+                {(isOngole ? ONG_STATS : STATS).map((st) => <StatCard key={st.label} {...st} />)}
             </div>
+
+            {isOngole && (
+                <div className="dash-section">
+                    <div className="dash-section-title">What changed, 2017 → 2026</div>
+                    <div key={`${scope}-chg`} className="stagger grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))" }}>
+                        {ONG_CHANGE.map((st) => <StatCard key={st.label} {...st} />)}
+                    </div>
+                </div>
+            )}
 
             {/* Charts + map */}
             <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))" }}>
+                {isOngole ? (
+                <div className="dash-section">
+                    <div className="dash-section-title">Building change, 2017 → 2026 (buildings)</div>
+                    <ResponsiveContainer width="100%" height={220}>
+                        <BarChart data={bcBars} layout="vertical" margin={{ left: 0, right: 10 }}>
+                            <XAxis type="number" tick={AXIS} axisLine={false} tickLine={false} tickFormatter={v => v >= 1000 ? `${(v / 1000).toFixed(0)}k` : v} />
+                            <YAxis type="category" dataKey="name" tick={AXIS_DIM} axisLine={false} tickLine={false} width={90} />
+                            <Tooltip formatter={v => fmt(v)} contentStyle={TOOLTIP} cursor={{ fill: "rgba(45,212,191,0.06)" }} />
+                            <Bar dataKey="value" name="Buildings" radius={[0, 3, 3, 0]} animationDuration={700}>
+                                {bcBars.map(d => <Cell key={d.name} fill={d.fill} />)}
+                            </Bar>
+                        </BarChart>
+                    </ResponsiveContainer>
+                </div>
+                ) : (
                 <div className="dash-section">
                     <div className="dash-section-title">Properties by district</div>
                     <ResponsiveContainer width="100%" height={220}>
@@ -218,31 +330,75 @@ export default function Home() {
                         </BarChart>
                     </ResponsiveContainer>
                 </div>
+                )}
 
                 <div className="dash-section" style={{ padding: 0 }}>
                     <div className="flex items-center justify-between px-3.5 pb-2 pt-3.5">
                         <div className="dash-section-title" style={{ marginBottom: 0 }}>{scope} · map</div>
-                        <Pill colour="var(--signal)" mono>{selectedDistrict ? "District" : "State"}</Pill>
+                        <Pill colour="var(--signal)" mono>{isOngole ? "Measured area" : selectedDistrict ? "District" : "State"}</Pill>
                     </div>
                     <div ref={mapContainerRef} style={{ height: "236px", width: "100%" }} />
                 </div>
 
                 <div className="dash-section">
-                    <div className="dash-section-title">Land use distribution</div>
+                    <div className="dash-section-title">
+                        Land use distribution
+                    </div>
+                    {isOngole && ONG.land_use?.unclassified_percent ? (
+                        <div style={{ fontSize: 10.5, color: "var(--text-dim, #92A0B5)", marginTop: -4 }}>
+                            Shares of the {fmt(100 - ONG.land_use.unclassified_percent, 0)}% of ground the model could classify
+                        </div>
+                    ) : null}
                     <ResponsiveContainer width="100%" height={220}>
                         <PieChart>
-                            <Pie data={data.landUse} cx="50%" cy="45%" innerRadius={52} outerRadius={78} dataKey="value"
+                            <Pie data={isOngole ? ongLandUse : data.landUse} cx="50%" cy="45%" innerRadius={52} outerRadius={78} dataKey="value"
                                 paddingAngle={2} stroke="#131C2B" strokeWidth={2} animationDuration={700}>
-                                {data.landUse.map((e, i) => <Cell key={i} fill={e.color} />)}
+                                {(isOngole ? ongLandUse : data.landUse).map((e, i) => <Cell key={i} fill={e.color} />)}
                             </Pie>
                             <Legend iconSize={8} iconType="square" wrapperStyle={{ fontSize: 10, color: "#92A0B5" }} />
-                            <Tooltip formatter={v => `${v}%`} contentStyle={TOOLTIP} />
+                            <Tooltip formatter={(v, _n, it) => it?.payload?.ha !== undefined ? `${v}% · ${fmt(it.payload.ha, 1)} ha` : `${v}%`} contentStyle={TOOLTIP} />
                         </PieChart>
                     </ResponsiveContainer>
                 </div>
             </div>
 
-            {/* Monthly trend */}
+            {/* Monthly trend (Ongole: road, water and green change) */}
+            {isOngole ? (
+            <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))" }}>
+                <div className="dash-section">
+                    <div className="dash-section-title">Road change, 2017 → 2026 (km)</div>
+                    <ResponsiveContainer width="100%" height={200}>
+                        <BarChart data={rcBars} margin={{ left: 0, right: 10, top: 5 }}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="rgba(42,58,80,0.55)" vertical={false} />
+                            <XAxis dataKey="name" tick={AXIS_DIM} axisLine={false} tickLine={false} />
+                            <YAxis tick={AXIS} axisLine={false} tickLine={false} />
+                            <Tooltip formatter={v => `${fmt(v, 1)} km`} contentStyle={TOOLTIP} cursor={{ fill: "rgba(45,212,191,0.06)" }} />
+                            <Bar dataKey="value" name="Length" radius={[3, 3, 0, 0]} animationDuration={700}>
+                                {rcBars.map(d => <Cell key={d.name} fill={d.fill} />)}
+                            </Bar>
+                        </BarChart>
+                    </ResponsiveContainer>
+                </div>
+                <div className="dash-section">
+                    <div className="dash-section-title">Water and green cover, 2017 → 2026 (ha)</div>
+                    <table className="data-table">
+                        <thead><tr><th></th><th style={{ textAlign: "right" }}>Water</th><th style={{ textAlign: "right" }}>Green</th></tr></thead>
+                        <tbody>
+                            {[["retained", "Kept"], ["gained", "Gained"], ["encroached", "Encroached / built over"], ["receded", "Receded / bare"], ["lost_unclear", "Lost, cause unclear"]].map(([k, lab]) => (
+                                <tr key={k}>
+                                    <td>{lab}</td>
+                                    <td className="mono" style={{ textAlign: "right" }}>{fmt(wc[k], 1)}</td>
+                                    <td className="mono" style={{ textAlign: "right" }}>{fmt(k === "encroached" ? gc.built_over : k === "receded" ? gc.bare : gc[k], 1)}</td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                    <div style={{ fontSize: 10.5, color: "var(--text-dim, #92A0B5)", marginTop: 8 }}>
+                        Floor check of {fmt(ONG.floor_change?.assessed)} surveyed buildings: {fmt(fc.consistent)} unchanged, {fmt(fc["vertical-growth"])} with added floors, {fmt(fc["possible-removal"])} possibly removed.
+                    </div>
+                </div>
+            </div>
+            ) : (
             <div className="dash-section">
                 <div className="dash-section-title">Monthly property identification trend</div>
                 <ResponsiveContainer width="100%" height={200}>
@@ -262,6 +418,7 @@ export default function Home() {
                     </AreaChart>
                 </ResponsiveContainer>
             </div>
+            )}
 
             {/* District table */}
             <div className="dash-section" data-tour="home-summary" style={{ padding: 0 }}>
@@ -282,7 +439,7 @@ export default function Home() {
                         </thead>
                         <tbody>
                             {DISTRICT_NAMES.map(name => {
-                                const d = DISTRICT_DATA[name];
+                                const d = name === ONGOLE ? { stats: ONG_ROW } : DISTRICT_DATA[name];
                                 const isSelected = selectedDistrict === name;
                                 return (
                                     <tr key={name}
@@ -295,7 +452,9 @@ export default function Home() {
                                         <td className="mono" style={{ textAlign: "right" }}>{d.stats.water}</td>
                                         <td className="mono" style={{ textAlign: "right" }}>{d.stats.changes}</td>
                                         <td style={{ textAlign: "center" }}>
-                                            <Pill colour="var(--ok)"><span className="live-dot" /> Active</Pill>
+                                            {name === ONGOLE
+                                                ? <Pill colour="var(--signal)">Measured · {fmt(ONG.area?.km2, 0)} km²</Pill>
+                                                : <Pill colour="var(--ok)"><span className="live-dot" /> Active</Pill>}
                                         </td>
                                     </tr>
                                 );

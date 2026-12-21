@@ -1,0 +1,212 @@
+{
+ "district": "Ongole",
+ "generated": "2026-12-21",
+ "runs": {
+  "hisup": {
+   "label": "Building delineation",
+   "km2": 24.99,
+   "finished": "2026-12-21"
+  },
+  "openplot": {
+   "label": "Open plot detection",
+   "km2": 24.99,
+   "finished": "2026-12-21"
+  },
+  "parking": {
+   "label": "Parking lot detection",
+   "km2": 24.99,
+   "finished": "2026-12-21"
+  },
+  "roadnet": {
+   "label": "Road extraction",
+   "km2": 24.99,
+   "finished": "2026-12-21"
+  },
+  "water": {
+   "label": "Water detection",
+   "km2": 24.99,
+   "finished": "2026-12-21"
+  },
+  "landcover": {
+   "label": "Land-use classification",
+   "km2": 24.99,
+   "finished": "2026-12-21"
+  },
+  "buildingchange": {
+   "label": "Building change (2 epochs)",
+   "km2": 24.99,
+   "finished": "2026-12-21"
+  },
+  "floorchange": {
+   "label": "Building floor change",
+   "km2": 24.99,
+   "finished": "2026-12-21"
+  },
+  "roadchange": {
+   "label": "Road change (2 epochs)",
+   "km2": 24.99,
+   "finished": "2026-12-21"
+  },
+  "waterchange": {
+   "label": "Water change & encroachment (2 epochs)",
+   "km2": 24.99,
+   "finished": "2026-12-21"
+  },
+  "vegchange": {
+   "label": "Vegetation change (2 epochs)",
+   "km2": 24.99,
+   "finished": "2026-12-21"
+  }
+ },
+ "area": {
+  "km2": 24.99,
+  "bounds": [
+   80.0126,
+   15.4801,
+   80.0592,
+   15.5253
+  ],
+  "center": [
+   80.0359,
+   15.5027
+  ]
+ },
+ "buildings": {
+  "count": 47444,
+  "footprint_km2": 4.4,
+  "mean_footprint_m2": 92.8,
+  "matched_survey": 12617,
+  "not_in_survey": 6641,
+  "storeys_measured": 1170,
+  "storeys": {
+   "1": 216,
+   "2": 377,
+   "3": 256,
+   "4": 321
+  },
+  "height_epoch": "drone22"
+ },
+ "open_plots": {
+  "count": 2941,
+  "area_ha": 105.0
+ },
+ "parking": {
+  "count": 46,
+  "area_ha": 2.03
+ },
+ "roads": {
+  "centreline_km": 492.5,
+  "surface_ha": 231.3
+ },
+ "water": {
+  "patches": 936,
+  "area_ha": 105.2
+ },
+ "land_use": {
+  "classes": [
+   {
+    "name": "rangeland",
+    "area_ha": 828.6,
+    "percent": 33.1,
+    "color": "#00FF24"
+   },
+   {
+    "name": "building",
+    "area_ha": 469.7,
+    "percent": 18.8,
+    "color": "#DE1F07"
+   },
+   {
+    "name": "developed",
+    "area_ha": 343.3,
+    "percent": 13.7,
+    "color": "#949494"
+   },
+   {
+    "name": "tree",
+    "area_ha": 335.7,
+    "percent": 13.4,
+    "color": "#226126"
+   },
+   {
+    "name": "agriculture",
+    "area_ha": 233.8,
+    "percent": 9.3,
+    "color": "#4BB549"
+   },
+   {
+    "name": "road",
+    "area_ha": 174.2,
+    "percent": 7.0,
+    "color": "#FFFFFF"
+   },
+   {
+    "name": "water",
+    "area_ha": 105.2,
+    "percent": 4.2,
+    "color": "#0045FF"
+   },
+   {
+    "name": "bareland",
+    "area_ha": 9.9,
+    "percent": 0.4,
+    "color": "#800000"
+   }
+  ],
+  "unclassified_percent": 36.9
+ },
+ "building_change": {
+  "epochs": "2017 to 2026",
+  "count": {
+   "demolished": 3776,
+   "expanded": 3136,
+   "new": 6253,
+   "redeveloped": 11937,
+   "reduced": 2693
+  },
+  "area_ha": {
+   "persistent": 90.4,
+   "expanded": 54.2,
+   "demolished": 33.1,
+   "new": 89.0,
+   "reduced": 28.1,
+   "redeveloped": 171.6
+  }
+ },
+ "floor_change": {
+  "assessed": 34981,
+  "count": {
+   "vertical-growth": 1647,
+   "possible-removal": 1544,
+   "consistent": 31561,
+   "unassessed": 229
+  },
+  "epochs": "2017 survey to 2026"
+ },
+ "road_change": {
+  "km": {
+   "demolished": 124.6,
+   "extended": 97.8,
+   "new": 91.3,
+   "widened": 22.9
+  }
+ },
+ "water_change": {
+  "area_ha": {
+   "retained": 83.0,
+   "encroached": 8.3,
+   "receded": 23.1,
+   "gained": 6.4,
+   "lost_unclear": 12.0
+  }
+ },
+ "green_change": {
+  "area_ha": {
+   "retained": 983.8,
+   "built_over": 262.9,
+   "bare": 10.4,
+   "gained": 109.7,
+   "lost_unclear": 202.1
+  }
+ }
+}
