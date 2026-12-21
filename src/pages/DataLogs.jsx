@@ -1,5 +1,6 @@
 import { useState, useMemo, useEffect, useCallback } from "react";
 import { fetchActivities, supabaseEnabled } from "../lib/activityLog";
+import ModelRunsLog from "../components/ModelRunsLog";
 
 const TYPE_ICONS = {
     "AI Segmentation": "🧠",
@@ -93,6 +94,9 @@ export default function DataLogs() {
                 </div>
             </div>
 
+            <ModelRunsLog />
+
+            <h2 className="text-[15px] font-semibold text-[var(--text-primary)] pt-2">Activity</h2>
             {/* Filters */}
             <div className="flex flex-wrap gap-3">
                 <select value={distFilter} onChange={e => { setDistFilter(e.target.value); setPage(0); }}

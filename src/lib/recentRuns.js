@@ -200,3 +200,33 @@ export function whenLabel(ts) {
     const d = new Date(ts);
     return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
+
+/*
+ * Open one run on the map from another page (Data logs). Same mechanism as
+ * mapHandoff: sessionStorage survives the route change and dies with the
+ * tab, and take is destructive so returning to the map later does not
+ * replay it again.
+ */
+const OPEN_KEY = "urbanly.map.openRun";
+
+export function openRunOnMap(run) {
+    try {
+        sessionStorage.setItem(OPEN_KEY, JSON.stringify({ run, at: Date.now() }));
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export function takeRunForMap(maxAgeMs = 10 * 60 * 1000) {
+    try {
+        const raw = sessionStorage.getItem(OPEN_KEY);
+        if (!raw) return null;
+        sessionStorage.removeItem(OPEN_KEY);
+        const d = JSON.parse(raw);
+        if (!d?.run?.jobId || Date.now() - (d.at || 0) > maxAgeMs) return null;
+        return d.run;
+    } catch {
+        return null;
+    }
+}

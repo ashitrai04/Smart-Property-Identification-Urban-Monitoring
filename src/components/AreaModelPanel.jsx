@@ -17,10 +17,11 @@ import {
 } from "../lib/heights";
 import { logActivity } from "../lib/activityLog";
 import {
-    deleteRun, listRuns, publishRun, pushRun, refreshRunning, rememberRun, syncRuns, unpublishRun, whenLabel,
+    deleteRun, listRuns, publishRun, pushRun, refreshRunning, rememberRun, syncRuns, takeRunForMap, unpublishRun, whenLabel,
 } from "../lib/recentRuns";
 import { toKml } from "../lib/kml";
 import { takeFromMap } from "../lib/mapHandoff";
+import RunQuery from "./RunQuery";
 import { registerTour, unregisterTour } from "../tour/tourBus";
 import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
 import SendReportPanel from "./SendReportPanel";
@@ -47,6 +48,8 @@ const FILL = "area-model-fill";
 const LINE = "area-model-line";
 const LABEL = "area-model-label";
 const CENTRE = "area-model-centreline";
+// The result layers a query filters.
+const QUERY_LAYERS = ["area-model-fill", "area-model-line", "area-model-label", "area-model-centreline"];
 // Land cover is a raster result, not a vector one: nine classes over every
 // pixel of the AOI. Drawing it as polygons would be millions of them, so it
 // comes back as map tiles cut from the job's classes.tif, already coloured by
@@ -380,6 +383,21 @@ function fmt(s) {
 }
 
 const ring = (coords) => ({ type: "Polygon", coordinates: [coords] });
+
+/* How a surface's heights are to be reported, from /height/epoch-for. Shared by
+   a live run and a replay, so the two label a roof the same way. */
+function heightReportOf(he) {
+    if (!he?.epoch) return null;
+    return {
+        height_report_as: he.report_as || "metres",
+        ...(he.quantised_step_m != null ? { height_step_m: he.quantised_step_m } : {}),
+        height_basis: he.quantised_step_m != null
+            ? `synthesised from a storey count at ${he.quantised_step_m} m per floor, so it is a floor count and not a measurement`
+            : he.kind === "ndsm"
+                ? "a genuinely measured surface, normalised to height above ground - so the metre figure is real, but there is no separate ground model to check it against"
+                : "measured against the surveyed ground model",
+    };
+}
 
 /*
  * The department's own field names, in the order DATAMODEL.xlsx issues them,
@@ -1453,11 +1471,21 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             const d = await r.json();
             featsRef.current = (d.features || []).map((f, i) => {
                 const layer = String(f.properties?.layer || "").toLowerCase();
+                // The server measured these buildings while it ran and saved
+                // the height with them - sometimes as text ("5.17"), and as
+                // `storeys` rather than the `floors` a live run carries. Read
+                // as numbers, so the replay colours by storey like the run.
+                const pr = { ...f.properties };
+                for (const k of ["height_m", "mean_height_m", "storeys", "floors"]) {
+                    const v = pr[k];
+                    if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) pr[k] = Number(v);
+                }
+                if (pr.floors == null && pr.height_m != null && Number.isFinite(pr.storeys)) pr.floors = pr.storeys;
                 return {
                     type: "Feature",
                     geometry: f.geometry,
                     properties: {
-                        ...f.properties,
+                        ...pr,
                         // `colours` is the server's own key for this job, when
                         // the caller has it. A change class has no entry in
                         // the shared palette - it is a verdict, not a thing on
@@ -1466,7 +1494,11 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                         // own legend.
                         colour: roadChangeColour(layer) || colours?.[layer]
                             || LAYER_COLOURS[layer] || nextColour(),
-                        stage: "reg", t: 0, id: i, floorBin: 0,
+                        stage: "reg", t: 0, id: i,
+                        // A saved result that already carries storey counts
+                        // colours by floors straight away, as a live run does.
+                        floorBin: floorBin(pr.floors),
+                        ...(heightLabel(pr) ? { hlabel: heightLabel(pr) } : {}),
                     },
                 };
             });
@@ -1528,9 +1560,56 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
      * not read as "this run, over this area" - which is the whole point of
      * being able to call one back.
      */
+    /*
+     * Heights for a replayed building run, the way the live run had them.
+     *
+     * A live delineation hands each window to the DSM machine as it arrives,
+     * so its buildings are coloured by storey count. The saved result is the
+     * detector's output alone - the heights were measured in the browser and
+     * never written back - so a replay drew every roof in the plain building
+     * colour. This measures the replayed footprints against the same surface
+     * the live run would have used (the imagery's own epoch), in batches, and
+     * stops if another run or replay takes the panel.
+     */
+    const restoreHeights = useCallback(async (run, token) => {
+        const feats = featsRef.current;
+        if (!feats.length) return;
+        setHeights(null); setByFloors(false); setHeightNote("");
+        if (feats.some((f) => Number.isFinite(f.properties?.height_m))) {
+            recount();
+            return;
+        }
+        if (run.task !== "hisup") return;
+        heightEpochRef.current = null;
+        heightReportRef.current = null;
+        setHeightReport(null);
+        if (run.imageryId) {
+            const he = await heightEpochFor(run.imageryId);
+            if (!he.epoch) {
+                heightsApplyRef.current = false;
+                setHeightNote(he.reason || NO_MATCHING_SURFACE);
+                return;
+            }
+            heightEpochRef.current = he.epoch;
+            heightReportRef.current = heightReportOf(he);
+            setHeightReport(heightReportRef.current);
+        }
+        heightsApplyRef.current = true;
+        const hp = await heightsAvailable(true);
+        heightOkRef.current = hp.ok;
+        if (!hp.ok) { setHeightNote(hp.reason); return; }
+        const polys = feats.filter((f) => f.geometry?.type === "Polygon");
+        for (let i = 0; i < polys.length; i += 2000) {
+            if (runRef.current !== token || !heightOkRef.current) return;
+            await measureBatch(polys.slice(i, i + 2000));
+        }
+    }, [recount, measureBatch]);
+
     const replayRun = useCallback(async (run) => {
         if (!run?.jobId) return;
         setReplaying(run.jobId);
+        runRef.current += 1;
+        const token = runRef.current;
         try {
             clearLayer();
             clearPreview();
@@ -1592,6 +1671,9 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             }
             setErr("");
             setDone(true);
+            // Not awaited: the footprints are on the map now, and the
+            // storey colours arrive batch by batch, as in a live run.
+            if (!rasterIdsRef.current.has(t)) restoreHeights(run, token);
             if (run.aoi?.features?.length && map) {
                 try {
                     const xs = [], ys = [];
@@ -1609,7 +1691,15 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         } finally {
             setReplaying(null);
         }
-    }, [loadResult, clearPreview, clearLayer, showLandcover, showChangeVectors, tasks, map]);
+    }, [loadResult, clearPreview, clearLayer, showLandcover, showChangeVectors, tasks, map, restoreHeights]);
+
+    // A run opened from Data logs ("Show on map"): replayed once the map and
+    // the model list are ready, so the replay knows which results are rasters.
+    useEffect(() => {
+        if (!map || !tasks.length) return;
+        const run = takeRunForMap();
+        if (run) replayRun(run);
+    }, [map, tasks, replayRun]);
 
     /*
      * Replay a run that was done once and saved, for the guided tour.
@@ -2217,17 +2307,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             const he = await heightEpochFor(picked.id);
             heightEpochRef.current = he.epoch || null;
             heightsApplyRef.current = !!he.epoch;
-            heightReportRef.current = he.epoch ? {
-                height_report_as: he.report_as || "metres",
-                ...(he.quantised_step_m != null
-                    ? { height_step_m: he.quantised_step_m }
-                    : {}),
-                height_basis: he.quantised_step_m != null
-                    ? `synthesised from a storey count at ${he.quantised_step_m} m per floor, so it is a floor count and not a measurement`
-                    : he.kind === "ndsm"
-                        ? "a genuinely measured surface, normalised to height above ground - so the metre figure is real, but there is no separate ground model to check it against"
-                        : "measured against the surveyed ground model",
-            } : null;
+            heightReportRef.current = heightReportOf(he);
             setHeightReport(heightReportRef.current);
             if (!he.epoch) {
                 heightOkRef.current = false;
@@ -2966,6 +3046,11 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             </span>
                         )}
                     </div>
+                    {(done || !running) && (
+                        <RunQuery map={map} features={featsRef.current} version={`${job?.id || ""}:${count}`}
+                                  layers={QUERY_LAYERS} onApplied={push}
+                                  label={task === "hisup" ? "buildings" : "features"} />
+                    )}
                     {/* Land-use runs return several classes; say which. */}
                     {task !== "hisup" && layerCounts.length > 0 && (
                         <div className="space-y-1">

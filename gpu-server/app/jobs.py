@@ -94,6 +94,7 @@ class _Sink:
         self.path = str(path)
         self.crs = src_crs
         self.counts = {}
+        self._cols = {}        # layer -> its field names, in the file's order
 
     #: Issued fields the data model declares as whole numbers. Listed so a
     #: layer written here keeps them whole: pandas promotes an int column to
@@ -158,9 +159,56 @@ class _Sink:
                 pass
         if not len(gdf):
             return
-        mode = "a" if layer in self.counts else "w"
+        # Appending matches fields BY POSITION, not by name (pyogrio: "the
+        # data structure ... must exactly match"). A window whose features
+        # lacked one key - no height measured there, say - therefore wrote
+        # every later column one field to the left: LU_CODE holding the
+        # land-use text, ULB_CODE holding a date. Measured on a 5 km run:
+        # about 6,000 of 47,444 buildings. So every batch is lined up, by
+        # name, with the layer's own columns; a column the layer does not
+        # have yet means rewriting the layer with it, which keeps the rest of
+        # the file.
+        geom = gdf.geometry.name
+        cols = [c for c in gdf.columns if c != geom]
+        have = self._cols.get(layer)
+        if have is None:
+            mode = "w"
+            self._cols[layer] = cols
+        else:
+            new = [c for c in cols if c not in have]
+            for c in have:
+                if c not in gdf.columns:
+                    gdf[c] = None
+            if new:
+                old = gpd.read_file(self.path, layer=layer, engine="pyogrio")
+                if old.geometry.name != geom:
+                    old = old.rename_geometry(geom)
+                for c in new:
+                    old[c] = None
+                order = have + new
+                gdf = gpd.GeoDataFrame(_pd_concat([old[order + [geom]], gdf[order + [geom]]]),
+                                       geometry=geom, crs=4326)
+                for c in self._INT_FIELDS:
+                    if c in gdf.columns:
+                        try:
+                            import pandas as _pd
+                            gdf[c] = _pd.array([None if v is None or v != v else int(v)
+                                                for v in gdf[c]], dtype="Int64")
+                        except (TypeError, ValueError):
+                            pass
+                self._cols[layer] = order
+                gdf.to_file(self.path, layer=layer, driver="GPKG", engine="pyogrio", mode="w")
+                self.counts[layer] = len(gdf)
+                return
+            gdf = gdf[have + [geom]]
+            mode = "a"
         gdf.to_file(self.path, layer=layer, driver="GPKG", engine="pyogrio", mode=mode)
         self.counts[layer] = self.counts.get(layer, 0) + len(gdf)
+
+
+def _pd_concat(frames):
+    import pandas as _pd
+    return _pd.concat(frames, ignore_index=True)
 
 
 def _pix_to_map(ring_xy, transform):
