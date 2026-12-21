@@ -16,7 +16,10 @@ import {
     summarise,
 } from "../lib/heights";
 import { logActivity } from "../lib/activityLog";
-import { listRuns, rememberRun, whenLabel } from "../lib/recentRuns";
+import {
+    deleteRun, listRuns, publishRun, pushRun, rememberRun, syncRuns, unpublishRun, whenLabel,
+} from "../lib/recentRuns";
+import { toKml } from "../lib/kml";
 import { takeFromMap } from "../lib/mapHandoff";
 import { registerTour, unregisterTour } from "../tour/tourBus";
 import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
@@ -847,6 +850,15 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const lostRef = useRef(0);            // consecutive 404s for this job row
     const heardRef = useRef(0);           // when the machine last answered
     const gpu = useGpuStatus();
+
+    // The shared Recent runs list: fetched whenever this page is (re)pointed
+    // at a serving host, so every device shows the same runs.
+    useEffect(() => {
+        if (!gpu.ok) return undefined;
+        let live = true;
+        syncRuns(gpuBase()).then((rows) => { if (live) setRecent(rows); });
+        return () => { live = false; };
+    }, [gpu.ok, gpu.base]);
 
     const hasAoi = Array.isArray(aoiFeatures) && aoiFeatures.length > 0;
     const running = job && (job.status === "queued" || job.status === "running");
@@ -1893,7 +1905,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             metrics: { Features: featsRef.current.length },
                             meta: { job: id, task: taskRef.current },
                         });
-                        setRecent(rememberRun({
+                        const runRow = {
                             jobId: id,
                             task: taskRef.current,
                             taskLabel: tLabel,
@@ -1902,7 +1914,10 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             count: featsRef.current.length,
                             kind: rasterIdsRef.current.has(taskRef.current)
                                 ? "raster" : "vector",
-                        }));
+                            when: Date.now(),
+                        };
+                        setRecent(rememberRun(runRow));
+                        pushRun(gpuBase(), runRow);
                     }
                 }
             } catch { /* transient; the next tick retries */ }
@@ -2610,30 +2625,16 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                         <span style={{ color: "var(--text-primary)" }}>Recent runs</span>
                         <span style={{ color: "var(--text-muted)" }}>{recent.length}</span>
                     </div>
-                    {recent.map((r) => (
-                        <button
-                            key={r.jobId}
-                            type="button"
-                            disabled={!!replaying}
-                            onClick={() => replayRun(r)}
-                            title={`${r.taskLabel} · job ${r.jobId}`}
-                            className="flex w-full items-center justify-between gap-2 rounded px-1.5 py-1 text-left text-[11px] disabled:opacity-60"
-                            style={{ background: replaying === r.jobId ? "var(--surface-3)" : "transparent",
-                                     color: "var(--text-secondary)" }}>
-                            <span className="min-w-0 flex-1 truncate">
-                                {r.taskLabel}
-                            </span>
-                            <span style={{ color: "var(--text-muted)" }}>
-                                {replaying === r.jobId
-                                    ? "loading…"
-                                    : `${r.count ?? "?"} · ${whenLabel(r.when)}`}
-                            </span>
-                        </button>
-                    ))}
+                    <div className="max-h-[22rem] space-y-0.5 overflow-y-auto pr-0.5">
+                        {recent.map((r) => (
+                            <RecentRunRow key={r.jobId} run={r} replaying={replaying}
+                                          onReplay={replayRun} onChange={setRecent} onError={setErr} />
+                        ))}
+                    </div>
                     <p className="text-[10px] leading-snug" style={{ color: "var(--text-muted)" }}>
-                        Click one to draw it again. The result is re-read from the
-                        server that ran it, so it is the real output and not a
-                        copy that has drifted from it.
+                        Click a run to draw it again. The list is shared by every
+                        device. "Add to layers" lists the run under the image it was
+                        run on, in the layer rail.
                     </p>
                 </div>
             )}
@@ -2982,6 +2983,106 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     imageryIdB={imageryIdB}
                     isRaster={isRasterTask}
                 />
+            )}
+        </div>
+    );
+}
+
+
+/*
+ * One row of Recent runs: replay on click, and its own exports and "add to
+ * layers". Exports read the run from the host serving the page now, not the
+ * address it had when it ran: a quick tunnel changes its address on every
+ * restart, while the job stays on the same machine.
+ */
+const RASTER_EXPORT = new Set(["landcover", "water", "waterchange", "vegchange",
+                               "buildingchange", "waterquality"]);
+const DATAMODEL_EXPORT = new Set(["hisup", "roadnet"]);
+
+function RecentRunRow({ run, replaying, onReplay, onChange, onError }) {
+    const [open, setOpen] = useState(false);
+    const [busy, setBusy] = useState("");
+    const base = gpuBase();
+    const jid = encodeURIComponent(run.jobId);
+    const stem = `${(run.taskLabel || run.task || "run").replace(/[^A-Za-z0-9]+/g, "_")}_${run.jobId}`;
+
+    const asFile = async (fmt) => {
+        setBusy(fmt);
+        try {
+            const r = await fetch(`${base}/area/${jid}/result.geojson`);
+            if (!r.ok) throw new Error(`the server no longer has this run (HTTP ${r.status})`);
+            const fc = await r.json();
+            if (fmt === "kml") {
+                download(new Blob([toKml(fc, run.taskLabel)], { type: "application/vnd.google-earth.kml+xml" }), `${stem}.kml`);
+            } else {
+                download(new Blob([JSON.stringify(fc)], { type: "application/geo+json" }), `${stem}.geojson`);
+            }
+            onError("");
+        } catch (e) {
+            onError(`Export failed: ${e.message}`);
+        } finally {
+            setBusy("");
+        }
+    };
+
+    const toggleLayers = async () => {
+        setBusy("layers");
+        try {
+            if (run.publishedAs) await unpublishRun(base, run.jobId);
+            else await publishRun(base, run.jobId);
+            onChange(listRuns());
+            onError("");
+        } catch (e) {
+            onError(`Could not ${run.publishedAs ? "remove it from" : "add it to"} the layers: ${e.message}`);
+        } finally {
+            setBusy("");
+        }
+    };
+
+    const link = (href, label) => (
+        <a key={label} href={href} className="rounded px-1.5 py-0.5 underline"
+           style={{ color: "var(--text-dim)" }}>{label}</a>
+    );
+
+    return (
+        <div className="rounded" style={{ background: replaying === run.jobId ? "var(--surface-3)" : "transparent" }}>
+            <div className="flex items-center gap-1">
+                <button type="button" disabled={!!replaying} onClick={() => onReplay(run)}
+                        title={`${run.taskLabel} · job ${run.jobId}`}
+                        className="flex min-w-0 flex-1 items-center justify-between gap-2 px-1.5 py-1 text-left text-[11px] disabled:opacity-60"
+                        style={{ color: "var(--text-secondary)" }}>
+                    <span className="min-w-0 flex-1 truncate">
+                        {run.taskLabel}
+                        {run.publishedAs && <span style={{ color: "var(--ok)" }}> · in layers</span>}
+                    </span>
+                    <span style={{ color: "var(--text-muted)" }}>
+                        {replaying === run.jobId ? "loading…" : `${run.count ?? "?"} · ${whenLabel(run.when)}`}
+                    </span>
+                </button>
+                <button type="button" onClick={() => setOpen((o) => !o)} title="Export, add to layers"
+                        className="rounded px-1 py-1" style={{ color: "var(--text-muted)" }}>
+                    <Download size={12} />
+                </button>
+            </div>
+            {open && (
+                <div className="flex flex-wrap items-center gap-x-1 gap-y-0.5 px-1.5 pb-1.5 text-[10px]">
+                    <button type="button" className="rounded px-1.5 py-0.5 underline" style={{ color: "var(--text-dim)" }}
+                            onClick={() => asFile("geojson")} disabled={!!busy}>{busy === "geojson" ? "…" : "GeoJSON"}</button>
+                    <button type="button" className="rounded px-1.5 py-0.5 underline" style={{ color: "var(--text-dim)" }}
+                            onClick={() => asFile("kml")} disabled={!!busy}>{busy === "kml" ? "…" : "KML"}</button>
+                    {link(`${base}/results/${jid}/download`, "GeoPackage")}
+                    {DATAMODEL_EXPORT.has(run.task) && link(`${base}/results/${jid}/datamodel.zip`, "Shapefile")}
+                    {(run.kind === "raster" || RASTER_EXPORT.has(run.task)) && link(`${base}/results/${jid}/classes.tif`, "GeoTIFF")}
+                    <button type="button" onClick={toggleLayers} disabled={!!busy}
+                            className="ml-auto rounded px-1.5 py-0.5"
+                            style={{ background: "var(--surface-3)", color: run.publishedAs ? "var(--text-dim)" : "var(--signal)" }}
+                            title={run.publishedAs ? `Listed under ${run.publishedAs}` : "List this run under the image it was run on"}>
+                        {busy === "layers" ? "…" : run.publishedAs ? "Remove from layers" : "Add to layers"}
+                    </button>
+                    <button type="button" title="Remove from Recent runs" disabled={!!busy}
+                            onClick={async () => onChange(await deleteRun(base, run.jobId))}
+                            className="rounded px-1 py-0.5" style={{ color: "var(--text-muted)" }}>✕</button>
+                </div>
             )}
         </div>
     );
