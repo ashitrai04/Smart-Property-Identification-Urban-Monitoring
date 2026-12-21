@@ -17,7 +17,7 @@ import {
 } from "../lib/heights";
 import { logActivity } from "../lib/activityLog";
 import {
-    deleteRun, listRuns, publishRun, pushRun, rememberRun, syncRuns, unpublishRun, whenLabel,
+    deleteRun, listRuns, publishRun, pushRun, refreshRunning, rememberRun, syncRuns, unpublishRun, whenLabel,
 } from "../lib/recentRuns";
 import { toKml } from "../lib/kml";
 import { takeFromMap } from "../lib/mapHandoff";
@@ -869,13 +869,20 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const heardRef = useRef(0);           // when the machine last answered
     const gpu = useGpuStatus();
 
-    // The shared Recent runs list: fetched whenever this page is (re)pointed
-    // at a serving host, so every device shows the same runs.
+    // The shared Recent runs list: fetched when this page is (re)pointed at a
+    // serving host and every 20 s after, so a run queued in another tab or on
+    // another device shows up here - and any run still marked running is
+    // checked, so its count is filled in whichever tab notices it finished.
     useEffect(() => {
         if (!gpu.ok) return undefined;
         let live = true;
-        syncRuns(gpuBase()).then((rows) => { if (live) setRecent(rows); });
-        return () => { live = false; };
+        const tick = async () => {
+            const rows = await refreshRunning(gpuBase(), await syncRuns(gpuBase()));
+            if (live) setRecent(rows);
+        };
+        tick();
+        const t = setInterval(tick, 20000);
+        return () => { live = false; clearInterval(t); };
     }, [gpu.ok, gpu.base]);
 
     const hasAoi = Array.isArray(aoiFeatures) && aoiFeatures.length > 0;
@@ -1981,6 +1988,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             count: featsRef.current.length,
                             kind: rasterIdsRef.current.has(taskRef.current)
                                 ? "raster" : "vector",
+                            status: "done",
                             when: Date.now(),
                         };
                         setRecent(rememberRun(runRow));
@@ -2012,6 +2020,109 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         });
         return () => unregisterTour("areaModel");
     });
+
+    /*
+     * Run several models on the drawn area at once.
+     *
+     * Each ticked model is its own job on the shared queue, so with several
+     * model servers they run side by side rather than one after another.
+     * Each is added to Recent runs the moment it is queued - shared across
+     * devices, and still there if this page is closed - and its count is
+     * filled in when it finishes. Settings follow the panel: the picked
+     * image for single-date models, 2017 -> 2026 satellite for the change
+     * models, the clearest Sentinel-2 pass for water quality, and the
+     * floor-change records chosen above.
+     */
+    const [multiPick, setMultiPick] = useState({});      // task id -> ticked
+    const [batch, setBatch] = useState([]);              // [{task,label,jobId,status,percent,msg}]
+    const batchPollRef = useRef(null);
+
+    const satFor = (year) => imagery.find((im) =>
+        (im.kind || "").toLowerCase() === "satellite" && String(im.name || "").includes(year));
+
+    const runSelected = async () => {
+        const picked = tasks.filter((t) => multiPick[t.id]);
+        if (!picked.length || !hasAoi) return;
+        setErr("");
+        const q = QUALITY.find((x) => x.id === quality) || QUALITY[0];
+        const aoi = aoiFeatures.length === 1
+            ? aoiFeatures[0]
+            : { type: "Feature", properties: {},
+                geometry: { type: "MultiPolygon", coordinates: aoiFeatures.map((f) => f.geometry.coordinates) } };
+        const a17 = satFor("2017"), b26 = satFor("2026");
+        let wqDate = date;
+        const rows = [];
+        for (const t of picked) {
+            const two = (t.needs || []).includes("imagery_id_b");
+            const body = { task: t.id, aoi, scales: q.scales, min_votes: q.votes };
+            if (two) {
+                if (!a17 || !b26) { rows.push({ task: t.id, label: t.label, status: "failed", msg: "needs both the 2017 and 2026 satellite images" }); continue; }
+                body.imagery_id = a17.id; body.imagery_id_b = b26.id;
+            } else if (imageryId) {
+                body.imagery_id = imageryId;
+            }
+            if (t.id === "roadnet") { body.reg_mode = roadReg; body.regularize = roadReg !== "none"; }
+            if ((t.picks || []).includes("epoch_a")) { body.epoch_a = epochA; body.epoch_b = epochB || "sat26"; }
+            if ((t.picks || []).includes("date")) {
+                if (!wqDate) {
+                    try {
+                        const xs = aoiFeatures.flatMap((f) => (f.geometry.type === "MultiPolygon"
+                            ? f.geometry.coordinates.flat() : f.geometry.coordinates).flat());
+                        const bb = [Math.min(...xs.map((p) => p[0])), Math.min(...xs.map((p) => p[1])),
+                                    Math.max(...xs.map((p) => p[0])), Math.max(...xs.map((p) => p[1]))];
+                        const d = await (await gpuOnlyFetch(`/area/sentinel-dates?bbox=${bb.map((v) => v.toFixed(5)).join(",")}`)).json();
+                        const best = [...(d.dates || [])].sort((x, y) => (x.cloud ?? 100) - (y.cloud ?? 100))[0];
+                        wqDate = best?.date || "";
+                    } catch { /* reported below */ }
+                }
+                if (!wqDate) { rows.push({ task: t.id, label: t.label, status: "failed", msg: "no clear Sentinel-2 pass found for this area" }); continue; }
+                body.date = wqDate;
+            }
+            try {
+                const r = await gpuOnlyFetch("/area", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+                if (!r.ok) throw new Error(await serverRefusal(r, "start the run"));
+                const d = await r.json();
+                rows.push({ task: t.id, label: t.label, jobId: d.id, status: "queued", percent: 0 });
+                const runRow = { jobId: d.id, task: t.id, taskLabel: t.label, server: gpuBase(), aoi: aoiRef.current,
+                                 count: null, kind: rasterIdsRef.current.has(t.id) ? "raster" : "vector",
+                                 status: "running", when: Date.now() };
+                setRecent(rememberRun(runRow));
+                pushRun(gpuBase(), runRow);
+            } catch (e) {
+                rows.push({ task: t.id, label: t.label, status: "failed", msg: e.message === "GPU_OFFLINE" ? offlineMessage() : e.message });
+            }
+        }
+        setBatch(rows);
+    };
+
+    // Follow the batch until every job has finished, then stop asking.
+    useEffect(() => {
+        if (batchPollRef.current) { clearInterval(batchPollRef.current); batchPollRef.current = null; }
+        if (!batch.some((b) => b.jobId && (b.status === "queued" || b.status === "running"))) return undefined;
+        batchPollRef.current = setInterval(async () => {
+            const next = await Promise.all(batch.map(async (b) => {
+                if (!b.jobId || !(b.status === "queued" || b.status === "running")) return b;
+                try {
+                    const r = await gpuOnlyFetch(`/area/${b.jobId}`);
+                    if (!r.ok) return b;
+                    const d = await r.json();
+                    const nb = { ...b, status: d.status, percent: Math.round(d.percent || 0), msg: d.message || "" };
+                    if (d.status === "done") {
+                        const feats = d.stats?.features;
+                        const n = d.buildings ?? (feats && typeof feats === "object"
+                            ? Object.values(feats).reduce((a, v) => a + (Number(v) || 0), 0) : null);
+                        const rows = listRuns().map((x) => (x.jobId === b.jobId ? { ...x, count: n, status: "done", when: x.when } : x));
+                        const row = rows.find((x) => x.jobId === b.jobId);
+                        if (row) { setRecent(rememberRun(row)); pushRun(gpuBase(), row); }
+                    }
+                    return nb;
+                } catch { return b; }
+            }));
+            setBatch(next);
+        }, 5000);
+        return () => { if (batchPollRef.current) clearInterval(batchPollRef.current); };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [batch]);
 
     const start = async () => {
         if (!hasAoi) return;
@@ -2157,6 +2268,18 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             if (!r.ok) throw new Error(await serverRefusal(r, "start the run"));
             const d = await r.json();
             setJob({ id: d.id, status: "queued", percent: 0 });
+            // Into Recent runs as soon as it is queued, shared with every tab
+            // and device - so runs started in several tabs are all listed, and
+            // one whose tab is closed is still finished off by any other.
+            {
+                const tl = (tasks.find((x) => x.id === task) || {}).label || task;
+                const pending = { jobId: d.id, task, taskLabel: tl, server: gpuBase(),
+                                  aoi: aoiRef.current, count: null, status: "running",
+                                  kind: rasterIdsRef.current.has(task) ? "raster" : "vector",
+                                  when: Date.now() };
+                setRecent(rememberRun(pending));
+                pushRun(gpuBase(), pending);
+            }
             poll(d.id);
         } catch (e) {
             setErr(e.message === "GPU_OFFLINE"
@@ -2685,6 +2808,49 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 can be fetched by id; what was missing was the list, so a run
                 that scrolled away was unreachable even though the bytes were
                 still there. */}
+            {/* Several models at once, each on its own job. */}
+            {tasks.length > 0 && (
+                <details className="rounded-md p-2" style={{ background: "var(--surface-2)", border: "1px solid var(--line)" }}>
+                    <summary className="cursor-pointer text-[11px]" style={{ color: "var(--text-primary)" }}>
+                        Run several models{batch.length ? ` · ${batch.filter((b) => b.status === "done").length}/${batch.length} done` : ""}
+                    </summary>
+                    <div className="mt-1.5 space-y-0.5">
+                        <label className="flex items-center gap-2 text-[10.5px]" style={{ color: "var(--text-dim)" }}>
+                            <input type="checkbox"
+                                   checked={tasks.every((t) => multiPick[t.id])}
+                                   onChange={(e) => setMultiPick(Object.fromEntries(tasks.map((t) => [t.id, e.target.checked])))} />
+                            All models
+                        </label>
+                        {tasks.map((t) => (
+                            <label key={t.id} className="flex items-center gap-2 pl-3 text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                                <input type="checkbox" checked={!!multiPick[t.id]}
+                                       onChange={(e) => setMultiPick((m) => ({ ...m, [t.id]: e.target.checked }))} />
+                                {t.label}
+                            </label>
+                        ))}
+                        <p className="pt-1 text-[10px] leading-snug" style={{ color: "var(--text-muted)" }}>
+                            Uses the image picked above for single-date models, 2017 → 2026 satellite
+                            for the change models, and the clearest recent Sentinel-2 pass for water
+                            quality. Each runs as its own job, side by side on the GPU servers, and
+                            appears in Recent runs.
+                        </p>
+                        <Button className="mt-1 w-full" onClick={runSelected}
+                                disabled={!hasAoi || !tasks.some((t) => multiPick[t.id])}>
+                            <Play size={12} /> Run selected ({tasks.filter((t) => multiPick[t.id]).length})
+                        </Button>
+                        {batch.map((b) => (
+                            <div key={b.jobId || b.task} className="flex items-center justify-between gap-2 text-[10.5px]"
+                                 title={b.msg || ""} style={{ color: b.status === "failed" ? "var(--danger)" : "var(--text-dim)" }}>
+                                <span className="truncate">{b.label}</span>
+                                <span className="mono shrink-0">
+                                    {b.status === "running" ? `${b.percent ?? 0}%` : b.status}
+                                </span>
+                            </div>
+                        ))}
+                    </div>
+                </details>
+            )}
+
             {recent.length > 0 && (
                 <div className="space-y-1 rounded-md p-2"
                      style={{ background: "var(--surface-2)", border: "1px solid var(--line)" }}>
@@ -3123,7 +3289,9 @@ function RecentRunRow({ run, replaying, onReplay, onChange, onError }) {
                         {run.publishedAs && <span style={{ color: "var(--ok)" }}> · in layers</span>}
                     </span>
                     <span style={{ color: "var(--text-muted)" }}>
-                        {replaying === run.jobId ? "loading…" : `${run.count ?? "?"} · ${whenLabel(run.when)}`}
+                        {replaying === run.jobId ? "loading…"
+                            : run.status === "running" ? `running · ${whenLabel(run.when)}`
+                                : `${run.count ?? "?"} · ${whenLabel(run.when)}`}
                     </span>
                 </button>
                 <button type="button" onClick={() => setOpen((o) => !o)} title="Export, add to layers"
