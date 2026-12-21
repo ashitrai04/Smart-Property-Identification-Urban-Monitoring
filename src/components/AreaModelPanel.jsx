@@ -586,6 +586,8 @@ function HeightChangeBlock({ hc }) {
 export default function AreaModelPanel({ map, aoiFeatures }) {
     const [tasks, setTasks] = useState([]);
     const [task, setTask] = useState("hisup");
+    // The model whose result is on the map - a replay can differ from the picker.
+    const [shownTask, setShownTask] = useState(null);
     // Both road checkpoints take the same parameters and show the same
     // controls, so ask "is this a road task" once rather than naming the
     // versions in every branch - that is how a v3 ends up with no controls.
@@ -1580,10 +1582,32 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             return;
         }
         if (run.task !== "hisup") return;
+        // The server measures heights itself while it runs. If it tried and
+        // got nothing usable (no surface for that imagery, say), the live
+        // run had no heights either - measuring again here could only use a
+        // different surface, which is worse than none.
+        const tried = feats.find((f) => f.properties?.measurement_quality);
+        if (tried) {
+            setHeightNote(`No height for these buildings (${tried.properties.measurement_quality.replace(/_/g, " ")}).`);
+            return;
+        }
         heightEpochRef.current = null;
         heightReportRef.current = null;
         setHeightReport(null);
-        if (run.imageryId) {
+        const verdict = run._heights;          // the job's own: which surface, or none
+        if (verdict && verdict.apply === false) {
+            heightsApplyRef.current = false;
+            setHeightNote(verdict.why || NO_MATCHING_SURFACE);
+            return;
+        }
+        if (verdict?.epoch) {
+            heightEpochRef.current = verdict.epoch;
+        } else if (!run.imageryId) {
+            // Neither the job nor the record says which imagery it was:
+            // measuring against the default surface could be the wrong year.
+            setHeightNote("This run does not say which imagery it used, so its heights cannot be matched to a surface.");
+            return;
+        } else {
             const he = await heightEpochFor(run.imageryId);
             if (!he.epoch) {
                 heightsApplyRef.current = false;
@@ -1625,6 +1649,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
              */
             const id = run.jobId;
             const t = run.task || "";
+            setShownTask(t);
             const two = (tasks.find((x) => x.id === t)?.needs || []).includes("imagery_id_b");
             taskRef.current = t;
             isTwoEpochRef.current = two;
@@ -1673,7 +1698,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             setDone(true);
             // Not awaited: the footprints are on the map now, and the
             // storey colours arrive batch by batch, as in a live run.
-            if (!rasterIdsRef.current.has(t)) restoreHeights(run, token);
+            if (!rasterIdsRef.current.has(t)) restoreHeights({ ...run, _heights: jobState?.heights }, token);
             if (run.aoi?.features?.length && map) {
                 try {
                     const xs = [], ys = [];
@@ -2274,6 +2299,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         }
         runRef.current += 1;
         taskRef.current = task;          // this run's model, whatever the select does next
+        setShownTask(task);
 
         setErr(""); setDone(false); setJob(null); setCount(0); setHandoff(null);
         setHeights(null); setByFloors(false); setHeightNote("");
@@ -3033,7 +3059,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     <div className="flex items-center justify-between text-[11px]">
                         <span style={{ color: "var(--text-primary)" }}>
                             <span className="mono">{count.toLocaleString()}</span>
-                            {task === "hisup" ? " buildings" : " features"}
+                            {(shownTask || task) === "hisup" ? " buildings" : " features"}
                         </span>
                         {(done || !running) && (
                             <span className="flex items-center gap-1">
@@ -3049,7 +3075,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     {(done || !running) && (
                         <RunQuery map={map} features={featsRef.current} version={`${job?.id || ""}:${count}`}
                                   layers={QUERY_LAYERS} onApplied={push}
-                                  label={task === "hisup" ? "buildings" : "features"} />
+                                  label={(shownTask || task) === "hisup" ? "buildings" : "features"} />
                     )}
                     {/* Land-use runs return several classes; say which. */}
                     {task !== "hisup" && layerCounts.length > 0 && (

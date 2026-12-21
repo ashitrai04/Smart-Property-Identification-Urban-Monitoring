@@ -23,9 +23,33 @@ const STATUS_TEXT = { done: "Completed", failed: "Failed", cancelled: "Cancelled
 
 const statusOf = (r) => r.status || (r.count != null ? "done" : "running");
 
+/* Area of the drawn outline (spherical excess on a 6371 km sphere), for runs
+   recorded without one. */
+function outlineKm2(aoi) {
+    const R = 6371.0088, rad = Math.PI / 180;
+    let total = 0;
+    const ringArea = (ring) => {
+        let s = 0;
+        for (let i = 0; i < ring.length - 1; i += 1) {
+            const [x1, y1] = ring[i], [x2, y2] = ring[i + 1];
+            s += (x2 - x1) * rad * (2 + Math.sin(y1 * rad) + Math.sin(y2 * rad));
+        }
+        return Math.abs(s * R * R / 2);
+    };
+    for (const f of aoi?.features || (aoi?.geometry ? [aoi] : [])) {
+        const g = f.geometry || {};
+        const polys = g.type === "MultiPolygon" ? g.coordinates : g.type === "Polygon" ? [g.coordinates] : [];
+        for (const p of polys) {
+            total += ringArea(p[0] || []);
+            for (const hole of p.slice(1)) total -= ringArea(hole);
+        }
+    }
+    return total > 0 ? total : null;
+}
+
 function areaOf(r) {
-    if (Number.isFinite(r.areaKm2)) return `${r.areaKm2.toFixed(2)} km²`;
-    return "—";
+    const a = Number.isFinite(r.areaKm2) ? r.areaKm2 : outlineKm2(r.aoi);
+    return a ? `${a.toFixed(2)} km²` : "—";
 }
 
 export default function ModelRunsLog() {

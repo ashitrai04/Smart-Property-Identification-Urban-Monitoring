@@ -139,7 +139,10 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
         }
     }, [numericFields, sumField]);
 
-    const active = conds.length > 0 || text.trim() !== "" || (sort.field && limit > 0);
+    // A condition still being typed (no value yet) is not applied.
+    const ready = useMemo(() => conds.filter((c) => c.field && (["empty", "notempty"].includes(c.op)
+        || (c.value !== undefined && c.value !== null && String(c.value).trim() !== ""))), [conds]);
+    const active = ready.length > 0 || text.trim() !== "" || (sort.field && limit > 0);
 
     const result = useMemo(() => {
         const fs = features || [];
@@ -147,8 +150,8 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
         const q = text.trim().toLowerCase();
         let hits = fs.filter((f) => {
             const p = f.properties || {};
-            if (conds.length) {
-                const r = conds.map((c) => test(p, c, byName[c.field]?.numeric));
+            if (ready.length) {
+                const r = ready.map((c) => test(p, c, byName[c.field]?.numeric));
                 if (match === "all" ? !r.every(Boolean) : !r.some(Boolean)) return false;
             }
             if (q) {
@@ -172,7 +175,7 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
             if (limit > 0) hits = hits.slice(0, limit);
         }
         return hits;
-    }, [open, active, features, conds, match, text, sort, limit, byName]);
+    }, [open, active, features, ready, match, text, sort, limit, byName]);
 
     // Show only the matches on the map (or dim the rest).
     const appliedRef = useRef(false);
@@ -380,7 +383,7 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
                                     placeholder="top N" className={box} style={{ width: 64 }} />
                             </>
                         )}
-                        {active && (
+                        {(active || conds.length > 0) && (
                             <button onClick={() => { setConds([]); setText(""); setSort({ field: "", order: "desc" }); setLimit(0); setSaid(""); }}
                                 className="text-[11px] text-[var(--text-muted)] hover:text-[var(--critical)] ml-auto">Clear</button>
                         )}
