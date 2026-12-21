@@ -148,27 +148,35 @@ def up(args):
         first_idx = 0
     print("server on port %s is using %s" % (first_port, first_dev))
 
-    # Slots: per_card servers on every card, the first server being slot 0 of
-    # its card. Ports are fixed per slot (8800 + card + 2*slot), so running
-    # --up again starts only the slots that are missing.
+    # How many servers each card already has, from what each server reports
+    # as its PHYSICAL card - not from port numbers. The first server picks
+    # its card by free memory, so it is not necessarily on card 0, and a
+    # port-based guess skipped a card's slot when it was not.
+    have = {}
+    for _pid, _a, p in rows:
+        g = ((_health(p) or {}).get("gpu") or {}) if p else {}
+        try:
+            c = int(str(g.get("physical") or g.get("device") or "").split(":", 1)[1])
+        except Exception:                                     # noqa: BLE001
+            continue
+        have[c] = have.get(c, 0) + 1
     free = _free_gb()
-    plan = [(slot, idx) for slot in range(per_card) for idx in cards
-            if not (idx == first_idx and slot == 0)]
+    plan = [idx for idx in cards for _ in range(max(0, per_card - have.get(idx, 0)))]
+    if not plan:
+        print("every card already has %d server(s): %s" % (per_card, have))
     started = []
-    for slot, idx in plan:
-        port = BASE_PORT + idx + 2 * slot
-        if port in taken:
-            print("port %d (cuda:%d slot %d) is already serving" % (port, idx, slot))
-            continue
+    for idx in plan:
         if free and free.get(idx, 0.0) < args.min_free_gb:
-            print("cuda:%d has %.1f GB free, under %.0f GB - not starting slot %d "
-                  "there (other users need the card too)"
-                  % (idx, free.get(idx, 0.0), args.min_free_gb, slot))
+            print("cuda:%d has %.1f GB free, under %.0f GB - not starting another "
+                  "server there (other users need the card too)"
+                  % (idx, free.get(idx, 0.0), args.min_free_gb))
             continue
+        port = BASE_PORT + 1
+        while port in taken:
+            port += 1
         taken.add(port)
         if free:
             free[idx] = free.get(idx, 0.0) - SERVER_GB
-
         argv = list(first_argv)
         for i, a in enumerate(argv):
             if a == "--port" and i + 1 < len(argv):
