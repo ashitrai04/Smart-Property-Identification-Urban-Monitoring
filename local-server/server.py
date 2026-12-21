@@ -88,6 +88,23 @@ DEFAULT_DISTRICT = os.environ.get("GEO_DEFAULT_DISTRICT", "ongole").lower()
 # Layer name -> pattern, most specific first (a "new buildings" file must not
 # become plain "buildings", and "road damage" must not become "roads").
 LAYER_RULES = [
+    # District runs (gpu-server/run_ongole_centre.sh). Checked first because
+    # their file names also contain generic words - "buildings", "water" -
+    # that the rules below would claim. publish_district_change.py writes
+    # one verdict per file under these names.
+    #
+    # The model's building detections get their own kind: under the 2017
+    # image a plain "buildings" layer is the 48,968-building municipal
+    # survey, and two files offering one kind show only the larger.
+    ("detected_buildings", r"^ongole_(2017|2026_sat_aligned|ori_drone|drone)_buildings$"),
+    ("altered_buildings",  r"bchg[_\- ]*(expanded|reduced|redeveloped)"),
+    ("veg_gained",         r"vegchg[_\- ]*gained"),
+    ("veg_built_over",     r"vegchg[_\- ]*built[_\- ]*over"),
+    ("veg_bare",           r"vegchg[_\- ]*(x|bare)$"),
+    ("veg_lost",           r"vegchg[_\- ]*lost"),
+    ("floor_growth",       r"floorchg[_\- ]*vertical[_\- ]*growth"),
+    ("floor_removal",      r"floorchg[_\- ]*possible[_\- ]*removal"),
+    ("water_quality",      r"_wq_\d{8}"),
     ("pothole_depth",     r"potholedepth|pothole_depth|depth"),
     ("waterlog",          r"waterlog|ponding|flooding"),
     ("encroachment",      r"encroach"),
@@ -123,7 +140,9 @@ LAYER_RULES = [
     ("waterbodies",       r"water|lake|tank|pond|canal|river"),
     ("openareas",         r"open|vacant|plot|barren|empty"),
 ]
-CHANGE_LAYERS = {"new_buildings", "removed_buildings", "new_roads",
+CHANGE_LAYERS = {"altered_buildings", "veg_gained", "veg_built_over", "veg_bare",
+                 "veg_lost", "floor_growth", "floor_removal",
+                 "new_buildings", "removed_buildings", "new_roads",
                  "demolished_roads", "extended_roads", "widened_roads",
                  "water_gained", "water_lost"}
 # Task each layer is published under, so the webapp's task filters match.
