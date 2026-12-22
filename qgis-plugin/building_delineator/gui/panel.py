@@ -209,6 +209,30 @@ def attribute_fields(features, skip=("layer",)):
     return [(k, kinds[k] or "string") for k in order]
 
 
+def live_rings(item):
+    """[(raw ring, settled ring)] for one item of a job's live feed.
+
+    The server writes two kinds. A "final" item carries both outlines - what
+    the detector found and what regularisation made of it - which the panel
+    animates from one to the other. A "preview" item (a change run's epochs,
+    and any model that streams through the newer live feed) carries a GeoJSON
+    geometry instead, drawn as it is. The panel read every item as the first
+    kind, so a preview stopped the run with KeyError: 'raw'. Anything that is
+    not a polygon is skipped: the live layer holds polygons.
+    """
+    if not isinstance(item, dict):
+        return []
+    if item.get("raw") and item.get("reg"):
+        return [(item["raw"], item["reg"])]
+    g = item.get("geom") or item.get("geometry") or {}
+    t, c = g.get("type"), g.get("coordinates") or []
+    if t == "Polygon" and c:
+        return [(c[0], c[0])]
+    if t == "MultiPolygon":
+        return [(p[0], p[0]) for p in c if p and p[0]]
+    return []
+
+
 def run_entries(rows):
     """Finished runs from the shared list, newest first: (label, row) pairs.
 
@@ -2055,15 +2079,18 @@ class DelineatorPanel(QWidget):
         import time
         due = time.time() * 1000 + SETTLE_MS
         for it in items:
-            colour = "%d,%d,%d" % (random.randint(60, 230), random.randint(60, 230),
-                                   random.randint(60, 230))
-            f = QgsFeature(self.layer.fields())
-            f.setGeometry(_ring_geom(it["raw"]))
-            f["building_id"] = 0
-            f["area_m2"] = float(it.get("area_m2") or 0)
-            f["colour"] = colour
-            f["stage"] = "raw"
-            feats.append((f, it["reg"]))
+            for raw, reg in live_rings(it):
+                colour = "%d,%d,%d" % (random.randint(60, 230), random.randint(60, 230),
+                                       random.randint(60, 230))
+                f = QgsFeature(self.layer.fields())
+                f.setGeometry(_ring_geom(raw))
+                f["building_id"] = 0
+                f["area_m2"] = float(it.get("area_m2") or 0)
+                f["colour"] = colour
+                f["stage"] = "raw"
+                feats.append((f, reg))
+        if not feats:
+            return
         ok, added = dp.addFeatures([f for f, _ in feats])
         for (f, reg), made in zip(feats, added):
             self.pending.append((made.id(), reg, due))

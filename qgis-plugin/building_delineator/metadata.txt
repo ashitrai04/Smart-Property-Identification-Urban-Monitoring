@@ -3,7 +3,7 @@ name=Building Delineator
 qgisMinimumVersion=3.22
 description=Urbanly's urban models in QGIS: building footprints, roads, parking lots, open plots, land use, water and water quality, and change between dates for buildings, floors, roads, water and vegetation.
 about=Sends imagery or a drawn area to an Urbanly model server and returns one polygon per building - not a semantic mask. Built for dense terraced housing, where neighbours share walls and a mask merges a whole block into one shape. Footprints are returned already regularized to rectilinear outlines. The plugin itself contains no model: inference runs on the server you point it at, so QGIS needs no PyTorch and no GPU.
-version=0.11.0
+version=0.11.1
 author=Urbanly
 email=tarunsurya890@gmail.com
 tracker=https://github.com/ashitrai04/Smart-Property-Identification-Urban-Monitoring/issues
@@ -11,6 +11,11 @@ repository=https://github.com/ashitrai04/Smart-Property-Identification-Urban-Mon
 homepage=https://github.com/ashitrai04/Smart-Property-Identification-Urban-Monitoring
 category=Analysis
 changelog=
+  0.11.1 Fixes "KeyError: 'raw'" while a model runs. The server's live feed
+         sends two kinds of item - a building with its detected and
+         regularised outlines, and a preview geometry (change runs and the
+         newer feed) - and the panel read every item as the first kind, so a
+         preview stopped the run. Both now draw; anything else is skipped.
   0.11.0 Past runs: every finished run on the server - from the web app,
          this panel or a script - is listed with its model, image, count and
          date, and opens on the map with every attribute and the server's

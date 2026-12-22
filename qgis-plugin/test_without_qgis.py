@@ -673,6 +673,18 @@ def main():
     check("past runs: finished only, newest first, labelled with model, image and count",
           past_runs_listed_newest_first_finished_only)
 
+    from building_delineator.gui.panel import live_rings
+
+    def live_feed_reads_both_kinds_of_item():
+        ring = [[80.0, 15.0], [80.001, 15.0], [80.001, 15.001], [80.0, 15.0]]
+        _eq(live_rings({"kind": "final", "raw": ring, "reg": ring}), [(ring, ring)])
+        _eq(live_rings({"kind": "preview", "geom": {"type": "Polygon", "coordinates": [ring]}}), [(ring, ring)])
+        _eq(len(live_rings({"kind": "preview", "geom": {"type": "MultiPolygon", "coordinates": [[ring], [ring]]}})), 2)
+        _eq(live_rings({"kind": "preview", "geom": {"type": "LineString", "coordinates": ring}}), [])
+        _eq(live_rings({"kind": "preview"}), [])
+    check("live feed: final and preview items both draw, nothing else crashes the run",
+          live_feed_reads_both_kinds_of_item)
+
     def building_change_addons_have_colours():
         _eq(layer_colour("not_assessed"), "148,163,184")
         _eq(layer_colour("persistent", {"persistent": "#2979FF"}), "41,121,255")
