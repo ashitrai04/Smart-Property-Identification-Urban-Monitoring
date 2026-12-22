@@ -466,7 +466,7 @@ def main():
         # ---- the drawn area against the chosen image -------------------
         # Repalle: a 500 m drone image. An area drawn over the same image
         # loaded WITHOUT its coordinate system lands at 0,0 in pixel units.
-        from building_delineator.gui.panel import aoi_vs_image
+        from building_delineator.gui.panel import aoi_vs_image, raster_unplaced
         REP = [80.8330855, 16.0195839, 80.8377817, 16.0241257]
         def sq(w, s, e, n):
             return {"type": "Feature", "geometry": {"type": "Polygon",
@@ -486,6 +486,19 @@ def main():
             _eq(aoi_vs_image(multi, REP), "inside")
         check("an area is placed against the image: inside, partial, outside, off the map",
               area_checks)
+
+        def unplaced_rasters():
+            # what GDAL reports for a plain TIFF with no location
+            _eq(raster_unplaced("", 0, None), True)
+            _eq(raster_unplaced("", 0, (0, 1, 0, 0, 0, 1)), True)
+            # a georeferenced one, and one placed by ground control points
+            _eq(raster_unplaced('PROJCS["WGS 84 / UTM zone 44N"]', 0,
+                                (509000.0, 0.06, 0, 1772000.0, 0, -0.06)), False)
+            _eq(raster_unplaced("", 4, None), False)
+            # a world file gives a transform without a projection
+            _eq(raster_unplaced("", 0, (509000.0, 0.06, 0, 1772000.0, 0, -0.06)), False)
+        check("a raster with no location is recognised, a placed one is not",
+              unplaced_rasters)
 
         # ---- the second epoch box, for water change --------------------
         def epoch_b_offers_the_other_layers():

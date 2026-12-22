@@ -344,6 +344,20 @@ def aoi_vs_image(feature, bounds):
     return "partial"
 
 
+def raster_unplaced(projection, gcp_count, geotransform):
+    """True when a raster file carries no location at all.
+
+    Such a file is laid out by QGIS in pixel units at 0,0 of whatever CRS the
+    project uses. In a project in metres (UTM, Web Mercator) an area drawn
+    over it gets real, valid-looking coordinates - a spot in the sea off
+    Africa, or on the equator - so the area alone cannot reveal the mistake;
+    only the layer under it can.
+    """
+    if projection or gcp_count:
+        return False
+    return geotransform is None or tuple(geotransform) == (0, 1, 0, 0, 0, 1)
+
+
 def imagery_entries(is_raster, qgis_rasters, server_rows):
     """What the Imagery box should offer. (label, data) pairs, in order.
 
@@ -1510,6 +1524,37 @@ class DelineatorPanel(QWidget):
     def _aoi_geojson(self):
         return {"type": "Feature", "properties": {}, "geometry": json.loads(self._aoi_wgs84().asJson())}
 
+    def _unplaced_under_aoi(self):
+        """Names of raster layers under the drawn area that have no location."""
+        try:
+            from osgeo import gdal
+        except ImportError:
+            return []
+        canvas_crs = self.canvas.mapSettings().destinationCrs()
+        box = self.aoi_geom.boundingBox()
+        out = []
+        for lyr in QgsProject.instance().mapLayers().values():
+            if not isinstance(lyr, QgsRasterLayer) or lyr.providerType() != "gdal":
+                continue
+            try:
+                ds = gdal.Open(lyr.dataProvider().dataSourceUri().split("|")[0])
+                unplaced = ds is not None and raster_unplaced(
+                    ds.GetProjection(), ds.GetGCPCount(),
+                    ds.GetGeoTransform(can_return_null=True))
+                ds = None
+            except Exception:
+                continue
+            if not unplaced:
+                continue
+            # An unplaced raster is drawn in the canvas's own units, so its
+            # extent compares with the area as it stands - no transform.
+            if lyr.extent().intersects(box):
+                out.append(lyr.name())
+        return out
+
+    def _where(self, west, south, east, north):
+        return "%.5f N, %.5f E" % ((south + north) / 2, (west + east) / 2)
+
     # ── running ─────────────────────────────────────────────────
     def run(self):
         if self.aoi_geom is None:
@@ -1529,6 +1574,19 @@ class DelineatorPanel(QWidget):
         # QGIS and the server share a machine.
         url = client.resolve(self.server.currentText())
         self.resolved = url
+        unplaced = self._unplaced_under_aoi()
+        if unplaced:
+            QMessageBox.information(
+                self, "This image has no location",
+                "The area is drawn over %s, which has no coordinate system. "
+                "QGIS lays such a file out at 0,0 in pixel units, so the area "
+                "is not really over the place in the picture."
+                % ", ".join("'%s'" % n for n in unplaced)
+                + chr(10) + chr(10) +
+                "Remove that layer, load the georeferenced copy of the image "
+                "(a GeoTIFF that opens in the right place over the basemap), "
+                "draw the area over that, and run again.")
+            return
         if aoi_vs_image(self._aoi_geojson(), None) == "off-map":
             QMessageBox.information(
                 self, "The area is not on the map",
@@ -1690,13 +1748,26 @@ class DelineatorPanel(QWidget):
                 where = aoi_vs_image(aoi, bounds)
                 if where == "outside":
                     self._reset_run_ui()
+                    bb = self._aoi_wgs84().boundingBox()
+                    here = self._where(bb.xMinimum(), bb.yMinimum(),
+                                       bb.xMaximum(), bb.yMaximum())
                     QMessageBox.information(
                         self, "The area is not over this image",
                         "The area you drew does not overlap %s, so the model "
-                        "would have nothing to read. Draw the area over the "
-                        "image (Zoom to it in the Imagery list's layer, or "
-                        "load it from the server), or choose Auto."
-                        % (row.get("name") or chosen_img))
+                        "would have nothing to read."
+                        % (row.get("name") or chosen_img)
+                        + chr(10) + chr(10) +
+                        "Your area is at %s; the image is at %s (map CRS %s)."
+                        % (here, self._where(*bounds),
+                           self.canvas.mapSettings().destinationCrs().authid()
+                           or "unknown")
+                        + chr(10) + chr(10) +
+                        "If the picture under your area is a copy with no "
+                        "location, QGIS has put it in the wrong place: load "
+                        "the georeferenced copy instead. Otherwise draw the "
+                        "area over the image, or choose Auto.")
+                    self._log("   area at %s, image at %s"
+                              % (here, self._where(*bounds)))
                     return
                 if where == "partial":
                     # Only the part over the image can be read. Sending the
