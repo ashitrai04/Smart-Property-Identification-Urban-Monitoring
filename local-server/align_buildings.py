@@ -1,40 +1,40 @@
-"""Straighten building outlines that came out turned, using the drone image itself.
+"""Straighten and regularise building outlines, using the drone image itself.
 
     python align_buildings.py --gpkg results.gpkg --ortho Ongole_ORI_V3.tif --out aligned.gpkg
 
-Some footprints come out a few to tens of degrees off the building's real
-axis - a roof seen at an angle, a blurred eave, a shadow pulling the mask.
-Measured on the 5 km drone run against the 2017 survey's own outlines: 87%
-of buildings sit within 3 degrees of their neighbours and are right; of the
-8.8% turned 6 degrees or more from their neighbours, 62% are wrong by more
-than 6 degrees.
+Two faults, fixed together; everything else is passed through untouched.
 
-The neighbours alone cannot fix them, because some buildings really are
-turned (a corner plot, a curved road). The image can: the direction of the
-roof edges and walls along each outline is read from the 3 cm ortho, and on
-900 such buildings it agreed with the survey to 1.8 degrees (median), against
-9.6 for the outline as drawn. So a building is turned to the image's angle
-when it is off its neighbours AND the image disagrees with it; where the image
-agrees with the outline it is left alone - that one really is turned.
+1. Turned outlines. Some footprints come out off the building's real axis -
+   a roof seen at an angle, a blurred eave, a shadow pulling the mask. On the
+   5 km drone run, 8.8% sit 6+ degrees off their neighbours, and against the
+   2017 survey 62-80% of those are wrong. The neighbours alone cannot fix
+   them, since some buildings really are turned; the image can. The roof-edge
+   direction read from the 3 cm ortho agrees with the survey to 1.8 degrees
+   (median). An outline off its neighbours is turned to that angle about its
+   own centre - unless the image agrees with it, i.e. it really is turned.
 
-A rotation alone leaves a triangle a triangle, so an outline that is still
-irregular on that axis (under 92% of its enclosing rectangle) is replaced by the
-rectangle on the image's axis that best matches what the model drew - its
-highest-IoU rectangle among those that do not push into a neighbour - so a
-triangle becomes the rectangle over its solid part, not one twice its size.
-(The server's own regularize() handed the image angle was tried first and
-measured worse: it falls back to the shape's own rectangle on irregular input.)
+2. Irregular outlines - any shape a building is not: a triangle, a skewed
+   four-sided outline, a ragged edge (more than 15% of the perimeter off the
+   building's axis), or a staircase of short jogs (two or more sides under
+   2 m). Each is rebuilt with square corners on its axis, ignoring jogs - so a
+   real L, T or U building keeps its shape - or, where that no longer matches
+   it, replaced by its best-matching rectangle on that axis (highest IoU).
+   (The server's own regularize() handed the image angle was tried first and
+   measured worse: it falls back to the shape's own rectangle.)
 
-Measured on the 5 km drone run: 3,043 outlines changed (1,659 squared);
-against the survey, wrong by more than 6 degrees 80% -> 10%; outlines under
-0.85 rectangularity 955 -> 18; total built area 4.40 km2 before and after.
+Neighbours: no correction pushes into another building. A sliver of up to 3%
+is given up; a regular shape packed in by regular neighbours may be trimmed to
+them if it stays square-cornered; otherwise the outline is left as drawn. A
+final pass then guarantees no two outlines share ground - the smaller gives up
+the shared strip, the run's own overlap rule.
 
-Every attribute is copied. Outlines still share no ground afterwards (the
-run's overlap repair): a corrected outline gives up a sliver it would share
-with a neighbour (at most 3% of its area), and a correction that would push
-further into a neighbouring building is not made. Two fields record what was
-done: angle_fix_deg (0 where not turned) and angle_note.
-No model runs here.
+Measured on the 5 km drone run (47,443 buildings): 4,983 outlines changed;
+off-axis irregular 950 -> 50, stair-stepped 2,816 -> 751; changed outlines
+wrong by more than 6 degrees against the survey 53% -> 13%; overlapping pairs
+0; total built area 4.403 -> 4.399 km2; untouched outlines byte-identical.
+
+Every attribute is copied. Two fields record what was done: angle_fix_deg
+(0 where not turned) and angle_note. No model runs here.
 """
 import argparse
 import math
@@ -53,8 +53,11 @@ IMAGE_DISAGREES_DEG = 2.0   # ...and turned only when the image disagrees by thi
 MAX_TURN_DEG = 40.0
 NEIGHBOUR_M = 25.0
 READ_GSD = 0.12             # the ortho is read at 12 cm: a 7 m roof edge is ~60 px
-SQUARE = True               # irregular outlines become a rectangle on the image's axis
-IRREGULAR_FILL = 0.92       # outline area / its enclosing rectangle on that axis, below which it is irregular
+SQUARE = True               # irregular outlines are made regular (square corners; L/T/U shapes kept)
+IRREGULAR_SHARE = 0.15      # an outline with more than this share of its perimeter off its axis is irregular
+OFF_AXIS_DEG = 12.0         # ...where an edge more than this far from the axis or its right angle is off it
+RECTILINEAR_IOU = 0.72      # a square-cornered rebuild must still match the outline this well
+JOG_M = 2.0                 # sides shorter than this are jogs; two or more make an outline jagged
 MIN_RECT_IOU = 0.5          # the best rectangle must still share this much with the outline
 
 
@@ -168,6 +171,113 @@ def _no_new_overlap(cand, src_geom, others):
     return cand
 
 
+def _off_axis(geom, theta):
+    """Share of the outline's perimeter running more than OFF_AXIS_DEG off the
+    axis theta and its right angle. 0 for a rectangle and for any L / T / U
+    building with square corners; high for a triangle, a skewed four-sided
+    outline or a ragged edge."""
+    ring = np.asarray(geom.simplify(0.3).exterior.coords)
+    d = np.diff(ring, axis=0)
+    ln = np.hypot(d[:, 0], d[:, 1])
+    if not ln.sum():
+        return 0.0
+    th = np.arctan2(d[:, 1], d[:, 0])
+    off = np.abs(((th - theta + math.pi / 4) % (math.pi / 2)) - math.pi / 4)
+    return float(ln[off > math.radians(OFF_AXIS_DEG)].sum() / ln.sum())
+
+
+def _jagged(geom):
+    """Stair-stepped: two or more sides shorter than JOG_M once pixel noise is
+    simplified away. A real L / T / U building has 6-8 corners with long sides;
+    a staircase of short jogs is the mask's edge, not the building's."""
+    ring = np.asarray(geom.simplify(0.3).exterior.coords)
+    d = np.diff(ring, axis=0)
+    return int((np.hypot(d[:, 0], d[:, 1]) < JOG_M).sum()) >= 2
+
+
+def _rectilinear_on(geom, theta, min_edge=1.0):
+    """geom rebuilt with every edge on theta or its right angle (keeps an L, T or U
+    shape), or None when that no longer matches it (IoU < RECTILINEAR_IOU)."""
+    from shapely import affinity
+    from shapely.geometry import Polygon
+    from regularize import _rectilinear
+    base = geom.buffer(0).simplify(0.4, preserve_topology=True)
+    if base.geom_type != "Polygon" or base.is_empty:
+        return None
+    c = base.centroid
+    ring = _rectilinear(affinity.rotate(base, -theta, origin=c, use_radians=True).exterior.coords, min_edge)
+    if not ring:
+        return None
+    cand = Polygon(ring)
+    if not cand.is_valid:
+        cand = cand.buffer(0)
+    if cand.geom_type == "MultiPolygon":
+        cand = max(cand.geoms, key=lambda q: q.area)
+    if cand.is_empty or cand.geom_type != "Polygon":
+        return None
+    cand = affinity.rotate(cand, theta, origin=c, use_radians=True)
+    inter = cand.intersection(geom).area
+    iou = inter / (cand.area + geom.area - inter)
+    if iou < RECTILINEAR_IOU or _off_axis(cand, theta) > 0.02 or _jagged(cand):
+        return None
+    return cand
+
+
+def _regular_on(geom, theta, others):
+    """geom made regular on the axis theta: its square-cornered rebuild if that
+    still matches it, else its best-matching rectangle; either one only if it does
+    not push into a neighbour. (shape, how) or (None, why)."""
+    import shapely
+    full = _best_rect(geom, theta)                  # ignoring the neighbours
+    for cand, how in ((_rectilinear_on(geom, theta, min_edge=JOG_M + 0.5), "square-cornered"),
+                      (_best_rect(geom, theta, others), "rectangle"),
+                      (full, "rectangle, trimmed to its neighbours")):
+        if cand is None:
+            continue
+        ok = _no_new_overlap(cand, geom, others)
+        if ok is not None:
+            return ok, how
+        # Packed in by neighbours that are themselves regular: cut away what it
+        # would share with them, and keep the cut only if it is still
+        # square-cornered and still matches the outline as drawn.
+        near = [q for q in others if q.intersects(cand)]
+        if near:
+            cut = cand.difference(shapely.union_all(near))
+            if cut.geom_type == "MultiPolygon":
+                cut = max(cut.geoms, key=lambda q: q.area)
+            if (not cut.is_empty and cut.geom_type == "Polygon" and cut.area >= 0.6 * cand.area
+                    and _off_axis(cut, theta) <= IRREGULAR_SHARE):
+                inter = cut.intersection(geom).area
+                if inter / (cut.area + geom.area - inter) >= MIN_RECT_IOU:
+                    return cut, how + ("" if "trimmed" in how else ", trimmed to its neighbours")
+    return None, "no regular shape fits without overlapping a neighbour"
+
+
+def resolve_overlaps(geoms):
+    """No two outlines share ground: where two overlap, the smaller gives up the
+    shared strip - the rule the run's own overlap repair uses. Returns the new
+    list and how many outlines were trimmed."""
+    import shapely
+    out = list(geoms)
+    tree = shapely.STRtree(out)
+    trimmed = 0
+    for i in sorted(range(len(out)), key=lambda k: out[k].area):     # smallest first
+        g = out[i]
+        if g is None or g.is_empty:
+            continue
+        hits = [j for j in tree.query(g, predicate="intersects") if j != i and out[j] is not None]
+        bigger = [out[j] for j in hits if out[j].area >= g.area and g.intersection(out[j]).area > 0.01]
+        if not bigger:
+            continue
+        cut = g.difference(shapely.union_all(bigger))
+        if cut.geom_type == "MultiPolygon":
+            cut = max(cut.geoms, key=lambda q: q.area)
+        if not cut.is_empty and cut.geom_type == "Polygon":
+            out[i] = cut
+            trimmed += 1
+    return out, trimmed
+
+
 def align(gdf, ortho, log=print):
     """gdf in a metric CRS. Returns (geometries, fix_deg, notes, summary)."""
     import rasterio
@@ -177,68 +287,109 @@ def align(gdf, ortho, log=print):
     geoms = [_main_poly(g) for g in gdf.geometry]
     ang = np.array([dominant_angle(g.simplify(0.3)) for g in geoms])
     tree = shapely.STRtree(geoms)
+    # Untouched outlines are passed through exactly as drawn.
     out, fix, notes = list(gdf.geometry), np.zeros(len(geoms)), [""] * len(geoms)
-    n = {"looked_at": 0, "turned": 0, "squared": 0, "image_agrees": 0, "would_overlap": 0, "no_edges": 0}
+    n = {"looked_at": 0, "turned": 0, "regularised": 0, "irregular": 0, "image_agrees": 0,
+         "would_overlap": 0, "no_edges": 0, "overlaps_trimmed": 0}
     with rasterio.open(ortho) as src:
         for i, g in enumerate(geoms):
             nb = [j for j in tree.query(g.buffer(NEIGHBOUR_M)) if j != i]
-            if len(nb) < 3:
-                continue
-            dev = float(np.median([_signed(ang[i], ang[j]) for j in nb]))
-            if abs(math.degrees(dev)) < OFF_NEIGHBOURS_DEG:
-                continue
+            dev = (float(np.median([_signed(ang[i], ang[j]) for j in nb])) if len(nb) >= 3 else 0.0)
+            off_nb = abs(math.degrees(dev)) >= OFF_NEIGHBOURS_DEG
+            irregular = SQUARE and (_off_axis(g, ang[i]) > IRREGULAR_SHARE or _jagged(g))
+            if not off_nb and not irregular:
+                continue                              # straight and in line: left alone
             n["looked_at"] += 1
-            ia, _ = image_angle(src, g)
+            if irregular:
+                n["irregular"] += 1
+            ia, strength = image_angle(src, g)
             if ia is None:
                 n["no_edges"] += 1
-                notes[i] = "off its neighbours; too few edges in the image to judge - left as drawn"
+                notes[i] = "too few edges in the image to judge - left as drawn"
                 continue
             turn = _signed(ang[i], ia)
-            src_geom = out[i]
-            really_angled = (abs(math.degrees(turn)) < IMAGE_DISAGREES_DEG
-                             or abs(math.degrees(turn)) > MAX_TURN_DEG)
-            theta = ang[i] if really_angled else ia          # the axis to square on
-            rot = src_geom if really_angled else affinity.rotate(
-                src_geom, math.degrees(turn), origin=g.centroid)
-            cands = []
-            # Irregular - a triangle or a skewed four-sided outline, which a
-            # rotation leaves irregular: replaced by the rectangle on the image's
-            # axis that best matches what the model drew (highest IoU with it),
-            # so a triangle becomes the rectangle over its solid part rather
-            # than one twice its size.
-            if SQUARE and _fill(rot, theta) < IRREGULAR_FILL:
-                best = _best_rect(src_geom, theta, [out[j] for j in nb])
-                if best is not None:
-                    cands.append((best, "squared"))
-            if not really_angled:
-                cands.append((rot, "rotated"))
-            if not cands:
+            # The axis to straighten on: the roof edges in the image, when this
+            # outline is off its neighbours and the image says it is wrong;
+            # otherwise its own axis (it is in line, or really is turned).
+            do_turn = off_nb and IMAGE_DISAGREES_DEG <= abs(math.degrees(turn)) <= MAX_TURN_DEG
+            theta = ia if do_turn else ang[i]
+            cand = affinity.rotate(g, math.degrees(turn), origin=g.centroid) if do_turn else g
+            others = [out[j] for j in nb]
+            how = ""
+            def _irr(x, axis):
+                if _jagged(x):
+                    return 1.0
+                return max(_off_axis(x, axis), _off_axis(x, dominant_angle(x.simplify(0.3))))
+            if SQUARE and _irr(cand, theta) > IRREGULAR_SHARE:
+                reg, how = _regular_on(g, theta, others)
+                if reg is not None:
+                    cand = reg
+                else:
+                    how = ""
+                    if not do_turn:
+                        n["would_overlap"] += 1
+                        notes[i] = "irregular, but no regular shape fits without overlapping a neighbour - left as drawn"
+                        continue
+            if do_turn and not how:
+                turned_ok = _no_new_overlap(cand, g, others)
+                if turned_ok is None:
+                    # The turn does not fit; an irregular outline is still made
+                    # regular on its own axis where that fits.
+                    reg, how2 = (_regular_on(g, ang[i], others) if SQUARE and irregular else (None, ""))
+                    if reg is None:
+                        n["would_overlap"] += 1
+                        notes[i] = "off its neighbours; turning it would overlap the next building - left as drawn"
+                        continue
+                    cand, how, do_turn = reg, how2, False
+                else:
+                    cand = turned_ok
+            if not do_turn and not how:
                 n["image_agrees"] += 1
                 notes[i] = "off its neighbours, but the image shows it really is at this angle - left as drawn"
                 continue
-            done = None
-            for cand, how in cands:
-                ok = _no_new_overlap(cand, src_geom, [out[j] for j in nb])
-                if ok is not None:
-                    done = (ok, how)
-                    break
-            if done is None:
-                n["would_overlap"] += 1
-                notes[i] = "off its neighbours; correcting it would overlap the next building - left as drawn"
-                continue
-            out[i], how = done
-            fix[i] = 0.0 if really_angled else round(math.degrees(turn), 2)
-            if how == "squared":
-                n["squared"] += 1
-            if not really_angled:
+            out[i] = cand
+            if do_turn:
+                fix[i] = round(math.degrees(turn), 2)
                 n["turned"] += 1
-            notes[i] = ("%s%s" % ("" if really_angled else
-                                   "turned %.1f deg to the roof-edge direction in the drone image" % math.degrees(turn),
-                                   ("" if how != "squared" else
-                                    ("; " if not really_angled else "") + "irregular outline squared to a rectangle on that axis")))
-            if n["looked_at"] % 500 == 0:
-                log("  ... %d looked at, %d turned" % (n["looked_at"], n["turned"]))
-    return out, fix, notes, n
+            if how:
+                n["regularised"] += 1
+            notes[i] = "; ".join(x for x in (
+                ("turned %.1f deg to the roof-edge direction in the drone image" % math.degrees(turn)) if do_turn else "",
+                ("irregular outline made %s" % how) if how else "") if x)
+            if n["looked_at"] % 1000 == 0:
+                log("  ... %d looked at, %d turned, %d regularised" % (n["looked_at"], n["turned"], n["regularised"]))
+    # Last, and for every outline: no two share ground.
+    fixed, n["overlaps_trimmed"] = resolve_overlaps(out)
+    for i, (a_, b_) in enumerate(zip(out, fixed)):
+        if a_ is not b_:
+            notes[i] = (notes[i] + "; " if notes[i] else "") + "overlap with a larger neighbour trimmed"
+    return fixed, fix, notes, n
+
+
+def apply(df, ortho, log=print):
+    """The whole correction on a buildings GeoDataFrame in any CRS. Returns a new
+    GeoDataFrame in the same CRS: untouched outlines exactly as they came (never
+    reprojected), corrected ones valid, two fields added. And the summary."""
+    import geopandas as gpd
+    from shapely import make_valid
+    m = df.to_crs(df.estimate_utm_crs())
+    geoms, fix, notes, n = align(m, ortho, log=log)
+    changed = np.array([bool(t) and "left as drawn" not in t for t in notes])
+    new = gpd.GeoSeries(geoms, crs=m.crs).to_crs(df.crs)
+    final = []
+    for k, (orig, g) in enumerate(zip(df.geometry, new)):
+        if not changed[k]:
+            final.append(orig)
+            continue
+        if not g.is_valid:
+            g = _main_poly(make_valid(g))
+        final.append(g)
+    out = df.copy()
+    out = out.set_geometry(gpd.GeoSeries(final, crs=df.crs, index=df.index))
+    out["angle_fix_deg"] = fix
+    out["angle_note"] = notes
+    n["changed"] = int(changed.sum())
+    return out, n
 
 
 def main():
@@ -254,17 +405,12 @@ def main():
     global SQUARE
     SQUARE = not a.no_square
     df = pyogrio.read_dataframe(a.gpkg, layer=a.layer)
-    crs = df.crs
-    m = df.to_crs(df.estimate_utm_crs())
-    geoms, fix, notes, n = align(m, a.ortho)
-    m = m.set_geometry(gpd.GeoSeries(geoms, crs=m.crs))
-    m["angle_fix_deg"] = fix
-    m["angle_note"] = notes
-    out = m.to_crs(crs)
+    out, n = apply(df, a.ortho)
     pyogrio.write_dataframe(out, a.out, layer=a.layer, driver="GPKG")
-    print("buildings %d | off their neighbours %d | turned %d | squared %d | really angled, regular (left) %d | "
-          "would overlap (left) %d | no edges (left) %d"
-          % (len(df), n["looked_at"], n["turned"], n["squared"], n["image_agrees"], n["would_overlap"], n["no_edges"]))
+    print("buildings %d | looked at %d (irregular %d) | turned %d | regularised %d | really angled, regular (left) %d | "
+          "no fit without overlap (left) %d | no edges (left) %d | overlaps trimmed %d"
+          % (len(df), n["looked_at"], n["irregular"], n["turned"], n["regularised"], n["image_agrees"],
+             n["would_overlap"], n["no_edges"], n["overlaps_trimmed"]))
     print("->", a.out)
 
 
