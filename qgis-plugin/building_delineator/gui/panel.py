@@ -15,11 +15,12 @@ import base64
 import json
 import os
 import random
+import re
 
 from qgis.core import (QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform,
                        QgsFeature, QgsField, QgsFillSymbol, QgsGeometry, QgsPointXY,
                        QgsLineSymbol, QgsProject, QgsVectorLayer)
-from qgis.core import Qgis, QgsMessageLog, QgsRasterLayer, QgsWkbTypes
+from qgis.core import Qgis, QgsMessageLog, QgsRasterLayer, QgsRectangle, QgsWkbTypes
 from qgis.gui import QgsRubberBand
 from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QIcon
@@ -88,7 +89,12 @@ ROAD_REG = [("Smooth — follow the road edge (F1 0.786)", "smooth"),
 # Colours for the layers a road run returns, so the two read apart at a glance.
 LAYER_STYLE = {"roads": ("235,100,40", "polygon"),
                "road_centrelines": ("255,220,60", "line"),
-               "centrelines": ("255,220,60", "line")}
+               "centrelines": ("255,220,60", "line"),
+               # Building change add-ons: unchanged buildings (blue, as in the
+               # server's key), and buildings the drone survey found that
+               # neither satellite date did (grey - not a finding).
+               "persistent": ("41,121,255", "polygon"),
+               "not_assessed": ("148,163,184", "polygon")}
 
 # The presets that matter, measured rather than guessed - see PIPELINE.md.
 # "Best" is four resolutions with a 2-vote agreement filter, worth about five
@@ -201,6 +207,39 @@ def attribute_fields(features, skip=("layer",)):
             elif kinds[k] == "double" and not is_num:
                 kinds[k] = "string"
     return [(k, kinds[k] or "string") for k in order]
+
+
+def run_entries(rows):
+    """Finished runs from the shared list, newest first: (label, row) pairs.
+
+    Pure so it is tested without QGIS. A run is finished when it says "done",
+    or - written by an older web app - carries a count and no status at all.
+    """
+    import time as _t
+    out = []
+    for r in rows or []:
+        if not r.get("jobId"):
+            continue
+        st = r.get("status")
+        if not (st == "done" or (st is None and r.get("count") is not None)):
+            continue
+        label = re.sub(r"\s*\(2 epochs?\)\s*$", "", str(r.get("taskLabel") or r.get("task") or "run"))
+        bits = [label]
+        if r.get("imageryName"):
+            bits.append(str(r["imageryName"]))
+        if isinstance(r.get("count"), (int, float)) and r.get("kind") != "raster":
+            bits.append("{:,}".format(int(r["count"])))
+        if r.get("when"):
+            bits.append(_t.strftime("%d %b %H:%M", _t.localtime(r["when"] / 1000.0)))
+        out.append((" · ".join(bits), r))
+    out.sort(key=lambda e: -(e[1].get("when") or 0))
+    return out
+
+
+def run_title(row):
+    """The layer title for a past run: its model, and its image when known."""
+    label = re.sub(r"\s*\(2 epochs?\)\s*$", "", str(row.get("taskLabel") or row.get("task") or "Run"))
+    return "%s (%s)" % (label, row["imageryName"]) if row.get("imageryName") else label
 
 
 def imagery_entries(is_raster, qgis_rasters, server_rows):
@@ -512,6 +551,25 @@ class DelineatorPanel(QWidget):
         rl.addWidget(self.btn_export)
         v.addWidget(res)
 
+        # Past runs: everything finished on the server - from the web app, this
+        # panel or a script - opened here with every attribute, the server's
+        # own colours and its image in the title. Without this a run could only
+        # be seen in QGIS by the panel that started it.
+        past = QGroupBox("Past runs")
+        pl = QVBoxLayout(past)
+        self.runs = QComboBox()
+        self.runs.setToolTip("Finished runs on the server, newest first: model · image · count · when.")
+        pl.addWidget(self.runs)
+        row = QHBoxLayout()
+        self.btn_runs = QPushButton("Refresh")
+        self.btn_runs.clicked.connect(self._refresh_runs)
+        self.btn_open = QPushButton("Open on map")
+        self.btn_open.clicked.connect(self.open_run)
+        row.addWidget(self.btn_runs)
+        row.addWidget(self.btn_open, 1)
+        pl.addLayout(row)
+        v.addWidget(past)
+
         self.log = QTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumHeight(90)
@@ -720,6 +778,7 @@ class DelineatorPanel(QWidget):
 
         self._refresh_imagery(url)
         self._model_changed()
+        self._refresh_runs()
         gpu = (h.get("gpu") or {}).get("name")
         where = f"\n{url}" if asked.lower() in ("", "auto") else ""
         self.server_note.setText(f"✓ {h.get('device', '?')}"
@@ -1550,7 +1609,7 @@ class DelineatorPanel(QWidget):
     def _job_started(self, jid):
         self.job_id = jid
 
-    def _load_result(self):
+    def _load_result(self, title=None):
         """Fetch a result the job never streamed.
 
         Building runs publish each window as it finishes, so the map fills in
@@ -1591,7 +1650,7 @@ class DelineatorPanel(QWidget):
         # Qt 5's QVariant and Qt 6's QMetaType, so this runs on QGIS 3 and 4.
         total = 0
         self._full_layers = []
-        title = self.model.currentText().split(" — ")[0]
+        title = title or self.model.currentText().split(" — ")[0]
         for name, items in sorted(groups.items()):
             colour = layer_colour(name, legend)
             kind = LAYER_STYLE.get(name, ("", "polygon"))[1]
@@ -1665,7 +1724,7 @@ class DelineatorPanel(QWidget):
         self.pending = []
         self.layer = max(full, key=lambda l: l.featureCount())
 
-    def _load_classes(self):
+    def _load_classes(self, title=None, kind=None):
         """Pull a finished land-cover job's class raster and add it to the map.
 
         The GeoTIFF has its own colour table, so QGIS renders the nine classes
@@ -1675,8 +1734,8 @@ class DelineatorPanel(QWidget):
         import tempfile
         if not self.job_id:
             return 0
-        kind = self.model.currentData() or "classes"
-        title = self.model.currentText().split(" — ")[0] or "Class map"
+        kind = kind or self.model.currentData() or "classes"
+        title = title or self.model.currentText().split(" — ")[0] or "Class map"
         dest = os.path.join(tempfile.gettempdir(), "%s_%s.tif" % (kind, self.job_id))
         try:
             client.download_classes(self.job_id, dest, server=self.resolved)
@@ -1788,6 +1847,81 @@ class DelineatorPanel(QWidget):
             self.btn_height.setEnabled(bool(self.job_id) and n > 0
                                        and not self._is_road())
         self.task = None
+
+    # ── past runs ───────────────────────────────────────────────
+    def _refresh_runs(self):
+        self.runs.clear()
+        if not self.resolved:
+            self.runs.addItem("check the server first", None)
+            return
+        try:
+            rows = client.runs(self.resolved)
+        except client.ServerError as e:
+            self.runs.addItem("could not read the run list: %s" % str(e)[:80], None)
+            return
+        entries = run_entries(rows)
+        for label, row in entries:
+            self.runs.addItem(label, row)
+        if not entries:
+            self.runs.addItem("no finished runs on this server", None)
+
+    def open_run(self):
+        """Load a finished run onto the map, as if this panel had just run it."""
+        row = self.runs.currentData()
+        if not row:
+            return
+        jid = row["jobId"]
+        title = run_title(row)
+        self.job_id = jid
+        self.layer = None
+        self._full_layers = []
+        self.count.setText("loading %s…" % title)
+        QgsApplication.processEvents()
+        n, noun = 0, "features"
+        if row.get("kind") == "raster":
+            n = self._load_classes(title=title, kind=row.get("task"))
+            noun = "class map"
+            if n:
+                self._log("Opened %s — class map." % title)
+        if not n:
+            n = self._load_result(title=title)
+            noun = "features"
+            if n:
+                self._adopt_full_result()
+                self._log("Opened %s — %d features." % (title, n))
+        if not n:
+            self.count.setText("—")
+            self._log("%s has no result on this server any more." % title)
+            return
+        self.btn_export.setEnabled(True)
+        self.count.setText(("%d %s" % (n, noun)) if noun != "class map" else noun)
+        if hasattr(self, "btn_height"):
+            self.btn_height.setEnabled(False)
+        self._zoom_to_run(row)
+
+    def _zoom_to_run(self, row):
+        """Frame the run's own area, in whatever CRS the map is in."""
+        try:
+            aoi = row.get("aoi")
+            if isinstance(aoi, str):
+                aoi = json.loads(aoi)
+            feats = (aoi or {}).get("features") or ([aoi] if aoi else [])
+            xs, ys = [], []
+            for f in feats:
+                for ring in ((f.get("geometry") or {}).get("coordinates") or []):
+                    for x, y in ring:
+                        xs.append(x)
+                        ys.append(y)
+            if not xs:
+                return
+            rect = QgsRectangle(min(xs), min(ys), max(xs), max(ys))
+            tr = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4326"),
+                                        self.canvas.mapSettings().destinationCrs(),
+                                        QgsProject.instance())
+            self.canvas.setExtent(tr.transformBoundingBox(rect))
+            self.canvas.refresh()
+        except Exception:
+            pass
 
     def measure_heights(self):
         """Join DSM heights onto the footprints of the run just finished.

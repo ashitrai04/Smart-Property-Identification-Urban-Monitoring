@@ -651,6 +651,34 @@ def main():
     check("every result attribute comes through, numbers as numbers and codes as text",
           attributes_keep_their_types)
 
+    from building_delineator.gui.panel import run_entries, run_title
+
+    def past_runs_listed_newest_first_finished_only():
+        rows = [
+            {"jobId": "split_a", "task": "hisup", "taskLabel": "Building delineation", "status": "done",
+             "count": 47443, "kind": "vector", "imageryName": "Ongole drone survey (2022)", "when": 2000},
+            {"jobId": "split_b", "task": "vegchange", "taskLabel": "Vegetation change (2 epochs)",
+             "status": "done", "count": 17025, "kind": "raster", "when": 3000},
+            {"jobId": "split_c", "task": "water", "status": "running", "when": 4000},
+            {"jobId": "split_d", "task": "parking", "taskLabel": "Parking lot detection", "count": 46, "when": 1000},
+            {"jobId": "split_e", "task": "roadnet", "status": "cancelled", "when": 5000},
+        ]
+        e = run_entries(rows)
+        _eq([r["jobId"] for _l, r in e], ["split_b", "split_a", "split_d"])
+        assert e[0][0].startswith("Vegetation change ·") and "2 epochs" not in e[0][0], e[0][0]
+        assert "17,025" not in e[0][0], e[0][0]            # a raster's count is not features
+        assert "Ongole drone survey (2022)" in e[1][0] and "47,443" in e[1][0], e[1][0]
+        _eq(run_title(rows[0]), "Building delineation (Ongole drone survey (2022))")
+        _eq(run_title(rows[1]), "Vegetation change")
+    check("past runs: finished only, newest first, labelled with model, image and count",
+          past_runs_listed_newest_first_finished_only)
+
+    def building_change_addons_have_colours():
+        _eq(layer_colour("not_assessed"), "148,163,184")
+        _eq(layer_colour("persistent", {"persistent": "#2979FF"}), "41,121,255")
+    check("building change add-ons: unchanged blue from the key, not assessed grey",
+          building_change_addons_have_colours)
+
     try:
         live = client.tasks(client.resolve("auto"), timeout=15)
     except Exception as e:                                    # noqa: BLE001

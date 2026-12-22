@@ -297,6 +297,12 @@ def result_legend(jid, server=DEFAULT_SERVER, timeout=30):
     return _request(server, "/results/%s/legend" % jid, timeout=timeout)
 
 
+def runs(server=DEFAULT_SERVER, timeout=30):
+    """The shared Recent runs list: every run started from the web app, the
+    plugin or a script, with its model, image, count and area."""
+    return _request(server, "/runs", timeout=timeout).get("runs", [])
+
+
 def height_health(server=DEFAULT_SERVER, timeout=8):
     """Is a DSM laptop reachable? Its absence is normal, not an error."""
     return _request(server, "/height/health", timeout=timeout)
