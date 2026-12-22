@@ -84,6 +84,15 @@ def mirror(base, dest):
             continue
         when = time.strftime("%Y%m%d-%H%M", time.localtime((r.get("when") or 0) / 1000))
         folder = dest / ("%s_%s_%s_%s" % (when, slug(r.get("task")), slug(r.get("imageryName")), jid))
+        # One folder per run: a run whose image was named after it was first
+        # copied keeps its first folder (renamed to carry the image when that
+        # is free), rather than being downloaded a second time.
+        have = sorted(p for p in dest.glob("*_" + jid) if p.is_dir())
+        if have and have[0] != folder and not folder.exists():
+            try:
+                have[0].rename(folder)
+            except OSError:
+                folder = have[0]
         folder.mkdir(exist_ok=True)
         (folder / "run.json").write_text(json.dumps(r, indent=1), encoding="utf-8")
         task = r.get("task") or ""
