@@ -620,8 +620,50 @@ def trace_map(mask, juncs, gsd, core, lo, core_m2, score_min=None, pad=8):
         p = np.asarray(poly, np.float64).reshape(-1, 2)
         if len(p) < 3:
             continue
+        p = _trust_mask(p, prop.coords - [r0, c0], (r1 - r0, c1 - c0))
         polys.append((p + [c0, r0], float(sc)))
     return polys
+
+
+# How closely HiSup's corner polygon must agree with the region's own mask
+# before it is trusted. The tracer swaps the mask outline for a polygon
+# through the corners it predicted whenever three or more lie near it, so a
+# long roof with three corners found comes back as a triangle over half of
+# it - and align_buildings cannot repair that, since the true rectangle is
+# about twice the triangle and it may grow a shape 1.6x at most. Below this
+# IoU the mask's own outline is used instead and regularisation squares it.
+# Measured on the 726 labelled buildings, after regularisation:
+#   no check   P 0.819 R 0.749 F1 0.783 outline IoU 0.836, 52 triangles
+#   IoU 0.8    P 0.846 R 0.777 F1 0.810 outline IoU 0.857,  3 triangles
+TRUST_MASK_IOU = float(os.environ.get("HISUP_TRUST_MASK_IOU", "0.8"))
+
+
+def _trust_mask(poly_px, coords, shape):
+    """The corner polygon, or the region's mask outline where they disagree."""
+    from shapely.geometry import Polygon
+    if TRUST_MASK_IOU <= 0:
+        return poly_px
+    rm = np.zeros(shape, np.uint8)
+    rm[coords[:, 0], coords[:, 1]] = 1
+    cs, _ = cv2.findContours(rm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cs:
+        return poly_px
+    c = cv2.approxPolyDP(max(cs, key=cv2.contourArea), 1.0, True).reshape(-1, 2)
+    if len(c) < 3:
+        return poly_px
+    m = Polygon(c.astype(np.float64) + 0.5)
+    g = Polygon(poly_px)
+    m = m if m.is_valid else m.buffer(0)
+    g = g if g.is_valid else g.buffer(0)
+    if m.is_empty:
+        return poly_px
+    u = g.union(m).area if not g.is_empty else m.area
+    iou = (g.intersection(m).area / u) if (u > 0 and not g.is_empty) else 0.0
+    if iou >= TRUST_MASK_IOU:
+        return poly_px
+    if m.geom_type == "MultiPolygon":
+        m = max(m.geoms, key=lambda x: x.area)
+    return np.asarray(m.exterior.coords, np.float64)
 
 
 def _detect_seamless(img_rgb, gsd, core, lo, core_m2, variant=None,
