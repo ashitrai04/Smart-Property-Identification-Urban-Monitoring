@@ -34,6 +34,12 @@ const CATEGORY = {
 };
 const TWO_DATE = new Set(["waterchange", "buildingchange", "roadchange", "vegchange"]);
 
+// Categories in the order the models are listed on the Mapping page's model
+// picker, so the two lists read the same way.
+const MODEL_ORDER = ["hisup", "roadnet", "roadnet_v2", "parking", "openplot", "landcover", "water",
+                     "waterquality", "waterchange", "buildingchange", "roadchange", "floorchange", "vegchange"];
+const rank = (task) => { const i = MODEL_ORDER.indexOf(task); return i < 0 ? MODEL_ORDER.length : i; };
+
 /** "2022 · Drone", "2017 → 2026 · Satellite", "2017 survey → 2026" - or "" when unknown. */
 export function runWhen(run) {
     const t = run.task || "";
@@ -106,16 +112,18 @@ export default function RunsRail() {
         else window.dispatchEvent(new CustomEvent("urbanly:show-run", { detail: r }));
     };
 
-    // One category per kind of result, in the order first seen (newest run
-    // first), each closed until tapped. The run on the map keeps its category
+    // One category per kind of result, in model-picker order, newest run first
+    // inside each, each closed until tapped. The run on the map keeps its category
     // open so its tick stays in view.
     const cats = [];
     const byCat = {};
+    const catRank = {};
     for (const r of runs) {
         const c = (CATEGORY[r.task] || [r.taskLabel || r.task || "Other"])[0];
-        if (!byCat[c]) { byCat[c] = []; cats.push(c); }
+        if (!byCat[c]) { byCat[c] = []; cats.push(c); catRank[c] = rank(r.task); }
         byCat[c].push(r);
     }
+    cats.sort((a, b) => catRank[a] - catRank[b]);
     return (
         <div className="px-1.5 pb-1" data-tour="runs-rail">
             {cats.map((c) => (
