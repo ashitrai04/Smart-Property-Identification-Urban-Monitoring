@@ -192,6 +192,10 @@ const LAYER_COLOURS = {
     "possible-removal": "#A855F7",
     consistent: "#4ADE80",
     unassessed: "#94A3B8",
+    // Building change add-on: a building the 2022 drone run found and neither
+    // satellite date did, so no change was assessed for it. Grey, like every
+    // "not a finding" class.
+    not_assessed: "#94A3B8",
 };
 
 /*
@@ -210,6 +214,7 @@ const LAYER_LABELS = {
     "possible-removal": "Possible removal",
     consistent: "Consistent",
     unassessed: "Unassessed",
+    not_assessed: "Not assessed (seen on the 2022 drone survey only)",
     road_centrelines: "Road centrelines",
 };
 
@@ -1549,7 +1554,24 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         const rows = await loadLegend(id);
         const colours = {};
         for (const c of rows || []) if (c.name && c.color) colours[c.name] = c.color;
-        return loadResult(id, colours);
+        const n = await loadResult(id, colours);
+        // A layer drawn on the map but absent from the server's key (an
+        // add-on written after the run) still gets a row, so no colour on
+        // the map goes unexplained.
+        const known = new Set((rows || []).map((c) => c.name));
+        const extra = {};
+        for (const f of featsRef.current) {
+            const l = f.properties?.layer;
+            if (!l || known.has(l)) continue;
+            const e = extra[l] || (extra[l] = { name: l, label: LAYER_LABELS[l] || l,
+                color: LAYER_COLOURS[l] || f.properties?.colour, area_m2: 0, n: 0 });
+            e.area_m2 += Number(f.properties?.area_m2) || 0;
+            e.n += 1;
+        }
+        const add = Object.values(extra).map((e) => ({ ...e, label: `${e.label} · ${e.n.toLocaleString()}`,
+            area_ha: e.area_m2 / 1e4 }));
+        if (add.length) setLcLegend((cur) => [...(cur || []), ...add]);
+        return n;
     }, [loadLegend, loadResult]);
 
     /*
