@@ -394,7 +394,7 @@ export default function Home() {
                         </tbody>
                     </table>
                     <div style={{ fontSize: 10.5, color: "var(--text-dim, #92A0B5)", marginTop: 8 }}>
-                        Floor check of {fmt(ONG.floor_change?.assessed)} surveyed buildings: {fmt(fc.consistent)} unchanged, {fmt(fc["vertical-growth"])} with added floors, {fmt(fc["possible-removal"])} possibly removed.
+                        Floor check of {fmt(ONG.floor_change?.assessed)} surveyed buildings: {fmt(fc["vertical-growth"])} with added floors, {fmt(fc["possible-removal"])} possibly removed, {fmt(fc.consistent)} unchanged{fc.unassessed ? <>, and {fmt(fc.unassessed)} not assessed - mostly where the 2026 elevation surface is a copy of the 2017 storey layer, so there is no new height to compare</> : null}.
                     </div>
                 </div>
             </div>

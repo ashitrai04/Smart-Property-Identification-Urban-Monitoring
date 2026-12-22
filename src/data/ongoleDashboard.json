@@ -1,6 +1,6 @@
 {
  "district": "Ongole",
- "generated": "2026-12-21",
+ "generated": "2026-12-22",
  "runs": {
   "hisup": {
    "label": "Building delineation",
@@ -40,7 +40,7 @@
   "floorchange": {
    "label": "Building floor change",
    "km2": 24.99,
-   "finished": "2026-12-21"
+   "finished": "2026-12-22"
   },
   "roadchange": {
    "label": "Road change (2 epochs)",
@@ -72,17 +72,17 @@
   ]
  },
  "buildings": {
-  "count": 47444,
-  "footprint_km2": 4.4,
-  "mean_footprint_m2": 92.8,
-  "matched_survey": 12617,
-  "not_in_survey": 6641,
-  "storeys_measured": 1170,
+  "count": 47443,
+  "footprint_km2": 4.42,
+  "mean_footprint_m2": 93.2,
+  "matched_survey": 27978,
+  "not_in_survey": 13980,
+  "storeys_measured": 2894,
   "storeys": {
-   "1": 216,
-   "2": 377,
-   "3": 256,
-   "4": 321
+   "1": 567,
+   "2": 853,
+   "3": 573,
+   "4": 901
   },
   "height_epoch": "drone22"
  },
@@ -162,7 +162,9 @@
    "expanded": 3136,
    "new": 6253,
    "redeveloped": 11937,
-   "reduced": 2693
+   "reduced": 2693,
+   "persistent": 7049,
+   "not_assessed": 5587
   },
   "area_ha": {
    "persistent": 90.4,
@@ -176,10 +178,10 @@
  "floor_change": {
   "assessed": 34981,
   "count": {
-   "vertical-growth": 1647,
-   "possible-removal": 1544,
-   "consistent": 31561,
-   "unassessed": 229
+   "vertical-growth": 1642,
+   "possible-removal": 1575,
+   "consistent": 4289,
+   "unassessed": 27475
   },
   "epochs": "2017 survey to 2026"
  },

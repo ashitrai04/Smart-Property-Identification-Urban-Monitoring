@@ -53,6 +53,9 @@ def _read(p, layer):
     return gpd.read_file(p, layer=layer)
 
 
+SINGLE_IMAGE = {"hisup", "roadnet", "openplot", "water", "landcover", "parking"}
+
+
 def pick_runs(root):
     """Latest done run per task, over the largest area that task was run on."""
     best = {}
@@ -69,7 +72,11 @@ def pick_runs(root):
             continue
         if not any((d / f).exists() for f in ("results.gpkg", "legend.json")):
             continue
-        key = (round(km2, 1), r.get("when") or 0)
+        # The at-a-glance figures are the drone survey's - the finest picture
+        # of the city - so a single-image model's drone run wins over a later
+        # satellite one; change figures come from the change models.
+        drone = (t_ := r.get("task")) in SINGLE_IMAGE and "drone" in str(r.get("imageryName") or "").lower()
+        key = (drone, round(km2, 1), r.get("when") or 0)
         t = r.get("task")
         if t not in best or key > best[t][0]:
             best[t] = (key, d, r, km2, geom)
