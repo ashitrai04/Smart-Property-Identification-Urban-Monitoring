@@ -17,8 +17,11 @@ Two faults, fixed together; everything else is passed through untouched.
    four-sided outline, a ragged edge (more than 15% of the perimeter off the
    building's axis), or a staircase of short jogs (two or more sides under
    2 m). Each is rebuilt with square corners on its axis, ignoring jogs - so a
-   real L, T or U building keeps its shape - or, where that no longer matches
-   it, replaced by its best-matching rectangle on that axis (highest IoU).
+   real L, T or U building keeps its shape - or, where that no longer fits,
+   replaced by the tightest rectangle on that axis that still covers it.
+   Either way the new shape must keep at least 92% of the outline the model
+   drew (and be at most 1.6x its size): an earlier best-IoU rectangle slid off
+   part of the building to fit tighter, keeping a median 83% of it.
    (The server's own regularize() handed the image angle was tried first and
    measured worse: it falls back to the shape's own rectangle.)
 
@@ -28,10 +31,11 @@ them if it stays square-cornered; otherwise the outline is left as drawn. A
 final pass then guarantees no two outlines share ground - the smaller gives up
 the shared strip, the run's own overlap rule.
 
-Measured on the 5 km drone run (47,443 buildings): 4,983 outlines changed;
-off-axis irregular 950 -> 50, stair-stepped 2,816 -> 751; changed outlines
-wrong by more than 6 degrees against the survey 53% -> 13%; overlapping pairs
-0; total built area 4.403 -> 4.399 km2; untouched outlines byte-identical.
+Measured on the 5 km drone run (47,443 buildings): 4,657 outlines changed;
+off-axis irregular 950 -> 294, stair-stepped 2,816 -> 1,140; every regularised
+shape keeps >= 92% of its outline (median 93-97%); changed outlines wrong by
+more than 6 degrees against the survey 52% -> 15%; overlapping pairs 0; total
+built area 4.403 -> 4.420 km2; untouched outlines byte-identical.
 
 Every attribute is copied. Two fields record what was done: angle_fix_deg
 (0 where not turned) and angle_note. No model runs here.
@@ -57,6 +61,8 @@ SQUARE = True               # irregular outlines are made regular (square corner
 IRREGULAR_SHARE = 0.15      # an outline with more than this share of its perimeter off its axis is irregular
 OFF_AXIS_DEG = 12.0         # ...where an edge more than this far from the axis or its right angle is off it
 RECTILINEAR_IOU = 0.72      # a square-cornered rebuild must still match the outline this well
+COVER = 0.92                # a regularised shape must keep this share of the outline the model drew
+MAX_GROW = 1.6              # ...and be no larger than this many times it
 JOG_M = 2.0                 # sides shorter than this are jogs; two or more make an outline jagged
 MIN_RECT_IOU = 0.5          # the best rectangle must still share this much with the outline
 
@@ -115,38 +121,38 @@ def _fill(geom, theta):
     return geom.area / b.area if b.area else 1.0
 
 
-def _best_rect(geom, theta, others=(), steps=(0.0, 0.1, 0.2, 0.3, 0.4)):
-    """The rectangle with sides along theta that best matches geom (IoU), found by
-    pulling each side of the enclosing rectangle inwards, among those that take no
-    more than a 3% sliver of a neighbouring building; None if even the best
-    shares less than MIN_RECT_IOU with it."""
+def _best_rect(geom, theta, others=(), steps=(0.0, 0.05, 0.1, 0.15, 0.2, 0.3)):
+    """The tightest rectangle with sides along theta that still keeps COVER of the
+    outline the model drew - so it sits on the building rather than sliding off
+    part of it - no larger than MAX_GROW times it, and taking no more than a 3%
+    sliver of a neighbouring building. Found by pulling each side of the
+    enclosing rectangle inwards. None when no rectangle qualifies."""
     from shapely import affinity
     from shapely.geometry import box
     c = geom.centroid
     r = affinity.rotate(geom, -theta, origin=c, use_radians=True)
-    env = box(*r.bounds)
+    x0, y0, x1, y1 = r.bounds
+    w, h = x1 - x0, y1 - y0
+    env = box(x0, y0, x1, y1)
     near = [affinity.rotate(o, -theta, origin=c, use_radians=True) for o in others]
     near = [o for o in near if o.intersects(env)]
     had = [r.intersection(o).area for o in near]
-    x0, y0, x1, y1 = r.bounds
-    w, h = x1 - x0, y1 - y0
-    best, best_iou = None, 0.0
+    best = None
     for a in steps:
         for b in steps:
-            if a + b > 0.6:
-                continue
             for cc in steps:
                 for d in steps:
-                    if cc + d > 0.6:
-                        continue
                     q = box(x0 + a * w, y0 + cc * h, x1 - b * w, y1 - d * h)
+                    if q.area <= 0 or q.area > MAX_GROW * r.area:
+                        continue
+                    if best is not None and q.area >= best.area:
+                        continue
+                    if q.intersection(r).area < COVER * r.area:
+                        continue
                     if near and sum(q.intersection(o).area - h0 for o, h0 in zip(near, had)) > 0.03 * q.area:
                         continue
-                    inter = q.intersection(r).area
-                    iou = inter / (q.area + r.area - inter) if q.area else 0.0
-                    if iou > best_iou:
-                        best, best_iou = q, iou
-    if best is None or best_iou < MIN_RECT_IOU:
+                    best = q
+    if best is None:
         return None
     return affinity.rotate(best, theta, origin=c, use_radians=True)
 
@@ -218,7 +224,8 @@ def _rectilinear_on(geom, theta, min_edge=1.0):
     cand = affinity.rotate(cand, theta, origin=c, use_radians=True)
     inter = cand.intersection(geom).area
     iou = inter / (cand.area + geom.area - inter)
-    if iou < RECTILINEAR_IOU or _off_axis(cand, theta) > 0.02 or _jagged(cand):
+    if (iou < RECTILINEAR_IOU or _off_axis(cand, theta) > 0.02 or _jagged(cand)
+            or inter < COVER * geom.area or cand.area > MAX_GROW * geom.area):
         return None
     return cand
 
@@ -245,11 +252,10 @@ def _regular_on(geom, theta, others):
             cut = cand.difference(shapely.union_all(near))
             if cut.geom_type == "MultiPolygon":
                 cut = max(cut.geoms, key=lambda q: q.area)
-            if (not cut.is_empty and cut.geom_type == "Polygon" and cut.area >= 0.6 * cand.area
-                    and _off_axis(cut, theta) <= IRREGULAR_SHARE):
-                inter = cut.intersection(geom).area
-                if inter / (cut.area + geom.area - inter) >= MIN_RECT_IOU:
-                    return cut, how + ("" if "trimmed" in how else ", trimmed to its neighbours")
+            if (not cut.is_empty and cut.geom_type == "Polygon"
+                    and _off_axis(cut, theta) <= IRREGULAR_SHARE
+                    and cut.intersection(geom).area >= COVER * geom.area):
+                return cut, how + ("" if "trimmed" in how else ", trimmed to its neighbours")
     return None, "no regular shape fits without overlapping a neighbour"
 
 
