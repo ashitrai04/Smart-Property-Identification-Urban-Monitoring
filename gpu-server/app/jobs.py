@@ -4765,6 +4765,18 @@ def _openplot_model():
     return _openplot
 
 
+def _real(v):
+    """A height as a number, or None - NaN from a pandas column counts as None.
+
+    A missing height arrives as NaN once it has been in a DataFrame column, and
+    NaN fails every comparison, so `is None` let it through to be compared."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if v != v else v
+
+
 def _run_floorchange(job, img, out_dir):
     """Floors in the 2017 survey against height from the 2022 DSM.
 
@@ -4951,11 +4963,17 @@ def _run_floorchange(job, img, out_dir):
         hstatus = {"epoch_b": hstatus, "epoch_a": hstatus_a}
         calib = HC.calibrate([(a, b) for a, b in
                               zip(gdf["height_a_m"], gdf["height_b_m"])
-                              if a is not None and b is not None])
+                              if _real(a) is not None and _real(b) is not None])
         bar = float(calib.get("bar_m") or HC.MIN_DELTA_M)
         off = float(calib.get("offset_m") or 0.0)
         verdicts = []
         for a, b, q in zip(gdf["height_a_m"], gdf["height_b_m"], gdf["quality"]):
+            a, b = _real(a), _real(b)
+            if str(q or "").startswith("copied_from"):
+                verdicts.append(("unassessed", "none",
+                                 "the later elevation surface here is a copy of the "
+                                 "earlier one, not a new measurement"))
+                continue
             if a is None or b is None:
                 verdicts.append(("unassessed", "none",
                                  "not measurable on both surfaces"))
