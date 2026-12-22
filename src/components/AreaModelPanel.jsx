@@ -281,6 +281,23 @@ const METHODS = [
     { id: "v3", label: "Version 3 — paired segmenter",
       note: "separates touching roofs better; slower. Satellite always uses it." },
 ];
+// [west, south, east, north] of the drawn area, and whether an image's
+// footprint meets it. A box test is enough to catch the real mistake: an
+// image left selected from an earlier run, kilometres from the new area.
+const aoiBox = (features) => {
+    const xs = [], ys = [];
+    const walk = (c) => {
+        if (typeof c?.[0] === "number") { xs.push(c[0]); ys.push(c[1]); return; }
+        for (const x of c || []) walk(x);
+    };
+    for (const f of features || []) walk(f?.geometry?.coordinates);
+    return xs.length ? [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] : null;
+};
+const imageMeets = (im, features) => {
+    const a = aoiBox(features), b = im?.bounds;
+    if (!a || !Array.isArray(b) || b.length !== 4) return true;
+    return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+};
 const methodParams = (task, method) =>
     (task === "hisup" && method === "v3" ? { hisup_only: false } : {});
 const methodSuffix = (task, method) =>
@@ -690,6 +707,14 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const [imageryId, setImageryId] = useState("");  // "" = let the server pick
     const [imageryIdB, setImageryIdB] = useState(""); // two-epoch tasks: the later epoch
     const [imageryAdded, setImageryAdded] = useState(0);
+    // A new area that the selected image does not cover goes back to Auto,
+    // rather than keeping a choice made for somewhere else.
+    useEffect(() => {
+        if (!imageryId) return;
+        const im = imagery.find((x) => x.id === imageryId);
+        if (im && !imageMeets(im, aoiFeatures)) setImageryId("");
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [aoiFeatures]);
     // Floor change: which two floor records to compare. Defaulted to the
     // original pair in an effect below, once the task list says which
     // elevation surveys this host actually serves.
@@ -2282,6 +2307,14 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         const picked = tasks.filter((t) => multiPick[t.id]);
         if (!picked.length || !hasAoi) return;
         setErr("");
+        {
+            const im = imageryId ? imagery.find((x) => x.id === imageryId) : null;
+            if (im && !imageMeets(im, aoiFeatures)) {
+                setErr(`${im.name || "The chosen imagery"} does not cover the area you drew. `
+                    + "Set Imagery to Auto, or pick an image over this area.");
+                return;
+            }
+        }
         const q = QUALITY.find((x) => x.id === quality) || QUALITY[0];
         const aoi = aoiFeatures.length === 1
             ? aoiFeatures[0]
@@ -2365,6 +2398,17 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
 
     const start = async () => {
         if (!hasAoi) return;
+        // An image left selected from an earlier run is the usual way a run
+        // fails with "the drawn area does not overlap this imagery". Say so
+        // here, by name, instead of queueing a job that cannot succeed.
+        for (const id of [imageryId, isTwoEpoch ? imageryIdB : ""]) {
+            const im = id ? imagery.find((x) => x.id === id) : null;
+            if (im && !imageMeets(im, aoiFeatures)) {
+                setErr(`${im.name || "The chosen imagery"} does not cover the area you drew. `
+                    + "Set Imagery to Auto, or pick an image over this area.");
+                return;
+            }
+        }
         // Re-entry guard. `running` only becomes true once the POST comes back
         // with a job id, two network round trips after the click, and the
         // button stays live until then - so a second click in that window
