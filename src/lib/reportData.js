@@ -54,7 +54,10 @@ export function dedupe(feats) {
    building in the area into a demolition. */
 const GAIN_NAMES = new Set(["gained", "new"]);
 const RETAIN_NAMES = new Set(["retained", "persistent"]);
-const GROWTH_NAMES = new Set(["expanded"]);
+// Stood on both dates but changed: grew, shrank, or was rebuilt on the plot.
+// Counting "reduced" and "redeveloped" as lost reported every rebuilt house as
+// a demolition.
+const GROWTH_NAMES = new Set(["expanded", "reduced", "redeveloped"]);
 const CHANGE_TASKS = new Set(["waterchange", "buildingchange", "vegchange"]);
 
 const SUBJECT = {
@@ -217,8 +220,15 @@ function changeContent({ task, legend, areaM2, hc = null }) {
         ],
         table,
         evidenceTitle: "Evidence — the two dates compared",
-        method:
-            `Both dates are classified by the same land-cover model and compared pixel for pixel on one shared grid, `
+        method: task === "buildingchange"
+            ? `Buildings are delineated separately on each date and matched building by building, so the outcomes are `
+              + `about whole buildings: new, demolished, grown, shrunk, rebuilt on the plot, or standing unchanged. `
+              + `Matching allows for the two images not lining up exactly; a building found on one date and missed on `
+              + `the other is checked again with a more permissive second look before it is called new or demolished, `
+              + `because a missed detection and a demolition look the same. Areas are measured from the matched `
+              + `footprints. Buildings found only on the drone survey, which neither satellite date resolved, are `
+              + `listed as not assessed rather than as unchanged.` + hcMethod
+            : `Both dates are classified by the same land-cover model and compared pixel for pixel on one shared grid, `
             + `resampled to the coarser of the two resolutions so neither date is given an artificial advantage. `
             + `A pixel is only reported as changed where the class differs on the two dates; the outcome classes above `
             + `distinguish what replaced ${subject}, because a water body built over and one that merely dried up call `
@@ -287,7 +297,50 @@ function landcoverContent({ legend, areaM2 }) {
     };
 }
 
-function buildingsContent({ feats, heights, areaM2 }) {
+/* What the run says about its own height surface, in a reader's words. */
+function heightSource(stats, feats) {
+    const ep = stats?.height?.epoch || feats.find((f) => f.properties?.height_epoch)?.properties?.height_epoch;
+    const copied = feats.filter((f) => String(f.properties?.measurement_quality || "").startsWith("copied_from")).length;
+    if (ep === "drone22") {
+        return { kind: "drone", text: `Heights are measured on the 2022 drone survey's surface and terrain models, `
+            + `roof against the surveyed ground around it. That surface is on a 3 m grid, so a small roof covers only a `
+            + `few of its cells and many small buildings carry no height rather than a guessed one.` };
+    }
+    if (ep === "sat26") {
+        return { kind: "satellite", text: `Heights are read from the 2026 satellite surface model, already height above `
+            + `ground, at 0.3 m. Parts of that surface were filled from the 2017 layer, which holds storey counts rather `
+            + `than measurements; those pixels are set aside, so every height here is a 2026 measurement`
+            + (copied ? `, and the ${copied.toLocaleString("en-IN")} buildings standing wholly on filled ground carry `
+                + `no height rather than a 2017 storey count.` : `.`) };
+    }
+    if (ep === "sat17") {
+        return { kind: "satellite", text: `Heights are read from the 2017 satellite surface, which was built from `
+            + `recorded storey counts at 3.4 m a floor rather than measured: read them as floor counts, good to one `
+            + `storey and no finer.` };
+    }
+    return { kind: null, text: "" };
+}
+
+/* The height summary from the buildings themselves, when the caller has none -
+   a report built from Data logs, not from the panel that measured them. */
+function heightsFromFeats(feats) {
+    const hs = feats.map((f) => +f.properties?.height_m).filter((v) => Number.isFinite(v) && v > 0);
+    if (!hs.length) return null;
+    const bins = [0, 0, 0, 0, 0, 0];
+    for (const f of feats) {
+        const st = +(f.properties?.storeys ?? f.properties?.floors);
+        if (Number.isFinite(st) && st >= 1) bins[Math.min(6, Math.round(st)) - 1] += 1;
+    }
+    return { n: feats.length, measured: hs.length, bins,
+             mean_height_m: hs.reduce((a, b) => a + b, 0) / hs.length, max_height_m: Math.max(...hs) };
+}
+
+function buildingsContent({ feats, heights: given, areaM2, stats = {} }) {
+    const heights = given || heightsFromFeats(feats);
+    const src = heightSource(stats, feats);
+    const notes = feats.map((f) => String(f.properties?.angle_note || ""));
+    const turned = notes.filter((t) => t.startsWith("turned")).length;
+    const squared = notes.filter((t) => t.includes(" made ")).length;
     const areas = feats.map((f) => +f.properties?.area_m2).filter((v) => Number.isFinite(v) && v > 0);
     const med = areas.length ? [...areas].sort((a, b) => a - b)[Math.floor(areas.length / 2)] : null;
     const built = areas.reduce((s, v) => s + v, 0);
@@ -355,10 +408,12 @@ function buildingsContent({ feats, heights, areaM2 }) {
                 ],
                 rows: storeyRows, barIndex: 2,
             } : null,
-            note: `Height is the roof plane measured against the surrounding ground on the photogrammetric `
-                + `surface. ${measured} of ${heights.n} buildings had enough clean terrain around them to support `
-                + `a measurement; the rest are reported without one rather than interpolated. Storeys are derived `
-                + `from height at 3 m per floor and are an estimate, not a survey of the building.`,
+            note: (src.text ? src.text + " " : "")
+                + `${measured.toLocaleString("en-IN")} of ${(heights.n || feats.length).toLocaleString("en-IN")} buildings `
+                + `could be measured; the rest are reported without a height rather than interpolated. Storeys are `
+                + `converted from height with thresholds calibrated on the 2017 survey's recorded floor counts and `
+                + `capped at four, above which the survey no longer supports a count - an estimate, not a survey of `
+                + `the building.`,
         }
         : {
             title: "Building height",
@@ -385,7 +440,21 @@ function buildingsContent({ feats, heights, areaM2 }) {
         } : null,
         section2: heightSection,
         method:
-            `Footprints are delineated as individual buildings rather than as one built-up mask, so adjoining houses `
+            (src.kind === "drone"
+                ? `On the drone survey, footprints come from a building delineation model fine-tuned on 36,844 Ongole `
+                  + `drone buildings, used on its own. Each outline is then checked against the drone image itself: one `
+                  + `turned away from its neighbours is turned to the direction of its roof edges, and a triangle, skewed `
+                  + `or stair-stepped outline is rebuilt with square corners - keeping at least 92% of what was detected `
+                  + `and never overlapping a neighbour`
+                  + (turned || squared ? ` (${turned.toLocaleString("en-IN")} turned, ${squared.toLocaleString("en-IN")} `
+                      + `squared in this result; each building says which in its angle note)` : "") + `. `
+                : src.kind === "satellite"
+                ? `On 30 cm satellite imagery, a delineation model finds where the buildings are and a promptable `
+                  + `segmenter separates adjoining roofs, so a terrace is not counted as one building. At this resolution `
+                  + `small sheds are missed and some adjoining houses still merge, so counts are lower than on the drone `
+                  + `survey; built-up area is the fairer comparison between dates. `
+                : ``)
+            + `Footprints are delineated as individual buildings rather than as one built-up mask, so adjoining houses `
             + `sharing a wall are counted separately, and each outline is regularized to straight edges and square `
             + `corners afterwards. Areas are measured from the regularized polygon. Counts are of what the model `
             + `found: a building hidden under canopy is not in this total, and a structure straddling the boundary `
@@ -467,6 +536,198 @@ function plotsContent({ feats, areaM2 }) {
     };
 }
 
+function countBy(feats, key) {
+    const by = new Map();
+    for (const f of feats) {
+        const k = String(f.properties?.[key] || "").toLowerCase();
+        if (k) by.set(k, (by.get(k) || 0) + 1);
+    }
+    return by;
+}
+
+function parkingContent({ feats, areaM2 }) {
+    const areas = feats.map((f) => +f.properties?.area_m2).filter((v) => Number.isFinite(v) && v > 0);
+    const total = areas.reduce((s, v) => s + v, 0);
+    const big = areas.length ? Math.max(...areas) : null;
+    return {
+        kpis: [
+            { label: "parking lots", value: feats.length.toLocaleString("en-IN"), tone: "info" },
+            { label: "total area", value: n2(ha(total)), unit: "ha", tone: "info" },
+            { label: "largest", value: big ? Math.round(big).toLocaleString("en-IN") : "—", unit: "m²", tone: "plain" },
+            { label: "area analysed", value: fmtArea(areaM2), tone: "plain" },
+        ],
+        table: null,
+        method: `Parking lots are found on the drone survey only - at 30 cm a satellite image cannot show the parked `
+            + `vehicles that make a lot a lot. A paved area is reported only where vehicles are seen parked on it, so `
+            + `an empty forecourt is not counted, and lots under trees or roofs are missed.`,
+        verdict: {
+            status: `${feats.length.toLocaleString("en-IN")} parking lots`,
+            tone: "info",
+            text: `${feats.length.toLocaleString("en-IN")} parking lots totalling ${n2(ha(total))} ha across ${fmtArea(areaM2)}.`,
+        },
+    };
+}
+
+function waterContent({ feats, legend, areaM2 }) {
+    const w = (visible(legend) || []).find((c) => c.name === "water");
+    const waterM2 = w?.area_m2 ?? feats.reduce((s, f) => s + (+f.properties?.area_m2 || 0), 0);
+    return {
+        kpis: [
+            { label: "water area", value: n2(ha(waterM2)), unit: "ha", tone: "info" },
+            { label: "water bodies", value: feats.length ? feats.length.toLocaleString("en-IN") : "—", tone: "info" },
+            { label: "share of area", value: areaM2 > 0 ? n1((waterM2 / areaM2) * 100) : "—", unit: "%", tone: "plain" },
+            { label: "area analysed", value: fmtArea(areaM2), tone: "plain" },
+        ],
+        table: null,
+        method: `Water is classified per pixel by the land-cover model and drawn as one outline per water body. `
+            + `Tanks, ponds and channels are found where open water shows on the image; a dry tank bed, water under `
+            + `weed or a channel narrower than a few pixels reads as ground, so seasonal water depends on the date the `
+            + `image was taken.`,
+        verdict: {
+            status: `${n2(ha(waterM2))} ha of water`,
+            tone: "info",
+            text: `${n2(ha(waterM2))} ha of open water`
+                + (feats.length ? ` in ${feats.length.toLocaleString("en-IN")} water bodies` : "")
+                + ` across ${fmtArea(areaM2)}.`,
+        },
+    };
+}
+
+function waterQualityContent({ legend, areaM2, stats = {} }) {
+    const cls = visible(legend).filter((c) => (c.area_m2 ?? 0) > 0 || (c.percent ?? 0) > 0);
+    const total = cls.reduce((s, c) => s + (c.area_m2 || 0), 0);
+    const date = stats.date || stats.sentinel_date || null;
+    return {
+        kpis: [
+            { label: "water graded", value: n2(ha(total)), unit: "ha", tone: "info" },
+            { label: "grades present", value: String(cls.length), tone: "plain" },
+            { label: "Sentinel-2 pass", value: date || "—", tone: "plain" },
+            { label: "area analysed", value: fmtArea(areaM2), tone: "plain" },
+        ],
+        table: cls.length ? {
+            title: "Water by grade",
+            columns: [
+                { label: "Grade", w: 3.0 },
+                { label: "Area", w: 1.3, align: "right", strong: true },
+                { label: "Share of water", w: 1.7 },
+            ],
+            rows: cls.map((c) => [
+                { swatch: hex(c.color), label: c.label || c.name },
+                `${n2(ha(c.area_m2))} ha`,
+                total > 0 ? ((c.area_m2 || 0) / total) * 100 : 0,
+            ]),
+            barIndex: 2,
+        } : null,
+        method: `The water is found first on this host's own imagery; its turbidity and chlorophyll are then read from `
+            + `Sentinel-2 at 10 m for the pass shown, and graded on a five-step scale. These are optical indicators - how `
+            + `turbid and how green the water looks - not a laboratory water quality index: they say nothing about `
+            + `dissolved oxygen, coliform or pH. A water body narrower than about two Sentinel-2 pixels is not graded.`,
+        verdict: cls.length ? {
+            status: `${n2(ha(total))} ha of water graded`,
+            tone: "info",
+            text: `${n2(ha(total))} ha of water graded across ${cls.length} grades`
+                + (date ? ` from the Sentinel-2 pass of ${date}` : "") + `.`,
+        } : {
+            status: "No water graded",
+            tone: "warn",
+            text: `No water could be graded in this area - either none was found, or no clear Sentinel-2 pass covered it.`,
+        },
+    };
+}
+
+const FLOOR_LABELS = {
+    "vertical-growth": "Floors added",
+    "possible-removal": "Possibly removed or lowered",
+    consistent: "Consistent with the 2017 record",
+    unassessed: "Not assessed",
+};
+
+function floorChangeContent({ feats, stats = {} }) {
+    const by = countBy(feats.map((f) => ({ properties: { layer: f.properties?.layer || f.properties?.verdict } })), "layer");
+    const n = (k) => by.get(k) || 0;
+    const assessed = n("vertical-growth") + n("possible-removal") + n("consistent");
+    const reasons = countBy(feats.filter((f) => (f.properties?.layer || f.properties?.verdict) === "unassessed"), "note");
+    const copied = [...reasons.entries()].filter(([k]) => k.includes("copy of")).reduce((s, [, v]) => s + v, 0);
+    const later = stats.epoch_b?.name ? `the ${stats.epoch_b.name}` : "the later elevation survey";
+    return {
+        kpis: [
+            { label: "surveyed buildings", value: feats.length.toLocaleString("en-IN"), tone: "plain" },
+            { label: "assessed", value: assessed.toLocaleString("en-IN"), tone: "info" },
+            { label: "floors added", value: n("vertical-growth").toLocaleString("en-IN"), tone: "warn" },
+            { label: "possibly removed", value: n("possible-removal").toLocaleString("en-IN"), tone: "bad" },
+        ],
+        table: {
+            title: "Surveyed buildings by finding",
+            columns: [
+                { label: "Finding", w: 3.0 },
+                { label: "Buildings", w: 1.3, align: "right", strong: true },
+                { label: "Share", w: 1.7 },
+            ],
+            rows: ["vertical-growth", "possible-removal", "consistent", "unassessed"].filter((k) => n(k) > 0)
+                .map((k) => [FLOOR_LABELS[k], n(k).toLocaleString("en-IN"), feats.length ? (n(k) / feats.length) * 100 : 0]),
+            barIndex: 2,
+        },
+        method: `Each building in the 2017 municipal survey keeps its recorded floor count, and its height is measured `
+            + `on ${later}. A building is called grown only where that height is an outlier for its recorded floor `
+            + `class, and possibly removed where nothing stands above ground; everything else is consistent. `
+            + `A building is not assessed where the survey holds no floor count, too few height pixels fall on it, or `
+            + `the later surface there is not a new measurement`
+            + (copied ? ` - ${copied.toLocaleString("en-IN")} buildings stand wholly on parts of the 2026 surface that `
+                + `were filled from the 2017 storey layer, so comparing them would compare 2017 with itself.` : `.`),
+        verdict: {
+            status: `${n("vertical-growth").toLocaleString("en-IN")} buildings with floors added`,
+            tone: n("vertical-growth") ? "warn" : "ok",
+            text: `Of ${feats.length.toLocaleString("en-IN")} surveyed buildings, ${assessed.toLocaleString("en-IN")} could be `
+                + `compared: ${n("vertical-growth").toLocaleString("en-IN")} show floors added and `
+                + `${n("possible-removal").toLocaleString("en-IN")} may have been removed or lowered.`
+                + (n("unassessed") ? ` ${n("unassessed").toLocaleString("en-IN")} could not be assessed.` : ""),
+        },
+    };
+}
+
+function roadChangeContent({ feats }) {
+    const km = {};
+    for (const f of feats) {
+        const l = String(f.properties?.layer || "");
+        if (!l.endsWith("_centrelines")) continue;
+        const k = l.replace("_roads_centrelines", "");
+        km[k] = (km[k] || 0) + (+f.properties?.length_m || 0) / 1000;
+    }
+    const v = (k) => km[k] || 0;
+    const gained = v("new") + v("extended") + v("widened");
+    const names = { new: "New road", extended: "Road extended", widened: "Road widened", demolished: "Road gone" };
+    return {
+        kpis: [
+            { label: "new road", value: n1(v("new")), unit: "km", tone: "ok" },
+            { label: "extended", value: n1(v("extended")), unit: "km", tone: "ok" },
+            { label: "widened", value: n1(v("widened")), unit: "km", tone: "ok" },
+            { label: "gone", value: n1(v("demolished")), unit: "km", tone: "bad" },
+        ],
+        table: Object.keys(km).length ? {
+            title: "Road change by kind",
+            columns: [
+                { label: "Change", w: 3.0 },
+                { label: "Length", w: 1.3, align: "right", strong: true },
+                { label: "Share", w: 1.7 },
+            ],
+            rows: ["new", "extended", "widened", "demolished"].filter((k) => km[k])
+                .map((k) => [names[k], `${n1(km[k])} km`, (km[k] / (gained + v("demolished"))) * 100]),
+            barIndex: 2,
+        } : null,
+        method: `The road network is extracted on each date and the two networks are compared segment by segment, `
+            + `measured along the centreline: a road on the later date only is new, one that continues further is `
+            + `extended, one measured wider is widened, and one on the earlier date only is gone. Roads under tree `
+            + `cover on either date can read as a change that did not happen, so check a short isolated finding on `
+            + `the image.`,
+        verdict: {
+            status: `${n1(gained)} km gained, ${n1(v("demolished"))} km gone`,
+            tone: gained >= v("demolished") ? "ok" : "warn",
+            text: `${n1(v("new"))} km of new road, ${n1(v("extended"))} km extended and ${n1(v("widened"))} km widened, `
+                + `against ${n1(v("demolished"))} km no longer found.`,
+        },
+    };
+}
+
 function genericContent({ feats, layerCounts, areaM2, label }) {
     return {
         kpis: [
@@ -535,12 +796,18 @@ export function describeRun(o) {
         return [...by.entries()].sort((a, b) => b[1] - a[1]);
     })();
 
+    const stats = job?.stats || {};
     let content;
-    if (CHANGE_TASKS.has(task)) content = changeContent({ task, legend, areaM2, hc: job?.stats?.height_change });
+    if (CHANGE_TASKS.has(task)) content = changeContent({ task, legend, areaM2, hc: stats.height_change });
     else if (task === "landcover") content = landcoverContent({ legend, areaM2 });
-    else if (task === "hisup") content = buildingsContent({ feats, heights, areaM2 });
-    else if (task === "roadnet") content = roadsContent({ feats, areaM2 });
+    else if (task === "hisup") content = buildingsContent({ feats, heights, areaM2, stats });
+    else if (task === "roadnet" || task === "roadnet_v2") content = roadsContent({ feats, areaM2 });
     else if (task === "openplot") content = plotsContent({ feats, areaM2 });
+    else if (task === "parking") content = parkingContent({ feats, areaM2 });
+    else if (task === "water") content = waterContent({ feats, legend, areaM2 });
+    else if (task === "waterquality") content = waterQualityContent({ legend, areaM2, stats });
+    else if (task === "floorchange") content = floorChangeContent({ feats, stats });
+    else if (task === "roadchange") content = roadChangeContent({ feats });
     else content = genericContent({ feats, layerCounts, areaM2, label });
 
     const epochs = imagery.filter(Boolean);

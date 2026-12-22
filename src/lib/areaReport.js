@@ -33,8 +33,13 @@ const LABELS = {
     buildingchange: "Building change",
     vegchange: "Vegetation change",
     waterchange: "Water change & encroachment",
+    parking: "Parking lot detection",
+    water: "Water detection",
+    waterquality: "Water quality",
+    floorchange: "Building floor change",
+    roadchange: "Road change",
 };
-const RASTER = new Set(["landcover", "buildingchange", "vegchange", "waterchange"]);
+const RASTER = new Set(["landcover", "buildingchange", "vegchange", "waterchange", "water", "waterquality"]);
 
 const bottom = PH - 56;
 

@@ -3405,8 +3405,9 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 <SendReportPanel
                     map={map}
                     geometry={aoiGeometry}
-                    task={task}
-                    taskLabel={chosen?.label || task}
+                    task={shownTask || task}
+                    taskLabel={(tasks.find((t) => t.id === (shownTask || task))?.label || chosen?.label || task)
+                        .replace(/\s*\(2 epochs\)\s*$/, "")}
                     job={job}
                     feats={featsRef.current}
                     legend={lcLegend}

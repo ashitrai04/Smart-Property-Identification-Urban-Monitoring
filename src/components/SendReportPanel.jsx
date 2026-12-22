@@ -246,8 +246,18 @@ export default function SendReportPanel({
         // Deduplicated once, here, so the figures in the report and the
         // features in the attached exports are the same set of objects.
         const clean = dedupe(feats);
+        // The run's own statistics - which surface its heights came from, how
+        // its outlines were corrected, which Sentinel-2 pass it read. The panel
+        // holds only the job's id and status, so they are asked for here.
+        let fullJob = job;
+        if (job?.id && !job.stats) {
+            try {
+                const r = await fetch(`${gpuBase()}/area/${encodeURIComponent(job.id)}`);
+                if (r.ok) fullJob = { ...job, ...(await r.json()) };
+            } catch { /* the report is still written from what is on the map */ }
+        }
         const desc = describeRun({
-            task, taskLabel, job, feats: clean, legend, heights, geometry,
+            task, taskLabel, job: fullJob, feats: clean, legend, heights, geometry,
             clip: block.clip, owner: block.owner, imagery: epochs,
             shots, extraShot, logo,
         });
