@@ -1570,7 +1570,13 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         }
         const add = Object.values(extra).map((e) => ({ ...e, label: `${e.label} · ${e.n.toLocaleString()}`,
             area_ha: e.area_m2 / 1e4 }));
-        if (add.length) setLcLegend((cur) => [...(cur || []), ...add]);
+        // A class in the server's key that has no polygons here is not on the
+        // map - "Green in both years", "Water in both years": the change
+        // result holds the changes, not what stayed the same. Its row says so,
+        // with a hollow swatch, instead of showing a colour nowhere on screen.
+        const drawn = new Set(featsRef.current.map((f) => f.properties?.layer).filter(Boolean));
+        setLcLegend((cur) => [...(cur || []).map((c) => (drawn.size && !drawn.has(c.name)
+            ? { ...c, notDrawn: true } : c)), ...add]);
         return n;
     }, [loadLegend, loadResult]);
 
@@ -1750,6 +1756,26 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         const run = takeRunForMap();
         if (run) replayRun(run);
     }, [map, tasks, replayRun]);
+
+    // The left rail's "Model runs" list shows or hides a run on this map, and
+    // is told which run is on it, so its rows tick on and off with the map.
+    useEffect(() => {
+        const show = (e) => { if (map && tasks.length && e.detail) replayRun(e.detail); };
+        const hide = () => {
+            runRef.current += 1;
+            clearLayer(); clearPreview();
+            setDone(false); setJob(null); setCount(0); setShownTask(null); setErr("");
+        };
+        window.addEventListener("urbanly:show-run", show);
+        window.addEventListener("urbanly:hide-run", hide);
+        return () => {
+            window.removeEventListener("urbanly:show-run", show);
+            window.removeEventListener("urbanly:hide-run", hide);
+        };
+    }, [map, tasks, replayRun, clearLayer, clearPreview]);
+    useEffect(() => {
+        window.dispatchEvent(new CustomEvent("urbanly:run-shown", { detail: job?.id || null }));
+    }, [job?.id]);
 
     /*
      * Replay a run that was done once and saved, for the guided tour.
@@ -3046,10 +3072,15 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     </div>
                     <div className="space-y-1">
                         {(lcLegend || []).map((c) => (
-                            <div key={c.name} className="flex items-center gap-2 text-[10px]" title={c.note}>
+                            <div key={c.name} className="flex items-center gap-2 text-[10px]"
+                                 title={c.notDrawn ? "Not drawn on the map - this result holds the changes, not what stayed the same" : c.note}
+                                 style={{ opacity: c.notDrawn ? 0.55 : 1 }}>
                                 <span className="inline-block h-2.5 w-4 shrink-0 rounded-[2px]"
-                                      style={{ background: c.color, border: "1px solid var(--line)" }} />
-                                <span style={{ color: "var(--text-dim)" }}>{c.label || c.name}</span>
+                                      style={c.notDrawn ? { background: "transparent", border: `1px dashed ${c.color}` }
+                                                        : { background: c.color, border: "1px solid var(--line)" }} />
+                                <span style={{ color: "var(--text-dim)" }}>
+                                    {c.label || c.name}{c.notDrawn ? " · not drawn" : ""}
+                                </span>
                                 <span className="mono ml-auto" style={{ color: "var(--text-mute)" }}>
                                     {c.percent != null && <span>{c.percent.toFixed(1)}%</span>}
                                     {c.area_ha != null && (

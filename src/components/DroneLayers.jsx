@@ -406,7 +406,11 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                         </div>
 
                         <div className="ml-3 mt-0.5 border-l pl-1.5" style={{ borderColor: "var(--line)" }}>
-                            <div className="px-2 pb-0.5 pt-1 text-[10px] uppercase tracking-[0.09em]" style={{ color: "var(--text-mute)" }}>Detections</div>
+                            {/* Only layers that exist, or are being made: a list of
+                                "not run yet" rows was most of the rail and said nothing. */}
+                            {dets.some((det) => jobFor(img, det) || run.some((j) => det.task.includes(j.task))) && (
+                                <div className="px-2 pb-0.5 pt-1 text-[10px] uppercase tracking-[0.09em]" style={{ color: "var(--text-mute)" }}>Detections</div>
+                            )}
                             {dets.map((det) => {
                                 const job = jobFor(img, det);
                                 const id = `drone-det-${img.id}-${det.layer}`;
@@ -415,6 +419,7 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                                 const gt = job?.task === "gtgate";
                                 const Icon = det.icon;
                                 const pending = run.some((j) => det.task.includes(j.task));
+                                if (!job && !pending) return null;
                                 return (
                                     <ToggleRow key={det.layer} on={!!on[id]} disabled={!job} onClick={() => toggleDet(img, det, job)} colour={det.color}
                                         label={det.label}
@@ -456,6 +461,7 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                                         const id = `drone-det-${img.id}-${det.layer}`;
                                         const Icon = det.icon;
                                         const area = job?.stats?.area_m2?.[det.layer];
+                                        if (!job && !run.some((j) => j.task === "change")) return null;
                                         return (
                                             <ToggleRow key={det.layer} on={!!on[id]} disabled={!job} onClick={() => toggleDet(img, det, job)} colour={det.color}
                                                 label={det.label}

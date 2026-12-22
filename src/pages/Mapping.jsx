@@ -13,6 +13,7 @@ import { useBaseMap } from "../lib/mapPrefs";
 import ServerImagery from "../components/ServerImagery";
 import DroneGrid from "../components/DroneGrid";
 import DroneLayers from "../components/DroneLayers";
+import RunsRail from "../components/RunsRail";
 import AskPanel from "../components/AskPanel";
 import AreaModelPanel from "../components/AreaModelPanel";
 import { featurePopupHTML } from "../lib/sopAttributes";
@@ -230,15 +231,6 @@ const MASK_COLORS = {
     6: [156, 163, 175, 200],   // Gray    — Open Areas
 };
 
-const CHANGE_LAYERS = [
-    { label: "New construction (open → building)", color: "#10B981" },
-    { label: "Encroachment (water → building)", color: "#F43F5E" },
-    { label: "Demolition / clearing (building → open)", color: "#8B5CF6" },
-    { label: "New road / access (open → road)", color: "#F59E0B" },
-    { label: "Monthly change summary", color: "#3B82F6" },
-    { label: "Quarterly change summary", color: "#06B6D4" },
-    { label: "Yearly change summary", color: "#EAB308" },
-];
 
 const LEGEND = [
     { label: "Boundary", color: LAYER_COLOUR.boundary, hollow: true },
@@ -2093,14 +2085,13 @@ export default function Mapping() {
                     {/* Imagery + batch results from the GPU server (rebuilt with the map on style change) */}
                     {gpuStatus.base && <><ServerImagery key={`${baseMap}|${gpuStatus.base}`} getMap={getMap} /><Divider /></>}
 
-                    {/* Change detection — not wired yet; shown so the roadmap is visible */}
-                    <SectionHeader right={<Pill colour="var(--alert)">In progress</Pill>}>Change detection</SectionHeader>
-                    <div className="px-1.5 pb-1">
-                        {CHANGE_LAYERS.map(cd => (
-                            <ToggleRow key={cd.label} disabled on={false} colour={cd.color} label={cd.label}
-                                icon={<span className="inline-block h-[10px] w-[10px] shrink-0 rounded-[3px]" style={{ background: cd.color }} />} />
-                        ))}
-                    </div>
+                    {/* Every finished model run - what, when, from what - ticked on to draw it.
+                        Replaces the "Change detection · In progress" placeholder: the change
+                        runs are real now and are listed here with the rest. */}
+                    {gpuStatus.base && <>
+                        <SectionHeader>Model runs</SectionHeader>
+                        <RunsRail />
+                    </>}
 
                     <Divider />
 
