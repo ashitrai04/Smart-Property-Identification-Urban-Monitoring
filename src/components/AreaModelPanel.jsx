@@ -670,6 +670,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const [imagery, setImagery] = useState([]);      // rasters the server can run on
     const [imageryId, setImageryId] = useState("");  // "" = let the server pick
     const [imageryIdB, setImageryIdB] = useState(""); // two-epoch tasks: the later epoch
+    const [imageryAdded, setImageryAdded] = useState(0);
     // Floor change: which two floor records to compare. Defaulted to the
     // original pair in an effect below, once the task list says which
     // elevation surveys this host actually serves.
@@ -1008,7 +1009,13 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             })
             .catch(() => { /* leave the Auto entry alone */ });
         return () => { gone = true; };
-    }, [gpu.ok]);
+    }, [gpu.ok, imageryAdded]);
+    // An upload that has just been registered joins the imagery list.
+    useEffect(() => {
+        const h = () => setImageryAdded((n) => n + 1);
+        window.addEventListener("urbanly:imagery-added", h);
+        return () => window.removeEventListener("urbanly:imagery-added", h);
+    }, []);
 
     // ── the layer ───────────────────────────────────────────────
     const push = useCallback(() => {
@@ -2213,6 +2220,8 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     useEffect(() => {
         registerTour("areaModel", {
             pick: (id) => setTask(id),
+            // Run on this image (an upload's "Run models on this").
+            useImagery: (id) => setImageryId(id || ""),
             replay: (id) => replaySaved(id),
             clear: () => { clearLayer(); setDone(false); setJob(null); setCount(0); },
             setOpacity: (v) => setOpacity(v),

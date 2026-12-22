@@ -364,6 +364,9 @@ def _scan():
             "district": (o.get("district") or _district(p)).lower(),
             "captured": o.get("captured") or _year(p.stem),
             "status": "ready", "error": None,
+            # Sent from the webapp (imagery_upload.py): listed under "Uploaded
+            # imagery" in the rail, not among the district's own surveys.
+            "uploaded": "uploads" in p.relative_to(DATA_DIR).parts[:-1],
             "source_bytes": st.st_size, "cog_bytes": st.st_size,
             "created": st.st_mtime, "_path": str(p),
             **meta,
@@ -722,6 +725,11 @@ async def _proxy(request, path):
 # See split_jobs.py. An area above SPLIT_KM2 is run as pieces and answered
 # here as one job; anything smaller goes to the model server untouched.
 import split_jobs as _SJ                                     # noqa: E402
+
+# New imagery from the webapp: upload, on the map, registered for the models.
+import imagery_upload as _UP                                 # noqa: E402
+_UP.setup(DATA_DIR, GPU_SERVER, refresh)
+app.include_router(_UP.router)
 
 _SPLIT = {"m": None}
 

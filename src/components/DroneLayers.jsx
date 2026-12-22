@@ -154,6 +154,13 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
     const dets = sat ? DETECTIONS.filter((d) => d.layer !== "road_damage") : DETECTIONS;   // no potholes at 30 cm
     const gpu = useGpuStatus();
     const [images, setImages] = useState([]);
+    // Bumped when an upload finishes registering, so a new image appears here without a reload.
+    const [added, setAdded] = useState(0);
+    useEffect(() => {
+        const h = () => setAdded((n) => n + 1);
+        window.addEventListener("urbanly:imagery-added", h);
+        return () => window.removeEventListener("urbanly:imagery-added", h);
+    }, []);
     const [preparing, setPreparing] = useState([]);   // still being imported / compressed
     const [jobs, setJobs] = useState([]);
     const [on, setOn] = useState({});
@@ -175,7 +182,8 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                     fetch(`${gpuBase()}/jobs`).then((r) => r.json()),
                 ]);
                 if (!live) return;
-                const mine = im.filter((i) => districtMatches(i.district, district)
+                // Uploaded images have their own list in the rail (ImageryUpload).
+                const mine = im.filter((i) => !i.uploaded && districtMatches(i.district, district)
                     && (sat ? i.kind === "satellite" : i.kind !== "satellite"));
                 setImages(mine.filter((i) => i.status === "ready")
                     .sort(sat ? (a, b) => String(a.captured || a.name).localeCompare(String(b.captured || b.name))   // oldest first
@@ -185,7 +193,7 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
             } catch { /* offline */ }
         })();
         return () => { live = false; };
-    }, [gpu.base, gpu.ok, district, sat]);
+    }, [gpu.base, gpu.ok, district, sat, added]);
 
     // Latest finished job (of the given kinds) for an image that produced `layer`.
     const jobFor = (img, det) => jobs

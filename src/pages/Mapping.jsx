@@ -11,6 +11,7 @@ import Draggable from "react-draggable";
 import { Button, Card, Divider, Empty, Pill, SectionHeader, Spinner, ToggleRow } from "../components/ui";
 import { useBaseMap } from "../lib/mapPrefs";
 import ServerImagery from "../components/ServerImagery";
+import ImageryUpload, { UploadedLayers } from "../components/ImageryUpload";
 import DroneGrid from "../components/DroneGrid";
 import DroneLayers from "../components/DroneLayers";
 import RunsRail from "../components/RunsRail";
@@ -2088,6 +2089,15 @@ export default function Mapping() {
 
                     {/* Imagery + batch results from the GPU server (rebuilt with the map on style change) */}
                     {gpuStatus.base && <><ServerImagery key={`${baseMap}|${gpuStatus.base}`} getMap={getMap} /><Divider /></>}
+
+                    {/* Imagery uploaded from the webapp: its own layers, each ready to run
+                        the models on, and the uploader under them. */}
+                    {gpuStatus.base && <>
+                        <SectionHeader>Uploaded imagery</SectionHeader>
+                        <UploadedLayers key={`upl-${baseMap}|${gpuStatus.base}`} getMap={getMap} />
+                        <ImageryUpload />
+                        <Divider />
+                    </>}
 
                     {/* Every finished model run - what, when, from what - ticked on to draw it.
                         Replaces the "Change detection · In progress" placeholder: the change

@@ -51,13 +51,17 @@ export default function ServerImagery({ getMap }) {
                 fetch(`${GPU_BASE}/jobs`).then((r) => r.json()),
             ]);
             // Ongole / Guntur drone imagery lives in its own drone section of the rail.
-            setImagery(im.filter((i) => i.status === "ready" && !DRONE_DISTRICTS.includes((i.district || "").toLowerCase())));
+            setImagery(im.filter((i) => i.status === "ready" && !i.uploaded && !DRONE_DISTRICTS.includes((i.district || "").toLowerCase())));
             setJobs(jb);
         } catch (e) {
             setErr(String(e?.message || e));
         }
     }, []);
     useEffect(() => { load(); }, [load]);
+    useEffect(() => {
+        window.addEventListener("urbanly:imagery-added", load);
+        return () => window.removeEventListener("urbanly:imagery-added", load);
+    }, [load]);
 
     // Vector results follow the viewport: refetch the visible area after a pan / zoom.
     const reloadVectors = useCallback(async () => {
@@ -144,7 +148,9 @@ export default function ServerImagery({ getMap }) {
         if (map && img.bounds) map.fitBounds([[img.bounds[0], img.bounds[1]], [img.bounds[2], img.bounds[3]]], { padding: 60, duration: 1400 });
     };
 
-    if (!gpu.base) return null;
+    // Nothing outside the district surveys: no section. New imagery is added
+    // under "Uploaded imagery", which says how.
+    if (!gpu.base || (!err && !imagery.length)) return null;
 
     return (
         <>
