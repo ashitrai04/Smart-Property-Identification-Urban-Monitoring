@@ -53,6 +53,26 @@ export function runWhen(run) {
     return [year, src].filter(Boolean).join(" · ");
 }
 
+/*
+ * Which image a run should be looked at over: its own image when the record
+ * names it, otherwise the year and platform. A comparison of two dates (and
+ * floor change, 2017 survey against 2026 heights) is shown over the later
+ * picture, the one the changes are claimed in.
+ */
+export function runImage(run) {
+    const t = run.task || "";
+    const name = String(run.imageryName || "");
+    const district = ((name.match(/ongole|guntur/i) || [])[0] || "ongole").toLowerCase();
+    if (TWO_DATE.has(t) || t === "floorchange") return { jobId: run.jobId, district, kind: "satellite", year: "2026" };
+    return {
+        id: run.imageryId || null,
+        jobId: run.jobId,
+        district,
+        year: (name.match(/(19|20)\d\d/) || [])[0] || null,
+        kind: /drone/i.test(name) ? "drone" : /satellite/i.test(name) ? "satellite" : null,
+    };
+}
+
 export function runLabel(run) {
     const cat = (CATEGORY[run.task] || [run.taskLabel || run.task || "Run"])[0];
     const when = runWhen(run);
@@ -111,8 +131,11 @@ export default function RunsRail() {
     if (!runs.length) return <Empty>No finished runs on the GPU server yet.</Empty>;
 
     const toggle = (r) => {
-        if (shown === r.jobId) window.dispatchEvent(new CustomEvent("urbanly:hide-run"));
-        else window.dispatchEvent(new CustomEvent("urbanly:show-run", { detail: r }));
+        if (shown === r.jobId) { window.dispatchEvent(new CustomEvent("urbanly:hide-run")); return; }
+        window.dispatchEvent(new CustomEvent("urbanly:show-run", { detail: r }));
+        // The imagery the run was made from goes on and every other image goes
+        // off, so a result is checked against its own picture, not a different year's.
+        window.dispatchEvent(new CustomEvent("urbanly:show-imagery", { detail: runImage(r) }));
     };
 
     // One category per kind of result, in model-picker order, newest run first

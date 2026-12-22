@@ -122,6 +122,33 @@ function bbox(map) {
     return [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].map((v) => v.toFixed(6)).join(",");
 }
 
+/*
+ * The images in every mounted rail, keyed by rail. A run asks for its own
+ * image to be shown and the rest hidden; that is only done when some rail
+ * actually holds the image asked for, so a run that names no known image
+ * (water quality, which has its own Sentinel picture) leaves the map as it is
+ * instead of blanking it.
+ */
+const RAILS = new Map();   // scope -> { images, jobs, sat, district }
+function imageFor(rail, want) {
+    if (!want) return null;
+    const byId = want.id && rail.images.find((i) => i.id === want.id);
+    if (byId) return byId;
+    const jobImg = want.jobId && (rail.jobs || []).find((j) => j.id === want.jobId)?.imagery_id;
+    const byJob = jobImg && rail.images.find((i) => i.id === jobImg);
+    if (byJob) return byJob;
+    // Runs name images from the model server's catalog and this rail lists the
+    // data server's, so the ids rarely agree: match on place, platform and year.
+    if (!want.kind || want.district !== rail.district || (want.kind === "satellite") !== rail.sat) return null;
+    const yearOf = (i) => (`${i.name || ""} ${i.captured || ""}`.match(/(19|20)\d\d/) || [])[0] || null;
+    if (want.year) {
+        const same = rail.images.find((i) => yearOf(i) === want.year);
+        if (same) return same;
+    }
+    // The drone mosaic carries no date in its name: it is the one undated image.
+    return rail.sat ? null : rail.images.find((i) => !yearOf(i)) || null;
+}
+
 export default function DroneLayers({ getMap, district = "ongole", kind = "drone" }) {
     const sat = kind === "satellite";
     const dets = sat ? DETECTIONS.filter((d) => d.layer !== "road_damage") : DETECTIONS;   // no potholes at 30 cm
@@ -324,6 +351,25 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
      * first time a clip is renamed.
      */
     const scope = `layers:${district}:${kind}`;
+
+    // A run opened from Model runs: its image on, every other image off.
+    useEffect(() => {
+        RAILS.set(scope, { images, jobs, sat, district });
+        const onImage = (e) => {
+            const want = e.detail;
+            if (![...RAILS.values()].some((r) => imageFor(r, want))) return;
+            const map = getMap();
+            if (!map) return;
+            const target = imageFor({ images, jobs, sat, district }, want);
+            for (const img of images) {
+                const lit = hasLayer(map, `srv-img-${img.id}`);
+                if (img === target ? !lit : lit) toggleImage(img);
+            }
+        };
+        window.addEventListener("urbanly:show-imagery", onImage);
+        return () => { window.removeEventListener("urbanly:show-imagery", onImage); RAILS.delete(scope); };
+    });
+
     useEffect(() => {
         registerTour(scope, {
             // Turn on the orthomosaic. `which` picks a clip by number, or the

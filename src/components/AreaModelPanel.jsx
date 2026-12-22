@@ -3189,9 +3189,15 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                                   layers={QUERY_LAYERS} onApplied={push}
                                   label={(shownTask || task) === "hisup" ? "buildings" : "features"} />
                     )}
-                    {/* Land-use runs return several classes; say which. */}
-                    {task !== "hisup" && layerCounts.length > 0 && (
+                    {/* The colour key for a result drawn in several classes - floor
+                        change, open plots, roads ... Keyed on the run on the map,
+                        not the model in the select: a floor change opened from
+                        Model runs left the select on buildings and hid its key.
+                        Runs with their own key card above don't repeat it here. */}
+                    {(shownTask || task) !== "hisup" && layerCounts.length > 0 && !(lcLegend && lcLegend.length) && (
                         <div className="space-y-1">
+                            <div className="text-[10px] font-semibold uppercase tracking-[0.08em]"
+                                 style={{ color: "var(--text-mute)" }}>Colour key</div>
                             {layerCounts.map(([name, n]) => (
                                 <div key={name} className="flex items-center gap-2 text-[10px]">
                                     <span className="inline-block h-2.5 w-4 shrink-0 rounded-[2px]"
@@ -3205,7 +3211,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                                             {LAYER_NOTES[name]}
                                         </span>
                                     )}
-                                    <span className="mono ml-auto" style={{ color: "var(--text-mute)" }}>{n}</span>
+                                    <span className="mono ml-auto" style={{ color: "var(--text-mute)" }}>{n.toLocaleString()}</span>
                                 </div>
                             ))}
                         </div>
