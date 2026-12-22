@@ -241,6 +241,15 @@ class SplitRuns:
         if all(p["status"] not in ("queued", "running") for p in m["parts"]):
             if any(p["status"] == "cancelled" for p in m["parts"]):
                 m["status"] = "cancelled"
+            elif not any(p["status"] == "done" for p in m["parts"]):
+                # Every piece failed (or found no imagery): there is no result
+                # to join, and calling it "done" put an empty run in Recent runs
+                # looking finished - a water quality run with no map, because
+                # every piece had failed for want of Sentinel-2 credentials.
+                why = next((p.get("why") for p in m["parts"] if p.get("why")), "")
+                m["status"] = "failed"
+                m["message"] = ("every piece failed: " + why) if why else \
+                    "no piece produced a result (the area has no imagery for this model)"
             else:
                 m["status"] = "merging"
                 with self.lock:
