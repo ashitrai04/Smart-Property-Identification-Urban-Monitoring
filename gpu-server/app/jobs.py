@@ -1218,7 +1218,17 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
     # higher thresholds keep the confident whole-terrace mask and throw away
     # the split, which is the one mask wanted. The prompt is what separates a
     # building from a part of one, and only SAM 3.1 takes one.
-    use_suite = not params.get("hisup_only")
+    # Drone: HiSup alone, the path every drone result before 19 Dec was made
+    # with, now with the v3 weights. Decided 2026-12-22 on the operator's
+    # read of the maps, and it agrees with this codebase's own measurement:
+    # inside the labelled drone region HiSup alone scored F1 0.780, above
+    # every SAM pairing measured (0.717 on a 9-window patch; SAM 2.1 0.484).
+    # Satellite keeps SAM 3.1, where it measured far better (decided
+    # 2026-12-17). `hisup_only: false` still asks for the pairing on drone.
+    hisup_only = params.get("hisup_only")
+    if hisup_only is None:
+        hisup_only = hisup_variant == "drone"
+    use_suite = not hisup_only
     suite_backend = params.get("suite_backend") or "sam3"
     if use_suite and suite_backend == "sam2":
         # A drone run must not fall back to plain HiSup in silence: the two
@@ -1865,7 +1875,47 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
         stats["height"] = {
             "measured": 0, "of": total, "epoch": height_epoch, "note": note,
         }
+    # Drone footprints straightened and regularised from the drone image
+    # itself - local-server/align_buildings.py, the same code the 5 km run was
+    # corrected with. Only for a drone run of its own (not an epoch inside a
+    # change job), and `align: false` skips it. The raw detection is kept
+    # beside the result as results.before-align.gpkg.
+    if (hisup_variant == "drone" and total and params_override is None
+            and params.get("align", True) not in (False, 0, "false", "none")):
+        _phase(job["id"], "straightening and regularising the outlines")
+        try:
+            stats["align"] = _align_drone(out_dir / "results.gpkg", img["cog_path"])
+        except Exception as e:                                 # noqa: BLE001
+            stats["align"] = {"error": str(e)[:200]}
+            print("[align] %s: %s" % (job["id"], e), flush=True)
     return {"layers": sink.counts, "stats": stats, "crs": out_crs}
+
+
+def _align_drone(gpkg, ortho):
+    """Run align_buildings.apply on a finished drone result, in place."""
+    import importlib.util
+    import shutil
+    import pyogrio
+    src = Path(__file__).resolve().parents[2] / "local-server" / "align_buildings.py"
+    spec = importlib.util.spec_from_file_location("align_buildings", src)
+    AB = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(AB)
+    gpkg = Path(gpkg)
+    raw = gpkg.with_name("results.before-align.gpkg")
+    shutil.copy2(gpkg, raw)
+    df = pyogrio.read_dataframe(raw, layer="buildings")
+    out, n = AB.apply(df, ortho, log=lambda *a, **k: None)
+    tmp = gpkg.with_name("results.gpkg.writing")
+    if tmp.exists():
+        tmp.unlink()
+    pyogrio.write_dataframe(out, tmp, layer="buildings", driver="GPKG")
+    os.replace(tmp, gpkg)
+    return {"changed": n.get("changed"), "turned": n.get("turned"),
+            "regularised": n.get("regularised"), "left": n.get("would_overlap", 0) + n.get("image_agrees", 0),
+            "note": "Outlines off their neighbours turned to the roof-edge direction in the drone "
+                    "image; irregular and stair-stepped outlines rebuilt square-cornered, keeping at "
+                    "least 92% of what was detected; no two outlines overlap. The raw detection is "
+                    "kept as results.before-align.gpkg. Every building says what was done in angle_note."}
 
 
 # ── task: roadnet (DINOv3 road extraction over an area) ──────────

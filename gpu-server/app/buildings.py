@@ -1193,7 +1193,7 @@ async def area_start(payload: dict = Body(...)):
               "clip_aoi",
               # Building delineation internals, for sweeps: the
               # smallest confident core and the model chip.
-              "core_m2", "tile_px", "overlap_px", "hisup_only",
+              "core_m2", "tile_px", "overlap_px", "hisup_only", "align",
               # Which segmenter pairs with HiSup, and SAM 2.1's own
               # generator settings. Comparison knobs, for the same
               # reason as the two below: without them here a sweep
