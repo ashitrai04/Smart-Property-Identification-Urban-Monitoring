@@ -1237,7 +1237,13 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
     # path, for comparison. "Best" (several scales asked for) means 75 %
     # chip overlap here rather than a multi-scale vote, which measured
     # worse than one 12.5 cm pass once the seams were gone.
-    seamless = (hisup_variant == "drone" and not use_suite
+    # Satellite v2: seamless HiSup alone on the satellite checkpoint, chosen
+    # per run with sat_detector "v2". The default stays the SAM 3.1 pairing.
+    sat_v2 = (hisup_variant == "satellite"
+              and str(params.get("sat_detector") or "").strip().lower() in ("v2", "seamless"))
+    if sat_v2:
+        use_suite = False
+    seamless = ((hisup_variant == "drone" or sat_v2) and not use_suite
                 and str(params.get("tiling") or "seamless").lower() != "chips")
     seam_stride = 128 if len(scales) > 1 else None
     suite_backend = params.get("suite_backend") or "sam3"
@@ -1590,6 +1596,19 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                         return []
                     return (B._vote(passes, 0.5, min_votes)[0]
                             if len(passes) > 1 else passes[0])
+                if seamless and sat_v2:
+                    # Its own swept operating point: the drone thresholds
+                    # (and the panel's seed confidence, swept for drone)
+                    # would merge whole blocks on this checkpoint's mask.
+                    v2 = B.SAT_V2
+                    px = B._detect_seamless(
+                        rgb, gsd, float(params.get("sat_core") or v2["core"]),
+                        float(params.get("sat_lo") or v2["lo"]), v2["core_m2"],
+                        variant="satellite", stride=seam_stride,
+                        score_min=v2["score_min"], fuse_2x=v2["fuse_2x"])
+                    sh = B._to_shapely(px, 1.0)
+                    scored.extend(sh)
+                    return B._dedup(sh)
                 if seamless:
                     px = B._detect_seamless(rgb, gsd, core, lo, core_m2,
                                             variant=hisup_variant,

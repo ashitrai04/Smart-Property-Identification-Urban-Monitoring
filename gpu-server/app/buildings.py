@@ -667,10 +667,38 @@ def _trust_mask(poly_px, coords, shape):
 
 
 def _detect_seamless(img_rgb, gsd, core, lo, core_m2, variant=None,
-                     stride=None, score_min=None):
-    """Pixel-space polygons for a whole image, like _detect_one, with no seams."""
+                     stride=None, score_min=None, fuse_2x=False):
+    """Pixel-space polygons for a whole image, like _detect_one, with no seams.
+
+    fuse_2x also reads the image upsampled 2x and averages the two maps - what
+    the satellite package's own script does, and what measured best for the
+    satellite checkpoint (SAT_V2). Corners come from the 1x pass."""
     mask, juncs = prob_map(img_rgb, variant=variant, stride=stride)
+    if fuse_2x:
+        h, w = img_rgb.shape[:2]
+        up = cv2.resize(img_rgb, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
+        m2, _ = prob_map(up, variant=variant, stride=stride)
+        mask = (mask + cv2.resize(m2, (w, h), interpolation=cv2.INTER_AREA)) / 2.0
     return trace_map(mask, juncs, gsd, core, lo, core_m2, score_min=score_min)
+
+
+# Satellite v2: the same seamless reading on the satellite checkpoint, with no
+# segmenter - a choice next to the default (SAM 3.1 pairing), not a
+# replacement. This checkpoint's mask is high (median pixel ~0.6 over town),
+# so it splits buildings at much higher thresholds than the drone one.
+# Swept on the A100 (2026-12-23) against hand-drawn labels: 4 fully labelled
+# 160 m squares per epoch, 428 buildings on 2017 and 448 on 2026, one-to-one
+# matching, F1 at IoU >= 0.3 / >= 0.5:
+#
+#                                      2017           2026        average
+#   default (SAM 3.1 + HiSup 384/96)   0.619 / .369   0.663 / .470   0.641 / .419
+#   SAM, 512/64, 512/256, 384/192      0.598 - 0.611  0.648 - 0.659   no better
+#   v2: 1x+2x mean, lo 0.7, core 0.88  0.687 / .496   0.723 / .502   0.705 / .499
+#
+# Precision 0.71-0.78 -> ~0.86 with recall a little higher. 1x alone and 2x
+# alone both scored below the mean of the two; separating touching houses at
+# 30 cm stays the hard part for every method (~50 merged pairs in each).
+SAT_V2 = {"lo": 0.7, "core": 0.88, "core_m2": 3.15, "fuse_2x": True, "score_min": 0.0}
 
 
 def _to_shapely(polys, scale):
@@ -1407,7 +1435,7 @@ async def area_start(payload: dict = Body(...)):
               # (the v2 package's watershed pipeline, HiSup weights
               # only) or "sam3" (the previous path), for comparing
               # the two on the same ground.
-              "sat_detector",
+              "sat_detector", "sat_lo", "sat_core",
               # Which land-cover classes survive into the result. Water
               # detection is this set to ["water"].
               "only_classes",
