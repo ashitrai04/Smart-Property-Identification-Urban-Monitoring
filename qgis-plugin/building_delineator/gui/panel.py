@@ -209,6 +209,42 @@ def attribute_fields(features, skip=("layer",)):
     return [(k, kinds[k] or "string") for k in order]
 
 
+def key_rows(class_rows=None, layers=None):
+    """The colour key for what is on the map: [(hex colour, label, amount)].
+
+    class_rows: the server's class key for a class map (color, label/name,
+    area_ha/percent). layers: [(layer name, hex colour, feature count)] for
+    the polygon / line layers a result was drawn as. Pure, so it is tested
+    without QGIS.
+    """
+    out = []
+    for r in class_rows or []:
+        c = str(r.get("color") or "")
+        if not (c.startswith("#") and len(c) == 7):
+            continue
+        label = str(r.get("label") or r.get("name") or "").replace("_", " ")
+        ha, pct = r.get("area_ha"), r.get("percent")
+        amt = ("%.2f ha" % ha) if isinstance(ha, (int, float)) and ha else (
+            ("%.1f%%" % pct) if isinstance(pct, (int, float)) else "")
+        out.append((c.upper(), label[:1].upper() + label[1:], amt))
+    for name, colour, n in layers or []:
+        label = str(name).split(" — ")[-1].replace("_", " ")
+        out.append((str(colour).upper(), label[:1].upper() + label[1:],
+                    "{:,}".format(int(n)) if isinstance(n, (int, float)) else ""))
+    return out
+
+
+def key_html(rows):
+    """key_rows as a small HTML table for a QLabel."""
+    if not rows:
+        return ""
+    cells = "".join(
+        '<tr><td style="background-color:%s;" width="22">&nbsp;</td>'
+        '<td>&nbsp;%s</td><td align="right">&nbsp;&nbsp;%s</td></tr>'
+        % (c, l.replace("&", "&amp;").replace("<", "&lt;"), a) for c, l, a in rows)
+    return '<table cellspacing="2" cellpadding="1">%s</table>' % cells
+
+
 def live_rings(item):
     """[(raw ring, settled ring)] for one item of a job's live feed.
 
@@ -551,6 +587,13 @@ class DelineatorPanel(QWidget):
         rl = QVBoxLayout(res)
         self.count = QLabel("—")
         rl.addWidget(self.count)
+        # What each colour on the map means, with its area or count - the
+        # Layers panel shows this for a class map but not for the polygon
+        # layers, and nothing on the panel said it at all.
+        self.key = QLabel("")
+        self.key.setTextFormat(Qt.RichText)
+        self.key.setWordWrap(True)
+        rl.addWidget(self.key)
         row = QHBoxLayout()
         row.addWidget(QLabel("Opacity"))
         self.opacity = QSlider(Qt.Horizontal)
@@ -1618,6 +1661,7 @@ class DelineatorPanel(QWidget):
         self.btn_run.setVisible(True)
         self.btn_stop.setVisible(False)
         self.task = None
+        self._refresh_key()
 
     def stop(self):
         if self.task:
@@ -1803,6 +1847,12 @@ class DelineatorPanel(QWidget):
         return 1
 
     def _done(self):
+        try:
+            self._done_inner()
+        finally:
+            self._refresh_key()
+
+    def _done_inner(self):
         self.bar.setVisible(False)
         self.btn_run.setVisible(True)
         self.btn_stop.setVisible(False)
@@ -1897,6 +1947,9 @@ class DelineatorPanel(QWidget):
         jid = row["jobId"]
         title = run_title(row)
         self.job_id = jid
+        self.class_rows = []
+        self.result_layers = []
+        self.key.setText("")
         self.layer = None
         self._full_layers = []
         self.count.setText("loading %s…" % title)
@@ -1921,6 +1974,7 @@ class DelineatorPanel(QWidget):
         self.count.setText(("%d %s" % (n, noun)) if noun != "class map" else noun)
         if hasattr(self, "btn_height"):
             self.btn_height.setEnabled(False)
+        self._refresh_key()
         self._zoom_to_run(row)
 
     def _zoom_to_run(self, row):
@@ -2052,7 +2106,27 @@ class DelineatorPanel(QWidget):
         self.log.append(text)
 
     # ── the result layer ────────────────────────────────────────
+    def _refresh_key(self):
+        """Fill the colour key from the class map and the result layers on the map."""
+        layers = []
+        for lyr in list(getattr(self, "result_layers", []) or []) + (
+                [self.layer] if getattr(self, "layer", None) is not None else []):
+            try:
+                if not hasattr(lyr, "featureCount") or lyr.featureCount() <= 0:
+                    continue
+                sym = lyr.renderer().symbol()
+                col = sym.color().name() if sym is not None else "#999999"
+                item = (lyr.name(), col, lyr.featureCount())
+                if item not in layers:
+                    layers.append(item)
+            except (AttributeError, RuntimeError):
+                continue
+        rows = key_rows(getattr(self, "class_rows", None), layers)
+        self.key.setText(key_html(rows))
+
     def _new_layer(self):
+        self.class_rows = []
+        self.key.setText("")
         self.layer = QgsVectorLayer("Polygon?crs=EPSG:4326", "Urbanly buildings", "memory")
         dp = self.layer.dataProvider()
         dp.addAttributes([QgsField("building_id", 2), QgsField("area_m2", 6),

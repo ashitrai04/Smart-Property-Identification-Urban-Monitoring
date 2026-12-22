@@ -673,6 +673,22 @@ def main():
     check("past runs: finished only, newest first, labelled with model, image and count",
           past_runs_listed_newest_first_finished_only)
 
+    from building_delineator.gui.panel import key_html, key_rows
+
+    def colour_key_says_what_each_colour_is():
+        rows = key_rows(
+            [{"name": "encroached", "label": "Water built over", "color": "#E3000F", "area_ha": 1.07},
+             {"name": "lc", "label": "rangeland", "color": "#00FF24", "percent": 33.1},
+             {"name": "bad", "color": "red"}],
+            [("Building change — not_assessed", "#94a3b8", 5587)])
+        _eq(rows, [("#E3000F", "Water built over", "1.07 ha"), ("#00FF24", "Rangeland", "33.1%"),
+                   ("#94A3B8", "Not assessed", "5,587")])
+        h = key_html(rows)
+        assert "background-color:#E3000F" in h and "Water built over" in h and "5,587" in h, h
+        _eq(key_html([]), "")
+    check("the colour key names every colour on the map, with its area or count",
+          colour_key_says_what_each_colour_is)
+
     from building_delineator.gui.panel import live_rings
 
     def live_feed_reads_both_kinds_of_item():

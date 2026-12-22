@@ -91,7 +91,14 @@ class BuildingDelineatorPlugin:
             self.panel = DelineatorPanel(self.iface)
             self.dock = QDockWidget("Building Delineator", self.iface.mainWindow())
             self.dock.setObjectName("BuildingDelineatorDock")
-            self.dock.setWidget(self.panel)
+            # In a scroll area: the panel is taller than most screens, and a
+            # dock shorter than its widget simply cut the bottom off - Past
+            # runs and Export could not be reached at all.
+            from qgis.PyQt.QtWidgets import QScrollArea
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(self.panel)
+            self.dock.setWidget(scroll)
             self.iface.addDockWidget(Qt.RightDockWidgetArea, self.dock)
         self.dock.show()
         self.dock.raise_()
