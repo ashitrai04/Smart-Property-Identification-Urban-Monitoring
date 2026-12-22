@@ -1334,10 +1334,59 @@ def runs_unpublish(jid: str):
 
 
 # ── ask ──────────────────────────────────────────────────────────
+def _run_features(run):
+    """A run's features as GeoJSON: a split run from this server, a single job from the model server."""
+    jid = run["jobId"]
+    if _SJ.SplitRuns.is_split(jid):
+        return _splits().geojson(jid)
+    return _model_json(f"/area/{jid}/result.geojson")
+
+
+def _run_legend(run):
+    jid = run["jobId"]
+    if _SJ.SplitRuns.is_split(jid):
+        return _splits().legend(jid)
+    return _model_json(f"/results/{jid}/legend")
+
+
+def _ask_area_warm():
+    """Load the area's big runs once at start, so the first question is not a 30 s wait."""
+    import ask_area as _AA
+    time.sleep(20)
+    try:
+        runs = _runs_store().list()
+        for task in ("hisup", "buildingchange", "floorchange", "roadchange", "vegchange", "roadnet", "openplot"):
+            r = _AA.pick_run(runs, task)
+            if r:
+                _AA._dataset(r, _run_features, _run_legend)
+        print("[ask] area runs loaded", flush=True)
+    except Exception as e:                                    # noqa: BLE001
+        print("[ask] warm-up skipped:", repr(e)[:160], flush=True)
+
+
+threading.Thread(target=_ask_area_warm, daemon=True, name="ask-area-warm").start()
+
+
+@app.get("/ask/suggestions")
+def ask_suggestions():
+    import ask_area as _AA
+    return {"suggestions": _AA.SUGGESTIONS, "scope": _AA.SCOPE}
+
+
 @app.get("/ask")
 def ask_get(q: str = Query(..., min_length=2, max_length=400)):
-    """Plain-English question -> answer computed from the road knowledge base."""
+    """Plain-English question -> answer computed from the model runs over the area,
+    or, for road condition, from the road knowledge base."""
     import ask as _ask
+    import ask_area as _AA
+    try:
+        r = _AA.answer(q, _runs_store().list(), _run_features, _run_legend)
+        if r is not None:
+            return r
+    except Exception as e:
+        print("[ask/area]", repr(e)[:200], flush=True)
+        return JSONResponse({"ok": False, "answer": "That question could not be answered from the runs just now.",
+                             "error": str(e)[:200]}, status_code=200)
     try:
         return _ask.run(q, str(DATA_DIR))
     except Exception as e:
