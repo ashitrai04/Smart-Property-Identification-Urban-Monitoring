@@ -267,6 +267,25 @@ const QUALITY = [
       scales: [0.08, 0.10, 0.125, 0.15], votes: 2 },
 ];
 
+/*
+ * How building outlines are drawn. "standard" sends nothing and leaves the
+ * server's default: the detector alone on drone imagery (since 22 Dec), the
+ * pairing on satellite. "v3" asks for the pairing on drone too - a segmenter
+ * draws each roof and the detector decides which are buildings - the path
+ * drone runs used from 19 to 22 Dec. No model names: the platform does not
+ * show them.
+ */
+const METHODS = [
+    { id: "standard", label: "Standard — single detector",
+      note: "the default for drone imagery" },
+    { id: "v3", label: "Version 3 — paired segmenter",
+      note: "separates touching roofs better; slower. Satellite always uses it." },
+];
+const methodParams = (task, method) =>
+    (task === "hisup" && method === "v3" ? { hisup_only: false } : {});
+const methodSuffix = (task, method) =>
+    (task === "hisup" && method === "v3" ? " (version 3)" : "");
+
 // How long a building shows its raw outline before the regularized one
 // replaces it. Long enough to see the shape snap square, short enough that a
 // busy window does not look stalled.
@@ -741,6 +760,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     }), [recent, rq]);   // eslint-disable-line react-hooks/exhaustive-deps
     const [labels, setLabels] = useState(true);       // height written on each roof
     const [quality, setQuality] = useState("fast");
+    const [method, setMethod] = useState("standard");
     const [roadReg, setRoadReg] = useState("neat");
 
     // See the note by imageryId. Bound to the preset's own coarsest target so
@@ -2274,6 +2294,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 body.imagery_id = imageryId;
             }
             if (t.id === "roadnet") { body.reg_mode = roadReg; body.regularize = roadReg !== "none"; }
+            Object.assign(body, methodParams(t.id, method));
             if ((t.picks || []).includes("epoch_a")) { body.epoch_a = epochA; body.epoch_b = epochB || "sat26"; }
             if ((t.picks || []).includes("date")) {
                 if (!wqDate) {
@@ -2295,7 +2316,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 if (!r.ok) throw new Error(await serverRefusal(r, "start the run"));
                 const d = await r.json();
                 rows.push({ task: t.id, label: t.label, jobId: d.id, status: "queued", percent: 0 });
-                const runRow = { jobId: d.id, task: t.id, taskLabel: t.label, server: gpuBase(), aoi: aoiRef.current,
+                const runRow = { jobId: d.id, task: t.id, taskLabel: t.label + methodSuffix(t.id, method), server: gpuBase(), aoi: aoiRef.current,
                                  count: null, kind: rasterIdsRef.current.has(t.id) ? "raster" : "vector",
                                  status: "running", when: Date.now() };
                 setRecent(rememberRun(runRow));
@@ -2462,6 +2483,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     ...(wantsEpochPick ? { epoch_a: epochA, epoch_b: epochB } : {}),
                     ...(wantsDate && date ? { date } : {}),
                     scales: q.scales, min_votes: q.votes,
+                    ...methodParams(task, method),
                     // Only meaningful to the road model; the server hands each
                     // task the parameters it knows and ignores the rest.
                     ...(isRoad
@@ -2477,7 +2499,8 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             // and device - so runs started in several tabs are all listed, and
             // one whose tab is closed is still finished off by any other.
             {
-                const tl = (tasks.find((x) => x.id === task) || {}).label || task;
+                const tl = ((tasks.find((x) => x.id === task) || {}).label || task)
+                    + methodSuffix(task, method);
                 const pending = { jobId: d.id, task, taskLabel: tl, server: gpuBase(),
                                   aoi: aoiRef.current, count: null, status: "running",
                                   kind: rasterIdsRef.current.has(task) ? "raster" : "vector",
@@ -2907,6 +2930,16 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     </select>
                     <p className="text-[10px]" style={{ color: "var(--text-dim)" }}>
                         {(QUALITY.find((q) => q.id === quality) || QUALITY[0]).note}
+                    </p>
+                    <select value={method} onChange={(e) => setMethod(e.target.value)} disabled={running}
+                            aria-label="Method"
+                            className="w-full rounded-md px-2 py-1.5 text-[11px]"
+                            style={{ background: "var(--surface)", border: "1px solid var(--line)",
+                                     color: "var(--text-primary)" }}>
+                        {METHODS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                    </select>
+                    <p className="text-[10px]" style={{ color: "var(--text-dim)" }}>
+                        {(METHODS.find((m) => m.id === method) || METHODS[0]).note}
                     </p>
                 </>
             )}

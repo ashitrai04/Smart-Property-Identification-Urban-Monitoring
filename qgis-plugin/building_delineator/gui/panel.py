@@ -108,6 +108,16 @@ QUALITY = [
     ("Fast — single pass", "0.125", 1),
 ]
 
+# How drone footprints are drawn. None leaves the server's default (the
+# detector alone, since 2026-12-22); False asks for version 3, where a second
+# segmenter supplies each building's outline and the detector decides which
+# outlines are buildings - the path drone runs used from 19 to 22 Dec. No
+# model names: the platform does not show them.
+METHOD = [
+    ("Standard — single detector", None),
+    ("Version 3 — paired segmenter (separates touching roofs)", False),
+]
+
 
 
 def task_is_raster(meta, task_id):
@@ -579,6 +589,15 @@ class DelineatorPanel(QWidget):
         self.quality.addItems([q[0] for q in QUALITY])
         f.addRow("Quality", self.quality)
 
+        self.method = QComboBox()
+        self.method.addItems([m[0] for m in METHOD])
+        self.method.setToolTip(
+            "Standard is the default for drone imagery. Version 3 pairs the "
+            "detector with a segmenter that draws each roof's outline - "
+            "slower, and better where roofs touch. Satellite imagery always "
+            "uses the pairing.")
+        f.addRow("Method", self.method)
+
         self.regularize = QCheckBox("Square off to rectilinear outlines")
         self.regularize.setChecked(True)
         self.regularize.setToolTip(
@@ -805,7 +824,7 @@ class DelineatorPanel(QWidget):
         # and sending nothing lets the job size itself.
         # Only the building detector reads these; parking, open plots, the
         # change products and floor change ignore them on the server.
-        for w in (self.quality, self.regularize, self.core, self.gsd):
+        for w in (self.quality, self.method, self.regularize, self.core, self.gsd):
             show = self._is_building()
             w.setVisible(show)
             lbl = self._rows.labelForField(w)
@@ -1623,6 +1642,9 @@ class DelineatorPanel(QWidget):
                 "work_gsd_m": self.gsd.value(),
                 "regularize": self.regularize.isChecked(),
             }
+            hisup_only = METHOD[self.method.currentIndex()][1]
+            if hisup_only is not None:
+                params["hisup_only"] = hisup_only
 
         # The satellite pass, for the task that reads one. Refused rather
         # than defaulted: picking a date on the operator's behalf would hand

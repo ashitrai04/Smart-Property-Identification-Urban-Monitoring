@@ -3,7 +3,7 @@ name=Building Delineator
 qgisMinimumVersion=3.22
 description=Urbanly's urban models in QGIS: building footprints, roads, parking lots, open plots, land use, water and water quality, and change between dates for buildings, floors, roads, water and vegetation.
 about=Sends imagery or a drawn area to an Urbanly model server and returns one polygon per building - not a semantic mask. Built for dense terraced housing, where neighbours share walls and a mask merges a whole block into one shape. Footprints are returned already regularized to rectilinear outlines. The plugin itself contains no model: inference runs on the server you point it at, so QGIS needs no PyTorch and no GPU.
-version=0.11.4
+version=0.11.5
 author=Urbanly
 email=tarunsurya890@gmail.com
 tracker=https://github.com/ashitrai04/Smart-Property-Identification-Urban-Monitoring/issues
@@ -11,6 +11,9 @@ repository=https://github.com/ashitrai04/Smart-Property-Identification-Urban-Mon
 homepage=https://github.com/ashitrai04/Smart-Property-Identification-Urban-Monitoring
 category=Analysis
 changelog=
+  0.11.5 Method box for building delineation: Standard (the drone default)
+         or Version 3, which pairs the detector with a segmenter that draws
+         each roof - the drone method of 19-22 Dec, back as a choice.
   0.11.4 An area drawn over a raster with no location is caught whatever
          the project's CRS - in a project in metres it used to pass as a
          real place near the equator and be reported as "not over this
