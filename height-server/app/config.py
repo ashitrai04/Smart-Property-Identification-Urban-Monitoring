@@ -88,6 +88,13 @@ def _norm_epoch(raw):
         # measured surface, which is a presentation choice and not a fact
         # about the raster. Unset, a quantised surface reports as floors and
         # a continuous one in metres.
+        # Another epoch this surface was partly filled from. The 2026 nDSM
+        # carries the 2017 layer's synthesised storey values over roughly a
+        # third of Ongole (identical pixel for pixel, multiples of 3.4 m), so
+        # a "2026 height" there is the 2017 storey count. Pixels equal to that
+        # epoch's are set aside when measuring this one.
+        "exclude_where_equal_to": (str(raw["exclude_where_equal_to"]).strip()
+                                   if raw.get("exclude_where_equal_to") else None),
         "report_as": ((str(raw["report_as"]).strip().lower())
                       if raw.get("report_as") else
                       ("floors" if raw.get("quantised_step_m") else "metres")),

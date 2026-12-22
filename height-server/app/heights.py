@@ -195,6 +195,32 @@ def measure_one(geom_wgs, edge_buffer=None, want_ring=True, epoch=None):
     return best if best is not None else _blank(key)
 
 
+def _copied_from(ref_key, geom_wgs, bounds, crs, surface):
+    """Pixels of `surface` that hold exactly the `ref_key` epoch's value.
+
+    Both nDSMs sit on one grid, so the same bounds read the same pixels. A
+    measured surface steps by about 3 cm and the synthesised one only in
+    3.4 m storeys, so a built pixel equal to it to the centimetre is a copy,
+    not a coincidence. Ground (0 in both) is not counted. None when the other
+    epoch cannot be read here or is not on the same grid.
+    """
+    try:
+        ref_idx = index_for(ref_key)
+        tiles = ref_idx.covering(geom_wgs, "DSM")
+        if not tiles:
+            return None
+        rds = ref_idx.open(tiles[0]["path"])
+        if rds.crs != crs:
+            return None
+        ref, _ = _read_window(rds, bounds)
+        if ref is None or ref.shape != surface.shape:
+            return None
+        return np.isfinite(ref) & np.isfinite(surface) & (ref > 0.5) & (np.abs(surface - ref) < 0.01)
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("could not compare with %s: %s", ref_key, e)
+        return None
+
+
 def _measure_on(tile, geom_wgs, edge_buffer, want_ring, idx=None):
     """One attempt, against one clip of one epoch."""
     idx = idx or INDEX
@@ -236,6 +262,21 @@ def _measure_on(tile, geom_wgs, edge_buffer, want_ring, idx=None):
     # this shortcut rather than feeding it ground=0 through the DTM and ring
     # code also means a satellite epoch never reads a drone DTM by accident.
     if idx.kind == "ndsm":
+        ref_key = idx.epoch.get("exclude_where_equal_to")
+        if ref_key:
+            copied = _copied_from(ref_key, geom_wgs, b, ds.crs, dsm)
+            if copied is not None:
+                n_copied = int((roof & copied).sum())
+                blank["copied_pixels"] = n_copied
+                if n_copied:
+                    roof = roof & ~copied
+                    n = int(roof.sum())
+                    blank["n_pixels"] = n
+                    if n < max(4, config.MIN_PIXELS // 4):
+                        # Nothing of this epoch's own under the roof: what the
+                        # raster holds here is the other survey's value.
+                        blank["quality"] = "copied_from_%s" % ref_key
+                        return blank
         return _finish(blank, dsm, roof, n, ground=0.0, source="ndsm",
                        absolute=False)
 
