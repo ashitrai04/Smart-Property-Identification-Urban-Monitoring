@@ -38,6 +38,8 @@ const TWO_DATE = new Set(["waterchange", "buildingchange", "roadchange", "vegcha
 // picker, so the two lists read the same way.
 const MODEL_ORDER = ["hisup", "roadnet", "roadnet_v2", "parking", "openplot", "landcover", "water",
                      "waterquality", "waterchange", "buildingchange", "roadchange", "floorchange", "vegchange"];
+// Newest runs shown per category; older ones wait behind "+N older".
+const SHOW = 3;
 const rank = (task) => { const i = MODEL_ORDER.indexOf(task); return i < 0 ? MODEL_ORDER.length : i; };
 
 /** "2022 · Drone", "2017 → 2026 · Satellite", "2017 survey → 2026" - or "" when unknown. */
@@ -66,6 +68,7 @@ export default function RunsRail() {
     const [runs, setRuns] = useState([]);
     const [shown, setShown] = useState(null);
     const [openCats, setOpenCats] = useState({});
+    const [allIn, setAllIn] = useState({});            // categories showing their older runs too
 
     useEffect(() => {
         let live = true, timer;
@@ -130,7 +133,7 @@ export default function RunsRail() {
                 <RailGroup key={c} title={c} count={byCat[c].length} indent={false}
                            open={!!openCats[c] || byCat[c].some((r) => r.jobId === shown)}
                            onToggle={() => setOpenCats((p) => ({ ...p, [c]: !(p[c] || byCat[c].some((r) => r.jobId === shown)) }))}>
-                    {byCat[c].map((r) => {
+                    {byCat[c].filter((r, i) => i < SHOW || allIn[c] || r.jobId === shown).map((r) => {
                         const [, Icon = Layers, colour = "#94A3B8"] = CATEGORY[r.task] || [];
                         const n = r.kind !== "raster" && typeof r.count === "number" ? r.count.toLocaleString() : "";
                         const day = r.when ? new Date(r.when).toLocaleDateString("en-IN", { day: "numeric", month: "short" }) : "";
@@ -141,6 +144,13 @@ export default function RunsRail() {
                                 icon={<Icon size={12} style={{ color: colour }} />} />
                         );
                     })}
+                    {byCat[c].length > SHOW && (
+                        <button type="button" onClick={() => setAllIn((p) => ({ ...p, [c]: !p[c] }))}
+                                className="ml-8 rounded-[5px] px-2 py-1 text-[10.5px] hover:bg-[var(--surface-2)]"
+                                style={{ color: "var(--text-mute)" }}>
+                            {allIn[c] ? "Show only the newest" : `+${byCat[c].length - SHOW} older`}
+                        </button>
+                    )}
                 </RailGroup>
             ))}
         </div>
