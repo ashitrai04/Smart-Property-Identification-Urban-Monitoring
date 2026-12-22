@@ -2919,12 +2919,20 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     <option value="">
                         {isTwoEpoch ? "Earlier epoch — pick one" : "Imagery: auto — finest covering the area"}
                     </option>
-                    {imagery.map((im) => (
-                        <option key={im.id} value={im.id}>
-                            {im.name || im.id} — {im.kind || "?"}
-                            {im.gsd_m ? `, ${Number(im.gsd_m).toFixed(2)} m` : ""}
-                        </option>
-                    ))}
+                    {/* Images over the drawn area first; the rest stay listed
+                        so the operator can see what exists, but cannot be
+                        picked - a run on them fails "does not overlap". */}
+                    {[...imagery].sort((x, y) => (hasAoi ? (imageMeets(y, aoiFeatures) - imageMeets(x, aoiFeatures)) : 0))
+                        .map((im) => {
+                            const off = hasAoi && !imageMeets(im, aoiFeatures);
+                            return (
+                                <option key={im.id} value={im.id} disabled={off}>
+                                    {im.name || im.id} — {im.kind || "?"}
+                                    {im.gsd_m ? `, ${Number(im.gsd_m).toFixed(2)} m` : ""}
+                                    {off ? " — not over this area" : ""}
+                                </option>
+                            );
+                        })}
                 </select>
             )}
 
