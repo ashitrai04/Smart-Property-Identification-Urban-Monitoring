@@ -1229,6 +1229,17 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
     if hisup_only is None:
         hisup_only = hisup_variant == "drone"
     use_suite = not hisup_only
+    # Drone, single detector: chips blended into one probability map per
+    # window and traced once (buildings._detect_seamless), instead of each
+    # 512 px chip traced on its own and the halves of a roof on a seam
+    # de-duplicated. F1 0.733 -> 0.783 against 726 hand-drawn buildings, and
+    # outlines closer (IoU 0.811 -> 0.836). `tiling: "chips"` runs the old
+    # path, for comparison. "Best" (several scales asked for) means 75 %
+    # chip overlap here rather than a multi-scale vote, which measured
+    # worse than one 12.5 cm pass once the seams were gone.
+    seamless = (hisup_variant == "drone" and not use_suite
+                and str(params.get("tiling") or "seamless").lower() != "chips")
+    seam_stride = 128 if len(scales) > 1 else None
     suite_backend = params.get("suite_backend") or "sam3"
     if use_suite and suite_backend == "sam2":
         # A drone run must not fall back to plain HiSup in silence: the two
@@ -1301,8 +1312,12 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
         if aoi is not None and aoi.is_empty:
             raise ValueError("the drawn area is empty")
 
-        win = int(params.get("window") or 1024)
-        step = win - 2 * OVERLAP
+        # The seamless path gets a wider window and margin: a footprint is
+        # kept by the window holding its centre, and a 16 m margin cuts a
+        # roof longer than 32 m at the window's edge. 24 m on 192 m windows.
+        wov = 192 if seamless else OVERLAP
+        win = int(params.get("window") or (1536 if seamless else 1024))
+        step = win - 2 * wov
         cells = _aoi_cells(aoi, T, W, H, win, step)
         if not cells:
             raise ValueError("the drawn area does not overlap this imagery")
@@ -1319,15 +1334,16 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
         # Where each window's keep-band starts. Built from the FULL grid, not
         # from the AOI-filtered cells: the bands have to tile the raster the
         # same way whichever part of it was asked for.
-        xcore = _core_offsets(_grid(W, win, step), win, OVERLAP)
-        ycore = _core_offsets(_grid(H, win, step), win, OVERLAP)
+        xcore = _core_offsets(_grid(W, win, step), win, wov)
+        ycore = _core_offsets(_grid(H, win, step), win, wov)
         total = 0
         unrecorded = 0      # footprints with no surveyed record under them
         measured = 0        # footprints the DSM machine returned a height for
         n, done = len(cells), 0
         if progress_span is None:
             db.update_job(job["id"],
-                          stats={"windows": n, "gsd": gsd, "scales": scales})
+                          stats={"windows": n, "gsd": gsd, "scales": scales,
+                                 "tiling": "seamless" if seamless else "chips"})
 
         for (x, y, w, h) in cells:
             if _cancelled(job["id"]):
@@ -1574,6 +1590,14 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                         return []
                     return (B._vote(passes, 0.5, min_votes)[0]
                             if len(passes) > 1 else passes[0])
+                if seamless:
+                    px = B._detect_seamless(rgb, gsd, core, lo, core_m2,
+                                            variant=hisup_variant,
+                                            stride=seam_stride,
+                                            score_min=score_min)
+                    sh = B._to_shapely(px, 1.0)
+                    scored.extend(sh)
+                    return B._dedup(sh)
                 passes = []
                 for target in scales:
                     f = gsd / target
@@ -1613,10 +1637,10 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                     print(f"[hisup-job] regularization skipped: {e}", flush=True)
 
             wt = T * Affine.translation(x, y)
-            cx0 = 0 if x == 0 else xcore.get(x, OVERLAP)
-            cy0 = 0 if y == 0 else ycore.get(y, OVERLAP)
-            cx1 = w if x + w >= W else w - OVERLAP
-            cy1 = h if y + h >= H else h - OVERLAP
+            cx0 = 0 if x == 0 else xcore.get(x, wov)
+            cy0 = 0 if y == 0 else ycore.get(y, wov)
+            cx1 = w if x + w >= W else w - wov
+            cy1 = h if y + h >= H else h - wov
 
             geoms, raws = [], []
             for g, r in zip(polys, raw):

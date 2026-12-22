@@ -478,6 +478,159 @@ def _detect_one(img_rgb, gsd, core, lo, core_m2, variant=None,
     return polys
 
 
+# ── seamless: blend overlapping chips into one map, trace once ───────
+#
+# _detect_one decides each 512 px chip on its own and keeps whatever polygon
+# a chip traced, with 64 px of overlap - 8 m at 12.5 cm. A roof crossing a
+# chip seam is traced twice, once cut by each chip's edge, and _dedup keeps
+# one of the two halves. Here every chip's PROBABILITY is blended into one
+# map for the whole window, weighted so each pixel comes from chips that saw
+# it near their centre (50 % overlap), and the window is split into buildings
+# and traced once, so there is no seam left to cut a roof on.
+#
+# Measured on 8 fully-labelled 128 m squares of the Ongole drone ortho (726
+# hand-drawn buildings), one-to-one at IoU >= 0.5, after regularisation:
+#
+#                                      P      R      F1    outline IoU
+#   _detect_one, one 12.5 cm pass    0.757  0.709  0.733   0.811
+#   _detect_one, 4-scale vote        0.819  0.711  0.761   0.814  (before reg.)
+#   seamless, 12.5 cm, 50 % overlap  0.819  0.749  0.783   0.836
+#
+# and about 4x faster than the 4-scale vote. Averaging several resolutions'
+# maps measured WORSE than 12.5 cm alone (0.764 for all four), so this runs
+# at the window's own resolution only; 75 % overlap adds 0.004 F1 for twice
+# the chips and is what "Best" asks for. Of the buildings still missed, 60 %
+# are small houses merged with a neighbour; splitting them on mask dips was
+# tried (component-tree seeds, image edges) and lost more precision than it
+# gained recall - the dips do not sit on the party walls.
+SEAMLESS_STRIDE = int(os.environ.get("HISUP_SEAMLESS_STRIDE", "256"))
+SEAMLESS_BATCH = int(os.environ.get("HISUP_SEAMLESS_BATCH", "4"))
+
+
+def _starts(n, tile, stride):
+    if n <= tile:
+        return [0]
+    s = list(range(0, n - tile + 1, stride))
+    if s[-1] != n - tile:
+        s.append(n - tile)
+    return s
+
+
+@torch.no_grad()
+def prob_map(img_rgb, variant=None, stride=None, batch=None):
+    """The model's building probability and corner points over a whole image.
+
+    Chips overlap by `stride`; masks are blended with a weight flat over the
+    chip's centre half and falling off toward its edges, and corner points
+    are kept only from the part of the chip it owns, so nothing is counted
+    twice. Returns (H x W float32, N x 2 junctions as x, y).
+    """
+    variant = variant if variant in VARIANTS else DEFAULT_VARIANT
+    spec = VARIANTS[variant]
+    model = _load(variant)
+    mean, std = spec["mean"], spec["std"]
+    tile = TILE                     # the config's ORIGIN size; junctions scale by it
+    stride = int(stride or SEAMLESS_STRIDE)
+    batch = max(1, int(batch or SEAMLESS_BATCH))
+    H0, W0 = img_rgb.shape[:2]
+    H, W = max(H0, tile), max(W0, tile)
+    img = img_rgb
+    if (H, W) != (H0, W0):
+        img = cv2.copyMakeBorder(img_rgb, 0, H - H0, 0, W - W0, cv2.BORDER_REFLECT)
+    rs, cs = _starts(H, tile, stride), _starts(W, tile, stride)
+    q = max(0, (tile - stride) // 2)
+    i = np.arange(tile, dtype=np.float32)
+    ramp = np.clip(np.minimum(i + 1, tile - i) / float(q or tile // 8), 1e-3, 1.0)
+    wt = np.outer(ramp, ramp)
+    acc = np.zeros((H, W), np.float32)
+    wsum = np.zeros((H, W), np.float32)
+    juncs = []
+    chips = [(r, c) for r in rs for c in cs
+             if (img[r:r + tile, c:c + tile].max(axis=2) > 6).mean() >= 0.05]
+    # The model traces polygons inside its own forward pass, which nothing
+    # here reads; test_inria skips that. Restored, as the model is shared.
+    was = getattr(model, "test_inria", False)
+    model.test_inria = True
+    try:
+        for k in range(0, len(chips), batch):
+            group = chips[k:k + batch]
+            t = torch.from_numpy(np.ascontiguousarray(np.stack(
+                [img[r:r + tile, c:c + tile] for r, c in group]).transpose(0, 3, 1, 2))).float()
+            t = ((t - mean) / std).to(DEVICE)
+            out, _ = model(t, [{"height": tile, "width": tile, "filename": "x.png"}] * len(group))
+            for n, (r, c) in enumerate(group):
+                acc[r:r + tile, c:c + tile] += out["mask_pred"][n] * wt
+                wsum[r:r + tile, c:c + tile] += wt
+                j = out["juncs_pred"][n]
+                if len(j):
+                    lr = 0 if r == rs[0] else q
+                    hr = tile if r == rs[-1] else tile - q
+                    lc = 0 if c == cs[0] else q
+                    hc = tile if c == cs[-1] else tile - q
+                    keep = (j[:, 0] >= lc) & (j[:, 0] < hc) & (j[:, 1] >= lr) & (j[:, 1] < hr)
+                    juncs.append(j[keep] + [c, r])
+    finally:
+        model.test_inria = was
+    mask = (acc / np.maximum(wsum, 1e-6))[:H0, :W0]
+    J = np.concatenate(juncs, 0) if juncs else np.zeros((0, 2), np.float32)
+    if len(J):
+        J = J[(J[:, 0] < W0) & (J[:, 1] < H0)]
+    return mask, J
+
+
+class _Region:
+    """The one attribute of a regionprops entry that generate_polygon reads."""
+    __slots__ = ("coords",)
+
+    def __init__(self, coords):
+        self.coords = coords
+
+
+def trace_map(mask, juncs, gsd, core, lo, core_m2, score_min=None, pad=8):
+    """The same split and HiSup polygon tracer as _detect_one, once per map.
+
+    Each region is traced in a small crop of the map: generate_polygon
+    allocates a full-size mask per region, which over a whole window would
+    be quadratic in its size.
+    """
+    from hisup.utils.polygon import generate_polygon
+    from skimage.measure import regionprops
+
+    score_min = SCORE if score_min is None else float(score_min)
+    min_px = max(16, int(core_m2 / (gsd * gsd)))
+    lab = _split(mask, lo, core, min_px)
+    H, W = mask.shape
+    polys = []
+    for prop in regionprops(lab):
+        r0, c0, r1, c1 = prop.bbox
+        r0, c0 = max(0, r0 - pad), max(0, c0 - pad)
+        r1, c1 = min(H, r1 + pad), min(W, c1 + pad)
+        js = juncs
+        if len(juncs):
+            sel = ((juncs[:, 0] >= c0 - 6) & (juncs[:, 0] < c1 + 6)
+                   & (juncs[:, 1] >= r0 - 6) & (juncs[:, 1] < r1 + 6))
+            js = juncs[sel] - [c0, r0]
+        try:
+            poly, jsa, _, sc, _ = generate_polygon(
+                _Region(prop.coords - [r0, c0]), mask[r0:r1, c0:c1], js, 0, False)
+        except Exception:
+            continue
+        if jsa.shape[0] == 0 or float(sc) < score_min:
+            continue
+        p = np.asarray(poly, np.float64).reshape(-1, 2)
+        if len(p) < 3:
+            continue
+        polys.append((p + [c0, r0], float(sc)))
+    return polys
+
+
+def _detect_seamless(img_rgb, gsd, core, lo, core_m2, variant=None,
+                     stride=None, score_min=None):
+    """Pixel-space polygons for a whole image, like _detect_one, with no seams."""
+    mask, juncs = prob_map(img_rgb, variant=variant, stride=stride)
+    return trace_map(mask, juncs, gsd, core, lo, core_m2, score_min=score_min)
+
+
 def _to_shapely(polys, scale):
     """Pixel polygons at one working resolution -> shapes in a common frame."""
     from shapely.geometry import Polygon
@@ -1193,7 +1346,7 @@ async def area_start(payload: dict = Body(...)):
               "clip_aoi",
               # Building delineation internals, for sweeps: the
               # smallest confident core and the model chip.
-              "core_m2", "tile_px", "overlap_px", "hisup_only", "align",
+              "core_m2", "tile_px", "overlap_px", "hisup_only", "align", "tiling",
               # Which segmenter pairs with HiSup, and SAM 2.1's own
               # generator settings. Comparison knobs, for the same
               # reason as the two below: without them here a sweep
