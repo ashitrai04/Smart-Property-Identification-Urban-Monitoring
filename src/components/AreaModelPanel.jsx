@@ -718,6 +718,10 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const [heights, setHeights] = useState(null);     // running roll-up, or null
     const [heightNote, setHeightNote] = useState(""); // why there are no heights
     const [byFloors, setByFloors] = useState(false);  // colour by storeys, not identity
+    // A run reopened from Recent runs or the rail is drawn in its own colours;
+    // storey colouring waits for the tick box. A live run still switches to it
+    // once its heights arrive.
+    const replayedRef = useRef(false);
     const [labels, setLabels] = useState(true);       // height written on each roof
     const [quality, setQuality] = useState("fast");
     const [roadReg, setRoadReg] = useState("neat");
@@ -1378,7 +1382,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         const s = summarise(featsRef.current.map((f) =>
             f.properties.quality || f.properties.height_m != null ? f.properties : null));
         setHeights(s.measured || Object.keys(s.quality).length ? s : null);
-        if (s.measured) setByFloors(true);
+        if (s.measured && !replayedRef.current) setByFloors(true);
     }, []);
 
     const measureBatch = useCallback(async (feats) => {
@@ -1499,7 +1503,13 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                         // the ground - so without it each polygon took the next
                         // colour off the ring and the map disagreed with its
                         // own legend.
-                        colour: roadChangeColour(layer) || colours?.[layer]
+                        // Detected buildings each get their own colour, as a
+                        // live run draws them: adjoining houses that share a
+                        // wall only read as separate buildings when they are
+                        // drawn differently. One pink for all of them merged a
+                        // terrace into a single shape on screen.
+                        colour: layer === "buildings" ? nextColour()
+                            : roadChangeColour(layer) || colours?.[layer]
                             || LAYER_COLOURS[layer] || nextColour(),
                         stage: "reg", t: 0, id: i,
                         // A saved result that already carries storey counts
@@ -1606,6 +1616,8 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
      */
     const restoreHeights = useCallback(async (run, token) => {
         const feats = featsRef.current;
+        replayedRef.current = true;
+        setLabels(false);                // no storey written on each roof until asked for
         if (!feats.length) return;
         setHeights(null); setByFloors(false); setHeightNote("");
         if (feats.some((f) => Number.isFinite(f.properties?.height_m))) {
@@ -2351,6 +2363,8 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         runRef.current += 1;
         taskRef.current = task;          // this run's model, whatever the select does next
         setShownTask(task);
+        replayedRef.current = false;     // a live run colours by storeys once heights arrive
+        setLabels(true);
 
         setErr(""); setDone(false); setJob(null); setCount(0); setHandoff(null);
         setHeights(null); setByFloors(false); setHeightNote("");
