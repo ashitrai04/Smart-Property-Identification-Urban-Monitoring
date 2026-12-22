@@ -160,8 +160,19 @@ def classify(floors_2017, height_m, quality, mean_height_m=None):
     f17 = int(floors_2017 or 0)
     if f17 <= 0:
         return "unassessed", "none", "no floor count in the 2017 survey"
-    if height_m is None or quality in (None, "error"):
-        return "unassessed", "none", "no 2022 height could be measured here"
+    # Copied first: the later surface holds the earlier survey's own storey
+    # value here (the 2026 nDSM was partly filled from the 2017 layer, which
+    # was drawn from these very footprints), so there is nothing to compare.
+    if str(quality or "").startswith("copied_from"):
+        return "unassessed", "none", (
+            "the later elevation surface here is a copy of the 2017 storey "
+            "layer, not a new measurement - nothing to compare against")
+    # A missing height reaches here as NaN from a pandas column, not None, and
+    # NaN fails every comparison below - which filed a building with no height
+    # at all as "consistent". Both mean the same thing.
+    if height_m is None or quality in (None, "error") or (
+            isinstance(height_m, float) and height_m != height_m):
+        return "unassessed", "none", "no later height could be measured here"
     if quality == "below_min_height":
         return "possible-removal", "low", (
             "nothing above ground height in 2022 where the survey recorded a "
