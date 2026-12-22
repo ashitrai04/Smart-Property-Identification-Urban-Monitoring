@@ -14,6 +14,24 @@ import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
  * "Drive it" flies a camera along the road centreline like a survey vehicle.
  */
 const SRC = "ask-roads";
+const AREA = "ask-area";             // features matching an area question
+
+// Questions the survey can answer, offered as one-tap examples. The server
+// sends its own list (/ask/suggestions); this one is used until it arrives.
+const SUGGEST = [
+    "How many new residential buildings are there?",
+    "Which ward has the most new buildings?",
+    "How many buildings are not in the 2017 survey?",
+    "How many mixed use buildings are there?",
+    "How many buildings have floors added in ward 36?",
+    "Total length of new roads",
+    "How much water was encroached?",
+    "How much green cover was built over?",
+    "How many open plots larger than 1000 m2?",
+    "How many buildings in 2017 and 2026?",
+    "Tallest 10 buildings",
+    "Which road is worst?",
+];
 const PIN = "ask-pins";
 const CAR = "ask-car";
 const IMG = "ask-img";
@@ -48,10 +66,39 @@ export default function AskPanel({ getMap }) {
     const clearMap = useCallback(() => {
         const map = getMap?.();
         if (!map) return;
-        for (const id of [`${SRC}-line`, `${SRC}-glow`, `${PIN}-dot`, `${PIN}-label`, CAR])
+        for (const id of [`${SRC}-line`, `${SRC}-glow`, `${PIN}-dot`, `${PIN}-label`, CAR, `${AREA}-fill`, `${AREA}-line`])
             if (hasLayer(map, id)) map.removeLayer(id);
-        for (const id of [SRC, PIN, CAR]) if (hasSource(map, id)) map.removeSource(id);
+        for (const id of [SRC, PIN, CAR, AREA]) if (hasSource(map, id)) map.removeSource(id);
     }, [getMap]);
+
+    /* An area answer: only the matching features, on the map, and the map fitted to them. */
+    const showArea = useCallback((fc) => {
+        const map = getMap?.();
+        if (!map || !fc?.features?.length) return;
+        clearMap();
+        map.addSource(AREA, { type: "geojson", data: fc });
+        map.addLayer({ id: `${AREA}-fill`, type: "fill", source: AREA,
+            filter: ["==", ["geometry-type"], "Polygon"],
+            paint: { "fill-color": "#22D3EE", "fill-opacity": 0.35 } });
+        map.addLayer({ id: `${AREA}-line`, type: "line", source: AREA,
+            paint: { "line-color": "#22D3EE", "line-width": ["interpolate", ["linear"], ["zoom"], 12, 1, 17, 2.4] } });
+        let minX = 180, minY = 90, maxX = -180, maxY = -90;
+        const walk = (c) => { if (typeof c[0] === "number") { minX = Math.min(minX, c[0]); maxX = Math.max(maxX, c[0]);
+                                                               minY = Math.min(minY, c[1]); maxY = Math.max(maxY, c[1]); }
+                              else c.forEach(walk); };
+        for (const f of fc.features) { try { walk(f.geometry.coordinates); } catch { /* skip */ } }
+        if (maxX > minX || maxY > minY)
+            map.fitBounds([[minX, minY], [maxX, maxY]],
+                { padding: { top: 90, left: 60, right: 480, bottom: 140 }, duration: 1600, maxZoom: 18 });
+    }, [getMap, clearMap]);
+
+    const [suggest, setSuggest] = useState(SUGGEST);
+    useEffect(() => {
+        if (!open || !gpu.base) return;
+        fetch(`${gpuBase()}/ask/suggestions`).then((r) => (r.ok ? r.json() : null))
+            .then((d) => { if (d?.suggestions?.length) setSuggest([...d.suggestions, "Which road is worst?"]); })
+            .catch(() => {});
+    }, [open, gpu.base]);
 
     /* Draw the answer: the road itself, a numbered pin per road, and fit to it. */
     /* Buildings, water bodies and road segments returned for non-damage
@@ -279,8 +326,11 @@ export default function AskPanel({ getMap }) {
                     : "the survey returned nothing for that question. Try naming a road, a block or a model.");
             }
             setTurns((t) => [...t, { role: "ai", text: d.answer,
-                                     roads: d.roads || [], plan: d.plan }]);
+                                     roads: d.roads || [], plan: d.plan, table: d.table || [],
+                                     source: d.source, run: d.run, suggestions: d.suggestions || [],
+                                     shown: d.geojson?.features?.length || 0, count: d.count }]);
             if (d.roads?.length) show(d.roads);
+            else if (d.geojson?.features?.length) showArea(d.geojson);
             else if (d.features?.length) showFeatures(d.features);
         } catch (e) {
             setTurns((t) => [...t, { role: "ai", text: `Could not answer: ${e.message}`, roads: [] }]);
@@ -406,6 +456,37 @@ export default function AskPanel({ getMap }) {
                                         border: "1px solid var(--line)", color: "var(--text)" }}>
                                     {t.text}
                                 </div>
+                                {t.role === "ai" && t.source && (
+                                    <div className="mt-1 text-[10.5px]" style={{ color: "var(--text-mute)" }}>
+                                        From {t.source}
+                                        {t.shown > 0 && t.count > t.shown ? ` · the ${t.shown.toLocaleString()} largest of ${t.count.toLocaleString()} on the map` : t.shown > 0 ? " · shown on the map" : ""}
+                                    </div>
+                                )}
+                                {t.role === "ai" && t.table?.length > 0 && (
+                                    <div className="mt-1.5 overflow-hidden rounded-[6px]" style={{ border: "1px solid var(--line)" }}>
+                                        {t.table.slice(0, 12).map(([k, v], j) => (
+                                            <div key={j} className="flex items-center justify-between gap-2 px-2 py-0.5 text-[11px]"
+                                                 style={{ background: j % 2 ? "var(--surface)" : "var(--surface-2)" }}>
+                                                <span className="min-w-0 truncate">{k}</span><span className="mono shrink-0">{v}</span>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                                {t.role === "ai" && t.run && (
+                                    <button onClick={() => { clearMap(); window.dispatchEvent(new CustomEvent("urbanly:show-run", { detail: t.run })); }}
+                                        className="mt-1 text-[10.5px] underline" style={{ color: "var(--accent)" }}>
+                                        Open the full layer
+                                    </button>
+                                )}
+                                {t.role === "ai" && t.suggestions?.length > 0 && (
+                                    <div className="mt-1.5 flex flex-wrap gap-1">
+                                        {t.suggestions.map((sg) => (
+                                            <button key={sg} onClick={() => send(sg)} disabled={busy}
+                                                className="rounded-full px-2 py-0.5 text-[10.5px]"
+                                                style={{ border: "1px solid var(--line)", background: "var(--surface-2)", color: "var(--text-dim)" }}>{sg}</button>
+                                        ))}
+                                    </div>
+                                )}
                                 {!!t.roads?.length && (
                                     <div className="mt-1.5 space-y-1">
                                         {t.roads.slice(0, 6).map((r, k) => (
@@ -431,6 +512,22 @@ export default function AskPanel({ getMap }) {
                                 )}
                             </div>
                         ))}
+                        {turns.length === 0 && (
+                            <div className="space-y-1.5">
+                                <div className="text-[11px]" style={{ color: "var(--text-dim)" }}>
+                                    Ask about the Ongole survey area: buildings and their land use, floors and survey
+                                    match; building, floor, road, water and green cover change; water quality; land use;
+                                    open plots; parking. Every figure is counted from the model runs. Try:
+                                </div>
+                                <div className="flex flex-wrap gap-1">
+                                    {suggest.map((sg) => (
+                                        <button key={sg} onClick={() => send(sg)} disabled={busy}
+                                            className="rounded-full px-2 py-0.5 text-[10.5px]"
+                                            style={{ border: "1px solid var(--line)", background: "var(--surface-2)", color: "var(--text-dim)" }}>{sg}</button>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
                         {busy && <div className="text-[11px] opacity-60">Thinking…</div>}
                         <div ref={endRef} />
                     </div>

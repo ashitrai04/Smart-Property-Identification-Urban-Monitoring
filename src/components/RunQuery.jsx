@@ -20,7 +20,118 @@ import { gpuBase } from "../lib/modelApi";
 // Properties the panel adds for drawing, not attributes of the result.
 const INTERNAL = new Set(["colour", "stage", "t", "id", "floorBin", "hlabel", "_reg", "qmiss", "geometry"]);
 const OPS_NUM = [["=", "="], ["!=", "≠"], [">", ">"], [">=", "≥"], ["<", "<"], ["<=", "≤"], ["empty", "is empty"], ["notempty", "has a value"]];
-const OPS_TXT = [["=", "is"], ["!=", "is not"], ["contains", "contains"], ["empty", "is empty"], ["notempty", "has a value"]];
+const OPS_TXT = [["=", "is"], ["!=", "is not"], ["in", "is one of"], ["contains", "contains"], ["empty", "is empty"], ["notempty", "has a value"]];
+
+/*
+ * What each attribute is called on screen. The issued and internal names stay
+ * visible in brackets - they are what the GeoPackage and the shapefile carry -
+ * but a department looking for "residential" should not have to know it is
+ * filed under lu_class.
+ */
+export const FIELD_LABELS = {
+    lu_class: "Land use", LUSE_DET: "Land use (survey detail)", LU_CODE: "Land use code",
+    lu_source: "Land use from", record_match: "2017 survey match", matched_bld_id: "Matched survey building",
+    change: "Change", layer: "Layer", verdict: "Floor finding", height_verdict: "Height verdict",
+    WARD_NO: "Ward", WARD_ID: "Ward ID", LOCALITY: "Locality", ROAD_NAME: "Road", RD_NAME: "Road",
+    BLD_ID: "Building ID", PCL_ID: "Parcel ID", BUILD_NAME: "Building name", OLD_H_NO: "House number",
+    TFLOR: "Floors (survey, else estimate)", storeys: "Storeys (measured)", floors_2017: "Floors in 2017 survey",
+    floors_b_est: "Floors now (estimate)", floor_delta: "Floors added", floor_delta_est: "Floors added (estimate)",
+    height_m: "Height (m)", mean_height_m: "Mean height (m)", height_delta_m: "Height change (m)",
+    measurement_quality: "Height quality", area_m2: "Area (m²)", area_m2_recorded: "Area in survey (m²)",
+    area_delta_m2: "Area vs survey (m²)", angle_note: "Outline correction", angle_fix_deg: "Turned (°)",
+    length_m: "Length (m)", width_m: "Width (m)", width_recorded_m: "Recorded width (m)",
+    width_finding: "Width finding", segment_match: "Road record match",
+};
+export const fieldLabel = (k) => (FIELD_LABELS[k] ? `${FIELD_LABELS[k]} (${k})` : k);
+
+// Mixed use ("Mix (Resd + Ind)" in the survey) is partly residential, so it is
+// its own filter and is in neither "Residential" nor "Non-residential".
+const NON_RES = ["commercial", "industrial", "government", "educational", "health", "religious",
+                 "recreational", "banking", "transport", "utility", "public", "institutional", "other"];
+
+/*
+ * One-tap filters for the questions a department asks of a building result.
+ * Each is offered only when the result carries its fields, with how many
+ * features it matches; one that matches nothing is not shown.
+ */
+const CLASS_LABELS = {
+    encroached: "Water encroached", receded: "Water receded", gained: "Gained", retained: "Unchanged",
+    built_over: "Green built over", bare: "Green now bare", lost_unclear: "Lost, cause unclear",
+    new_roads: "New roads", extended_roads: "Extended roads", widened_roads: "Widened roads",
+    demolished_roads: "Roads gone", roads: "Road surface", open_plots: "Open plots", parking: "Parking lots",
+};
+
+const PRESETS = [
+    // land use - building delineation and building change alike
+    { group: "Land use", label: "Residential", conds: [{ field: "lu_class", op: "=", value: "residential" }] },
+    { group: "Land use", label: "Non-residential", conds: [{ field: "lu_class", op: "in", value: NON_RES.join(",") }] },
+    { group: "Land use", label: "Mixed use (residential + other)", conds: [{ field: "lu_class", op: "=", value: "mixed" }] },
+    { group: "Land use", label: "Residential or mixed", conds: [{ field: "lu_class", op: "in", value: "residential,mixed" }] },
+    { group: "Land use", label: "Commercial", conds: [{ field: "lu_class", op: "=", value: "commercial" }] },
+    { group: "Land use", label: "Industrial", conds: [{ field: "lu_class", op: "=", value: "industrial" }] },
+    { group: "Land use", label: "Public & institutional", conds: [{ field: "lu_class", op: "in", value: "government,educational,health,religious" }] },
+    { group: "Land use", label: "Use not recorded (inferred)", conds: [{ field: "lu_source", op: "!=", value: "recorded in the 2017 survey" }] },
+    // building change
+    { group: "Change", label: "Newly constructed", conds: [{ field: "change", op: "=", value: "new" }] },
+    { group: "Change", label: "New residential", conds: [{ field: "change", op: "=", value: "new" }, { field: "lu_class", op: "=", value: "residential" }] },
+    { group: "Change", label: "New non-residential", conds: [{ field: "change", op: "=", value: "new" }, { field: "lu_class", op: "in", value: NON_RES.join(",") }] },
+    { group: "Change", label: "New mixed use", conds: [{ field: "change", op: "=", value: "new" }, { field: "lu_class", op: "=", value: "mixed" }] },
+    { group: "Change", label: "New and not in the survey", conds: [{ field: "change", op: "=", value: "new" }, { field: "record_match", op: "=", value: "no surveyed building at this footprint" }] },
+    { group: "Change", label: "Demolished", conds: [{ field: "change", op: "=", value: "demolished" }] },
+    { group: "Change", label: "Extended", conds: [{ field: "change", op: "=", value: "expanded" }] },
+    { group: "Change", label: "Rebuilt on the plot", conds: [{ field: "change", op: "=", value: "redeveloped" }] },
+    { group: "Change", label: "Reduced", conds: [{ field: "change", op: "=", value: "reduced" }] },
+    { group: "Change", label: "Unchanged", conds: [{ field: "change", op: "=", value: "persistent" }] },
+    { group: "Change", label: "Not assessed", conds: [{ field: "change", op: "=", value: "not_assessed" }] },
+    { group: "Change", label: "Floors added (estimate)", conds: [{ field: "floor_delta_est", op: ">", value: "0" }] },
+    // floor change
+    { group: "Floors", label: "Floors added", conds: [{ field: "verdict", op: "=", value: "vertical-growth" }] },
+    { group: "Floors", label: "Possibly removed", conds: [{ field: "verdict", op: "=", value: "possible-removal" }] },
+    { group: "Floors", label: "Consistent with 2017", conds: [{ field: "verdict", op: "=", value: "consistent" }] },
+    { group: "Floors", label: "Not assessed", conds: [{ field: "verdict", op: "=", value: "unassessed" }] },
+    // the survey record
+    { group: "Survey record", label: "Not in the 2017 survey", conds: [{ field: "record_match", op: "=", value: "no surveyed building at this footprint" }] },
+    { group: "Survey record", label: "Matched to the survey", conds: [{ field: "record_match", op: "=", value: "matched to the 2017 survey record" }] },
+    { group: "Survey record", label: "Uncertain match", conds: [{ field: "record_match", op: "contains", value: "not closely enough" }] },
+    { group: "Survey record", label: "Bigger than recorded (+25 m²)", conds: [{ field: "area_delta_m2", op: ">", value: "25" }] },
+    // roads
+    { group: "Roads", label: "Wider than recorded", conds: [{ field: "width_finding", op: "contains", value: "wider" }] },
+    { group: "Roads", label: "Surfaced past the right of way", conds: [{ field: "width_finding", op: "=", value: "surfaced wider than the recorded right of way" }] },
+    { group: "Roads", label: "Narrower than recorded (2 m+)", conds: [{ field: "width_delta_m", op: "<", value: "-2" }] },
+    { group: "Roads", label: "No road on record", conds: [{ field: "segment_match", op: "=", value: "no recorded road at this corridor" }] },
+    { group: "Roads", label: "Municipal streets", conds: [{ field: "rd_type_name", op: "=", value: "municipal street" }] },
+    { group: "Roads", label: "National highway", conds: [{ field: "rd_type_name", op: "=", value: "national highway" }] },
+    { group: "Roads", label: "R&B roads", conds: [{ field: "rd_type_name", op: "contains", value: "R&B" }] },
+    { group: "Roads", label: "Concrete", conds: [{ field: "CON_MAT", op: "=", value: "Concrete" }] },
+    { group: "Roads", label: "Asphalt", conds: [{ field: "CON_MAT", op: "=", value: "Asphalt" }] },
+    { group: "Roads", label: "WBM (unsurfaced)", conds: [{ field: "CON_MAT", op: "=", value: "WBM" }] },
+    // water, plots, parking: by size
+    { group: "Size", label: "Water over 1 ha", conds: [{ field: "class", op: "=", value: "water" }, { field: "area_ha", op: ">", value: "1" }] },
+    { group: "Size", label: "Small ponds (under 0.1 ha)", conds: [{ field: "class", op: "=", value: "water" }, { field: "area_ha", op: "<", value: "0.1" }] },
+    { group: "Size", label: "Plots over 1,000 m²", conds: [{ field: "layer", op: "=", value: "open_plots" }, { field: "area_m2", op: ">", value: "1000" }] },
+    { group: "Size", label: "Plots under 200 m²", conds: [{ field: "layer", op: "=", value: "open_plots" }, { field: "area_m2", op: "<", value: "200" }] },
+    { group: "Size", label: "Parking over 500 m²", conds: [{ field: "layer", op: "=", value: "parking" }, { field: "area_m2", op: ">", value: "500" }] },
+    // floors - the issued count (surveyed where matched, else estimated)
+    { group: "Floors", label: "Ground only (G)", conds: [{ field: "TFLOR", op: "=", value: "1" }] },
+    { group: "Floors", label: "G+1", conds: [{ field: "TFLOR", op: "=", value: "2" }] },
+    { group: "Floors", label: "G+2", conds: [{ field: "TFLOR", op: "=", value: "3" }] },
+    { group: "Floors", label: "G+3 and above", conds: [{ field: "TFLOR", op: ">=", value: "4" }] },
+    // footprint size - buildings
+    { group: "Footprint", label: "Under 50 m²", conds: [{ field: "lu_class", op: "notempty" }, { field: "area_m2", op: "<", value: "50" }] },
+    { group: "Footprint", label: "50 – 100 m²", conds: [{ field: "lu_class", op: "notempty" }, { field: "area_m2", op: ">=", value: "50" }, { field: "area_m2", op: "<", value: "100" }] },
+    { group: "Footprint", label: "100 – 200 m²", conds: [{ field: "lu_class", op: "notempty" }, { field: "area_m2", op: ">=", value: "100" }, { field: "area_m2", op: "<", value: "200" }] },
+    { group: "Footprint", label: "200 – 500 m²", conds: [{ field: "lu_class", op: "notempty" }, { field: "area_m2", op: ">=", value: "200" }, { field: "area_m2", op: "<", value: "500" }] },
+    { group: "Footprint", label: "Over 500 m²", conds: [{ field: "lu_class", op: "notempty" }, { field: "area_m2", op: ">=", value: "500" }] },
+    // height change between the two dates (building change)
+    { group: "Change", label: "Grew taller (3 m+)", conds: [{ field: "height_delta_m", op: ">=", value: "3" }] },
+    { group: "Change", label: "Surveyed building changed", conds: [{ field: "change", op: "in", value: "expanded,reduced,redeveloped,demolished" }, { field: "record_match", op: "=", value: "matched to the 2017 survey record" }] },
+    // floor change: by the surveyed floor count
+    { group: "Floors", label: "Grown from G", conds: [{ field: "verdict", op: "=", value: "vertical-growth" }, { field: "floors_2017", op: "=", value: "1" }] },
+    { group: "Floors", label: "Grown from G+1", conds: [{ field: "verdict", op: "=", value: "vertical-growth" }, { field: "floors_2017", op: "=", value: "2" }] },
+    // size and height
+    { group: "Size & height", label: "Height measured", conds: [{ field: "measurement_quality", op: "=", value: "good" }] },
+    { group: "Size & height", label: "Outline corrected", conds: [{ field: "angle_note", op: "contains", value: "turned" }] },
+];
 
 const isBlank = (v) => v === null || v === undefined || v === "" || (typeof v === "number" && Number.isNaN(v));
 const asNum = (v) => (typeof v === "number" ? v : (typeof v === "string" && v.trim() !== "" ? Number(v) : NaN));
@@ -82,6 +193,7 @@ function test(p, c, numeric) {
     }
     const a = String(v).toLowerCase(), b = String(c.value ?? "").toLowerCase();
     if (c.op === "contains") return a.includes(b);
+    if (c.op === "in") return b.split(",").map((x) => x.trim()).filter(Boolean).includes(a);
     if (c.op === "!=") return a !== b;
     return a === b;
 }
@@ -121,6 +233,9 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
     const [asking, setAsking] = useState(false);
     const [said, setSaid] = useState("");
     const [sumField, setSumField] = useState("");
+    const [preset, setPreset] = useState("");            // label of the quick filter in use
+    const [ward, setWard] = useState("");
+    const fitNext = useRef(false);                       // zoom to the matches once they are known
     const baseFilters = useRef({});
 
     const schema = useMemo(() => (open ? schemaOf(features || []) : []), [open, features, version]);   // eslint-disable-line react-hooks/exhaustive-deps
@@ -130,8 +245,60 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
     // A new result: start clean.
     useEffect(() => {
         setConds([]); setText(""); setSort({ field: "", order: "desc" }); setLimit(0); setSaid("");
+        setPreset(""); setWard(""); setPlace("");
         baseFilters.current = {};
     }, [version]);
+
+    // Quick filters this result can answer, each with its count.
+    const presets = useMemo(() => {
+        if (!open) return [];
+        const fs = features || [];
+        // One filter per class the result was drawn in - water change's
+        // encroached / receded / gained, green cover's built over, road
+        // change's new / widened ... - whatever this run actually holds.
+        const layerVals = (byName.layer?.values || []).filter((v) => !v.endsWith("_centrelines"));
+        const byClass = layerVals.length > 1 && layerVals.length <= 12 && !byName.change && !byName.verdict
+            ? layerVals.map((v) => ({ group: "By class", label: CLASS_LABELS[v] || v.replace(/_/g, " "),
+                                      conds: [{ field: "layer", op: "contains", value: v.replace(/_centrelines$/, "") }] }))
+            : [];
+        return [...PRESETS, ...byClass].filter((pr) => pr.conds.every((c) => byName[c.field]))
+            .map((pr) => ({ ...pr, n: fs.reduce((k, f) => k + (pr.conds.every((c) => test(f.properties || {}, c, byName[c.field]?.numeric)) ? 1 : 0), 0) }))
+            .filter((pr) => pr.n > 0);
+    }, [open, features, byName, version]);   // eslint-disable-line react-hooks/exhaustive-deps
+    const wardField = byName.WARD_NO ? "WARD_NO" : byName.WRD_ID ? "WRD_ID" : null;
+    const [place, setPlace] = useState("");
+    const localities = useMemo(() => (byName.LOCALITY ? [...new Set((features || []).map((f) => f.properties?.LOCALITY)
+        .filter((v) => !isBlank(v)).map(String))].sort() : []), [byName, features, version]);   // eslint-disable-line react-hooks/exhaustive-deps
+    const applyPlace = (v) => {
+        setPlace(v);
+        setConds((cs) => [...cs.filter((c) => c.field !== "LOCALITY"), ...(v ? [{ field: "LOCALITY", op: "=", value: v }] : [])]);
+        setMatch("all"); setMode("hide");
+        fitNext.current = !!v;
+    };
+    const wards = useMemo(() => (wardField ? [...new Set((features || []).map((f) => f.properties?.[wardField])
+        .filter((v) => !isBlank(v)).map((v) => String(Number.isFinite(asNum(v)) ? asNum(v) : v)))]
+        .sort((a, b) => (asNum(a) - asNum(b)) || a.localeCompare(b)) : []), [wardField, features, version]);   // eslint-disable-line react-hooks/exhaustive-deps
+
+    // A quick filter and a ward are just conditions - shown in the list below,
+    // editable like any other.
+    const applyQuick = (label, w = ward) => {
+        const pr = presets.find((x) => x.label === label);
+        const cs = pr && label !== preset ? pr.conds.map((c) => ({ ...c })) : [];
+        if (w && wardField) cs.push({ field: wardField, op: "=", value: w });
+        if (place) cs.push({ field: "LOCALITY", op: "=", value: place });
+        setPreset(pr && label !== preset ? label : "");
+        setMatch("all");
+        setMode("hide");
+        fitNext.current = cs.length > 0;
+        setConds(cs);
+    };
+    const applyWard = (w) => {
+        setWard(w);
+        setConds((cs) => [...cs.filter((c) => c.field !== wardField), ...(w ? [{ field: wardField, op: "=", value: w }] : [])]);
+        setMatch("all");
+        setMode("hide");
+        fitNext.current = !!w;
+    };
 
     useEffect(() => {
         if (!sumField && numericFields.length) {
@@ -176,6 +343,23 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
         }
         return hits;
     }, [open, active, features, ready, match, text, sort, limit, byName]);
+
+    // A quick filter or a ward shows only its matches - the rest are hidden -
+    // and the map closes in on them.
+    useEffect(() => {
+        if (!fitNext.current || !map || !result) return;
+        fitNext.current = false;
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const f of result.hits || result) {
+            const b = bboxOf(f.geometry || {});
+            if (!b) continue;
+            x0 = Math.min(x0, b[0][0]); y0 = Math.min(y0, b[0][1]); x1 = Math.max(x1, b[1][0]); y1 = Math.max(y1, b[1][1]);
+        }
+        if (Number.isFinite(x0)) {
+            try { map.fitBounds([[x0, y0], [x1, y1]], { padding: 60, maxZoom: 18, duration: 900 }); } catch { /* raced a style change */ }
+        }
+    }, [result, map]);
+
 
     // Show only the matches on the map (or dim the rest).
     const appliedRef = useRef(false);
@@ -333,6 +517,48 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
                             className={box} style={{ paddingLeft: 22 }} />
                     </div>
 
+                    {/* quick filters */}
+                    {(presets.length > 0 || wards.length > 0 || localities.length > 0) && (
+                        <div className="space-y-1.5">
+                            {[...new Set(presets.map((x) => x.group))].map((g) => (
+                                <div key={g}>
+                                    <div className="text-[9.5px] uppercase tracking-[0.08em] text-[var(--text-muted)] mb-0.5">{g}</div>
+                                    <div className="flex flex-wrap gap-1">
+                                        {presets.filter((x) => x.group === g).map((x) => (
+                                            <button key={x.label} onClick={() => applyQuick(x.label)}
+                                                className="rounded-full border px-2 py-0.5 text-[10.5px]"
+                                                style={{ borderColor: preset === x.label ? "var(--accent)" : "var(--border-default)",
+                                                         background: preset === x.label ? "var(--accent)" : "var(--surface-2)",
+                                                         color: preset === x.label ? "#04201C" : "var(--text-secondary)" }}>
+                                                {x.label} <span className="opacity-70">{x.n.toLocaleString()}</span>
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            ))}
+                            <div className="flex flex-wrap items-center gap-2">
+                                {wards.length > 0 && (
+                                    <label className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+                                        Ward
+                                        <select value={ward} onChange={(e) => applyWard(e.target.value)} className={box} style={{ width: "auto" }}>
+                                            <option value="">all</option>
+                                            {wards.map((w) => <option key={w} value={w}>{w}</option>)}
+                                        </select>
+                                    </label>
+                                )}
+                                {localities.length > 0 && (
+                                    <label className="flex min-w-0 flex-1 items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+                                        Locality
+                                        <select value={place} onChange={(e) => applyPlace(e.target.value)} className={box}>
+                                            <option value="">all</option>
+                                            {localities.map((l) => <option key={l} value={l}>{l}</option>)}
+                                        </select>
+                                    </label>
+                                )}
+                            </div>
+                        </div>
+                    )}
+
                     {/* conditions */}
                     {conds.map((c, i) => {
                         const f = byName[c.field];
@@ -341,12 +567,14 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
                         return (
                             <div key={i} className="grid grid-cols-[1fr_74px_1fr_18px] gap-1 items-center">
                                 <select value={c.field} onChange={(e) => set({ field: e.target.value, op: byName[e.target.value]?.numeric ? ">" : "=", value: "" })} className={box}>
-                                    {schema.map((s) => <option key={s.name} value={s.name}>{s.name}</option>)}
+                                    {[...schema].sort((a, b) => (FIELD_LABELS[a.name] ? 0 : 1) - (FIELD_LABELS[b.name] ? 0 : 1)
+                                        || fieldLabel(a.name).localeCompare(fieldLabel(b.name)))
+                                        .map((s) => <option key={s.name} value={s.name}>{fieldLabel(s.name)}</option>)}
                                 </select>
                                 <select value={c.op} onChange={(e) => set({ op: e.target.value })} className={box}>
                                     {ops.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                                 </select>
-                                {["empty", "notempty"].includes(c.op) ? <span /> : f && !f.numeric && f.distinct <= 60 && c.op !== "contains" ? (
+                                {["empty", "notempty"].includes(c.op) ? <span /> : f && !f.numeric && f.distinct <= 60 && c.op !== "contains" && c.op !== "in" ? (
                                     <select value={c.value ?? ""} onChange={(e) => set({ value: e.target.value })} className={box}>
                                         <option value="">—</option>
                                         {f.values.map((v) => <option key={v} value={v}>{v}</option>)}
@@ -371,7 +599,7 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
                         )}
                         <select value={sort.field} onChange={(e) => setSort((s) => ({ ...s, field: e.target.value }))} className={box} style={{ width: "auto" }} title="Sort by">
                             <option value="">no sort</option>
-                            {numericFields.map((f) => <option key={f.name} value={f.name}>sort: {f.name}</option>)}
+                            {numericFields.map((f) => <option key={f.name} value={f.name}>sort: {fieldLabel(f.name)}</option>)}
                         </select>
                         {sort.field && (
                             <>
@@ -384,7 +612,7 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
                             </>
                         )}
                         {(active || conds.length > 0) && (
-                            <button onClick={() => { setConds([]); setText(""); setSort({ field: "", order: "desc" }); setLimit(0); setSaid(""); }}
+                            <button onClick={() => { setConds([]); setText(""); setSort({ field: "", order: "desc" }); setLimit(0); setSaid(""); setPreset(""); setWard(""); setPlace(""); }}
                                 className="text-[11px] text-[var(--text-muted)] hover:text-[var(--critical)] ml-auto">Clear</button>
                         )}
                     </div>
@@ -394,7 +622,7 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
                         <span><strong className="text-[var(--text-primary)]">{shown.toLocaleString()}</strong> of {total.toLocaleString()} match</span>
                         {numericFields.length > 0 && (
                             <select value={sumField} onChange={(e) => setSumField(e.target.value)} className={box} style={{ width: "auto" }}>
-                                {numericFields.map((f) => <option key={f.name} value={f.name}>{f.name}</option>)}
+                                {numericFields.map((f) => <option key={f.name} value={f.name}>{fieldLabel(f.name)}</option>)}
                             </select>
                         )}
                         {sum && <span>total {fmt(sum.s)} · mean {fmt(sum.mean)} · {fmt(sum.mn)}–{fmt(sum.mx)}</span>}

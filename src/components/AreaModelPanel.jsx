@@ -22,6 +22,7 @@ import {
 import { toKml } from "../lib/kml";
 import { takeFromMap } from "../lib/mapHandoff";
 import RunQuery from "./RunQuery";
+import { runLabel, runWhen } from "./RunsRail";
 import { registerTour, unregisterTour } from "../tour/tourBus";
 import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
 import SendReportPanel from "./SendReportPanel";
@@ -722,6 +723,21 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     // storey colouring waits for the tick box. A live run still switches to it
     // once its heights arrive.
     const replayedRef = useRef(false);
+    // Recent runs filters.
+    const [rq, setRq] = useState({ text: "", model: "", when: "", status: "" });
+    const runCat = (r) => runLabel(r).split(" · ")[0];
+    const recentModels = useMemo(() => [...new Set(recent.map(runCat))].sort(), [recent]);   // eslint-disable-line react-hooks/exhaustive-deps
+    const recentShown = useMemo(() => recent.filter((r) => {
+        const st = r.status || (r.count != null ? "done" : "running");
+        if (rq.model && runCat(r) !== rq.model) return false;
+        if (rq.status && st !== rq.status) return false;
+        if (rq.when && !runWhen(r).toLowerCase().includes(rq.when.toLowerCase())) return false;
+        if (rq.text) {
+            const hay = `${runLabel(r)} ${r.taskLabel || ""} ${r.imageryName || ""} ${r.jobId} ${st}`.toLowerCase();
+            if (!rq.text.toLowerCase().split(/\s+/).every((w) => hay.includes(w))) return false;
+        }
+        return true;
+    }), [recent, rq]);   // eslint-disable-line react-hooks/exhaustive-deps
     const [labels, setLabels] = useState(true);       // height written on each roof
     const [quality, setQuality] = useState("fast");
     const [roadReg, setRoadReg] = useState("neat");
@@ -3046,10 +3062,36 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                      style={{ background: "var(--surface-2)", border: "1px solid var(--line)" }}>
                     <div className="flex items-center justify-between text-[11px]">
                         <span style={{ color: "var(--text-primary)" }}>Recent runs</span>
-                        <span style={{ color: "var(--text-muted)" }}>{recent.length}</span>
+                        <span style={{ color: "var(--text-muted)" }}>
+                            {recentShown.length !== recent.length ? `${recentShown.length} of ${recent.length}` : recent.length}
+                        </span>
+                    </div>
+                    {/* Narrow the list: by what it found, when and from what, how
+                        it ended, or any word in it. */}
+                    <div className="grid grid-cols-2 gap-1">
+                        <input value={rq.text} onChange={(e) => setRq((q) => ({ ...q, text: e.target.value }))}
+                               placeholder="Search runs…" className="col-span-2 rounded-[5px] px-1.5 py-1 text-[11px]"
+                               style={{ background: "var(--surface)", border: "1px solid var(--line)", color: "var(--text-primary)" }} />
+                        {[["model", "All models", recentModels],
+                          ["when", "Any date / source", ["2017", "2022", "2026", "Drone", "Satellite", "2017 → 2026"]],
+                          ["status", "Any status", ["done", "running", "failed", "cancelled"]]].map(([k, all, opts]) => (
+                            <select key={k} value={rq[k]} onChange={(e) => setRq((q) => ({ ...q, [k]: e.target.value }))}
+                                    className="rounded-[5px] px-1 py-1 text-[11px]"
+                                    style={{ background: "var(--surface)", border: "1px solid var(--line)", color: "var(--text-primary)" }}>
+                                <option value="">{all}</option>
+                                {opts.map((o) => <option key={o} value={o}>{o}</option>)}
+                            </select>
+                        ))}
+                        {(rq.text || rq.model || rq.when || rq.status) && (
+                            <button type="button" onClick={() => setRq({ text: "", model: "", when: "", status: "" })}
+                                    className="text-[10.5px] underline" style={{ color: "var(--text-dim)" }}>Clear</button>
+                        )}
                     </div>
                     <div className="max-h-[22rem] space-y-0.5 overflow-y-auto pr-0.5">
-                        {recent.map((r) => (
+                        {recentShown.length === 0 && (
+                            <p className="py-1 text-[10.5px]" style={{ color: "var(--text-muted)" }}>No run matches.</p>
+                        )}
+                        {recentShown.map((r) => (
                             <RecentRunRow key={r.jobId} run={r} replaying={replaying}
                                           onReplay={replayRun} onChange={setRecent} onError={setErr} />
                         ))}
