@@ -1543,6 +1543,9 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
      * other reason to prefer them: a raster answers no questions on click.
      */
     const showChangeVectors = useCallback(async (id) => {
+        // The key above these polygons is this run's, not the select's: without
+        // this a replayed vegetation change was titled "Building delineation".
+        setLcTask(taskRef.current);
         const rows = await loadLegend(id);
         const colours = {};
         for (const c of rows || []) if (c.name && c.color) colours[c.name] = c.color;
@@ -2139,7 +2142,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             setOpacity: (v) => setOpacity(v),
             byFloors: (v) => setByFloors(!!v),
             // What is on screen now, so a step can read out the real figure.
-            result: () => ({ count, legend: lcLegend, task: lcTask || task }),
+            result: () => ({ count, legend: lcLegend, task: lcTask || shownTask || task }),
             tasks: () => tasks,
         });
         return () => unregisterTour("areaModel");
@@ -3005,7 +3008,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                      style={{ background: "var(--surface-2)", border: "1px solid var(--line)" }}>
                     <div className="flex items-center justify-between text-[11px]">
                         <span style={{ color: "var(--text-primary)" }}>
-                            {legendTitle(tasks, lcTask || task)}
+                            {legendTitle(tasks, lcTask || shownTask || task)}
                         </span>
                         <div className="flex items-center gap-1.5">
                             {/* Only when a class raster was actually drawn. A
