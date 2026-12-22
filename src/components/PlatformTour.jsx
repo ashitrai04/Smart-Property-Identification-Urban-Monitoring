@@ -250,6 +250,9 @@ export default function PlatformTour() {
         // the user asked for. Best effort: the tour must close either way.
         if (tour === "water") callTour("mapping", "waterStory", "reset").catch(() => {});
         if (tour === "drains") callTour("mapping", "drainsStory", "reset").catch(() => {});
+        // The platform tour hides the map's panels while it shows the data;
+        // they come back however the tour is left.
+        callTour("mapping", "bare", false).catch(() => {});
         setPhase("idle"); setSi(0); setPaused(false); setTtVis(false); setSr(null); setXr(null); setWorking(false);
     }, [tour]);
 

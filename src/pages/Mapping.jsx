@@ -520,6 +520,9 @@ export default function Mapping() {
     const [railOpen, setRailOpen] = useState(() => !isNarrow());
     // Floating AOI card: draggable, and can be minimised to its header.
     const [aoiMin, setAoiMin] = useState(() => isNarrow());
+    // The guided tour shows the map on its own. Hidden, not minimised: the
+    // card holds the panel that draws a run, and minimising unmounts it.
+    const [tourBare, setTourBare] = useState(false);
     const aoiCardRef = useRef(null);
     const statsCardRef = useRef(null);
     const detCardRef = useRef(null);
@@ -1889,6 +1892,7 @@ export default function Mapping() {
             // windows fighting.
             statsCard: (open) => setStatsOpen(!!open),
             aoiCard: (open) => setAoiMin(!open),
+            bare: (on) => { setTourBare(!!on); if (on) setStatsOpen(false); },
             // Re-centre the drawn area in whatever part of the map is still
             // visible — the panels move, so this is measured at the moment
             // it is asked for.
@@ -2209,7 +2213,8 @@ export default function Mapping() {
                         bottom of it simply could not be reached. */}
                     <div ref={aoiCardRef} data-tour="aoi-panel"
                         className="anim-fade absolute right-3 top-3 z-30 flex max-h-[calc(100%-24px)] w-[300px] max-w-[calc(100%-24px)] flex-col overflow-hidden rounded-[8px]"
-                        style={{ background: "var(--surface)", border: "1px solid var(--line)", boxShadow: "var(--sh-lg)" }}>
+                        style={{ background: "var(--surface)", border: "1px solid var(--line)", boxShadow: "var(--sh-lg)",
+                                 ...(tourBare ? { visibility: "hidden", pointerEvents: "none" } : {}) }}>
                         <div className="aoi-drag flex shrink-0 cursor-move select-none items-center gap-1.5 px-2.5"
                             style={{ height: 38, borderBottom: aoiMin ? "none" : "1px solid var(--line)" }}>
                             <GripVertical size={12} style={{ color: "var(--text-mute)" }} />

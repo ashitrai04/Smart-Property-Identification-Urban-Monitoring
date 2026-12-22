@@ -352,7 +352,9 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
              * step asks for "2017" rather than an opaque image id.
              */
             showEpoch: async (match, opacity = 1) => {
-                const img = images.find((i) =>
+                // No match given: the first image, which for a drone survey is
+                // the full mosaic (its name carries no date or "drone").
+                const img = !match ? images[0] : images.find((i) =>
                     `${i.name || ""} ${i.captured || ""}`.toLowerCase().includes(String(match).toLowerCase()));
                 if (!img) return false;
                 const key = `srv-img-${img.id}`;
@@ -364,7 +366,7 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                 return true;
             },
             epochOpacity: (match, opacity) => {
-                const img = images.find((i) =>
+                const img = !match ? images[0] : images.find((i) =>
                     `${i.name || ""} ${i.captured || ""}`.toLowerCase().includes(String(match).toLowerCase()));
                 const map = getMap();
                 const lid = img && `srv-img-${img.id}`;
