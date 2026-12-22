@@ -275,12 +275,23 @@ const QUALITY = [
  * drone runs used from 19 to 22 Dec. No model names: the platform does not
  * show them.
  */
-const METHODS = [
-    { id: "standard", label: "Standard — single detector",
-      note: "the default for drone imagery" },
-    { id: "v3", label: "Version 3 — paired segmenter",
-      note: "separates touching roofs better; slower. Satellite always uses it." },
-];
+// The choices depend on the imagery the run will read: drone and satellite
+// each have their own default and their own alternative. "standard" always
+// sends nothing, so the server's default for that imagery is unchanged.
+const METHODS_BY_KIND = {
+    drone: [
+        { id: "standard", label: "Standard — single detector",
+          note: "the default for drone imagery" },
+        { id: "v3", label: "Version 3 — paired segmenter",
+          note: "separates touching roofs better; slower" },
+    ],
+    satellite: [
+        { id: "standard", label: "Standard — paired segmenter",
+          note: "the default for satellite imagery" },
+        { id: "v2", label: "v2 — seamless single detector",
+          note: "one blended map per area, no segmenter: far fewer false buildings and closer outlines, measured on hand-drawn 2017 and 2026 labels" },
+    ],
+};
 // [west, south, east, north] of the drawn area, and whether an image's
 // footprint meets it. A box test is enough to catch the real mistake: an
 // image left selected from an earlier run, kilometres from the new area.
@@ -299,9 +310,11 @@ const imageMeets = (im, features) => {
     return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
 };
 const methodParams = (task, method) =>
-    (task === "hisup" && method === "v3" ? { hisup_only: false } : {});
+    (task !== "hisup" ? {}
+        : method === "v3" ? { hisup_only: false }
+            : method === "v2" ? { sat_detector: "v2" } : {});
 const methodSuffix = (task, method) =>
-    (task === "hisup" && method === "v3" ? " (version 3)" : "");
+    (task !== "hisup" ? "" : method === "v3" ? " (version 3)" : method === "v2" ? " (v2)" : "");
 
 // How long a building shows its raw outline before the regularized one
 // replaces it. Long enough to see the shape snap square, short enough that a
@@ -707,6 +720,15 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const [imageryId, setImageryId] = useState("");  // "" = let the server pick
     const [imageryIdB, setImageryIdB] = useState(""); // two-epoch tasks: the later epoch
     const [imageryAdded, setImageryAdded] = useState(0);
+    // Which kind of imagery the run will read: the chosen image, or on Auto
+    // the finest one over the drawn area - the server's own rule.
+    const runKind = useMemo(() => {
+        const im = imageryId ? imagery.find((x) => x.id === imageryId)
+            : [...imagery].filter((x) => imageMeets(x, aoiFeatures))
+                .sort((a, b) => (a.gsd_m ?? 9e9) - (b.gsd_m ?? 9e9))[0];
+        return String(im?.kind || "drone").toLowerCase().startsWith("sat") ? "satellite" : "drone";
+    }, [imageryId, imagery, aoiFeatures]);
+    const METHODS = METHODS_BY_KIND[runKind];
     // A new area that the selected image does not cover goes back to Auto,
     // rather than keeping a choice made for somewhere else.
     useEffect(() => {
@@ -786,6 +808,12 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
     const [labels, setLabels] = useState(true);       // height written on each roof
     const [quality, setQuality] = useState("fast");
     const [method, setMethod] = useState("standard");
+    // A method belongs to one kind of imagery: switching from drone to
+    // satellite (or back) returns to that kind's default.
+    useEffect(() => {
+        if (!METHODS.some((m) => m.id === method)) setMethod("standard");
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [runKind]);
     const [roadReg, setRoadReg] = useState("neat");
 
     // See the note by imageryId. Bound to the preset's own coarsest target so

@@ -114,8 +114,9 @@ QUALITY = [
 # outlines are buildings - the path drone runs used from 19 to 22 Dec. No
 # model names: the platform does not show them.
 METHOD = [
-    ("Standard — single detector", None),
-    ("Version 3 — paired segmenter (separates touching roofs)", False),
+    ("Standard — the default for the imagery", {}),
+    ("Version 3 — paired segmenter (drone imagery)", {"hisup_only": False}),
+    ("v2 — seamless single detector (satellite imagery)", {"sat_detector": "v2"}),
 ]
 
 
@@ -592,10 +593,10 @@ class DelineatorPanel(QWidget):
         self.method = QComboBox()
         self.method.addItems([m[0] for m in METHOD])
         self.method.setToolTip(
-            "Standard is the default for drone imagery. Version 3 pairs the "
-            "detector with a segmenter that draws each roof's outline - "
-            "slower, and better where roofs touch. Satellite imagery always "
-            "uses the pairing.")
+            "Standard runs the default for the imagery. Version 3 (drone) "
+            "pairs the detector with a segmenter that draws each roof - "
+            "slower, better where roofs touch. v2 (satellite) reads one "
+            "blended map with no segmenter - far fewer false buildings.")
         f.addRow("Method", self.method)
 
         self.regularize = QCheckBox("Square off to rectilinear outlines")
@@ -1642,9 +1643,9 @@ class DelineatorPanel(QWidget):
                 "work_gsd_m": self.gsd.value(),
                 "regularize": self.regularize.isChecked(),
             }
-            hisup_only = METHOD[self.method.currentIndex()][1]
-            if hisup_only is not None:
-                params["hisup_only"] = hisup_only
+            # Each choice only applies to its own kind of imagery; on the
+            # other kind the server ignores it and runs its default.
+            params.update(METHOD[self.method.currentIndex()][1])
 
         # The satellite pass, for the task that reads one. Refused rather
         # than defaulted: picking a date on the operator's behalf would hand
