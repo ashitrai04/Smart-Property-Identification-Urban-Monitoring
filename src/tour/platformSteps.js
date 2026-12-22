@@ -170,7 +170,7 @@ export const PLATFORM_STEPS = [
       hold: 2600 },
 
     { id: "home-district", route: "/", target: '[data-tour="home-district"]', title: "Start on the Dashboard",
-      desc: "The Home page summarises the whole state. The <strong>District dropdown</strong> focuses anywhere — the mini-map flies there and every figure updates.",
+      desc: "The Home page opens on <strong>Ongole</strong>, with figures measured by the models themselves over 25 km² of the city — buildings, roads, open plots, water, and what changed between 2017 and 2026. The <strong>District dropdown</strong> focuses anywhere else; the mini-map flies there and every figure updates.",
       script: [{ sel: '[data-tour="home-district"]', select: "Guntur", wait: 2400 }], hold: 4000 },
 
     { id: "home-summary", route: "/", target: '[data-tour="home-summary"]', title: "Compare Districts at a Glance",
@@ -238,13 +238,13 @@ export const PLATFORM_STEPS = [
       hold: 5000 },
 
     { id: "m-buildings", route: "/mapping", keepClear: '[data-tour="map-canvas"]', target: '[data-tour="map-canvas"]', extraTarget: '[data-tour="result-legend"]', title: "1 — Building delineation",
-      desc: "Every building as its <strong>own polygon</strong>, not one merged mask. That distinction is the whole product: a merged blob cannot be counted, taxed or compared between years.",
-      stats: () => [["Buildings", n(run("hisup").features)], ["Held-out F1", "0.81"], ["Model", "1 of 7"]],
+      desc: "Every building as its <strong>own polygon</strong>, drawn in its own colour, not one merged mask. That distinction is the whole product: a merged blob cannot be counted, taxed or compared between years. On drone imagery each new outline is then checked against the image — one turned off its roof's axis is straightened, a skewed or stair-stepped one squared, and no two may overlap.",
+      stats: () => [["Buildings", n(run("hisup").features)], ["Outlines", "one per building"], ["Model", "1 of 7"]],
       script: [...model("hisup", 2200)], hold: 5200 },
 
     { id: "m-height", route: "/mapping", keepClear: '[data-tour="map-canvas"]', target: '[data-tour="map-canvas"]', extraTarget: '[data-tour="result-legend"]',
       title: "Height, measured against the terrain",
-      desc: "A footprint says where a building is; it does not say how much of it there is. Each one is measured against the <strong>surface and terrain models</strong> — roof elevation minus local ground — so the storey count is a measurement, not a guess from shadow or roof size. The colouring below is by storeys: pale for ground floor, deep teal for the tallest.",
+      desc: "A footprint says where a building is; it does not say how much of it there is. Each one is measured against the <strong>surface and terrain models</strong> — roof elevation minus local ground — so the storey count is a measurement, not a guess from shadow or roof size. Heights stay off until asked for; the tour ticks <strong>Colour by storeys</strong>: pale for ground floor, deep teal for the tallest. On 2026 satellite runs, ground the 2026 surface copied from 2017 is left out, so no 2017 count is passed off as 2026.",
       stats: () => {
           const h = run("height").stats || {};
           return [["Measured", `${n(h.measured)}/${n(h.n)}`],
@@ -265,7 +265,7 @@ export const PLATFORM_STEPS = [
 
     { id: "m-roads", route: "/mapping", keepClear: '[data-tour="map-canvas"]', target: '[data-tour="map-canvas"]', extraTarget: '[data-tour="result-legend"]', title: "2 — Road extraction",
       desc: "The road network as centreline and surface extent, pulled straight from the imagery — the base layer every road-condition product is measured against.",
-      stats: () => [["Road features", n(run("roadnet").features)], ["Held-out F1", "0.837"], ["Model", "2 of 8"]],
+      stats: () => [["Road features", n(run("roadnet").features)], ["Held-out F1", "0.837"], ["Model", "2 of 7"]],
       script: [...model("roadnet", 2200)], hold: 5000 },
 
     { id: "m-plots", route: "/mapping", keepClear: '[data-tour="map-canvas"]', target: '[data-tour="map-canvas"]', extraTarget: '[data-tour="result-legend"]', title: "3 — Open plot detection",
@@ -286,15 +286,15 @@ export const PLATFORM_STEPS = [
       desc: "Two satellite dates, classified on <strong>one shared grid</strong>. What <em>replaced</em> the water decides the verdict: built over is encroachment, bare or vegetated is seasonal recession — a distinction that decides whether a case is actionable.",
       stats: () => [["Retained", ha(cls("waterchange", "retained").area_ha)],
                     ["Encroached", ha(cls("waterchange", "encroached").area_ha)],
-                    ["Model", "5 of 8"]],
+                    ["Model", "5 of 7"]],
       script: [...changeModel("waterchange", 2600)], hold: 6000 },
 
     { id: "m-bldchange", route: "/mapping", keepClear: '[data-tour="map-canvas"]', target: '[data-tour="map-canvas"]', extraTarget: '[data-tour="result-legend"]', title: "6 — Building change",
-      desc: "A block on the city's north-west edge, where <strong>nearly half the built area did not exist in 2017</strong>. The comparison splits four ways: standing both years, <strong>newly built</strong>, demolished to open ground, and replaced by road or hard standing. Where what replaced a footprint cannot be resolved, it says so rather than guessing.",
-      stats: () => [["Built both years", ha(cls("buildingchange", "retained").area_ha)],
+      desc: "A block on the city's north-west edge, where <strong>nearly half the built area did not exist in 2017</strong>. Buildings are matched one by one across the two dates: <strong>new</strong>, <strong>demolished</strong>, grown, shrunk, rebuilt on the plot, or standing unchanged. The colour key lists every class; a class marked <em>not drawn</em> is counted but not on the map, and buildings only the drone survey resolved are shown grey as <em>not assessed</em> rather than guessed.",
+      stats: () => [["Built both years", ha((cls("buildingchange", "persistent").area_ha ?? cls("buildingchange", "retained").area_ha))],
                     ["New", ha(cls("buildingchange", "new").area_ha)],
                     ["Redeveloped", ha(cls("buildingchange", "redeveloped").area_ha)],
-                    ["Model", "6 of 8"]],
+                    ["Model", "6 of 7"]],
       script: [...changeModel("buildingchange", 2600)], hold: 6400 },
 
     { id: "m-vegchange", route: "/mapping", keepClear: '[data-tour="map-canvas"]', target: '[data-tour="map-canvas"]', extraTarget: '[data-tour="result-legend"]', title: "7 — Vegetation change",
@@ -302,7 +302,7 @@ export const PLATFORM_STEPS = [
       stats: () => [["Green both years", ha(cls("vegchange", "retained").area_ha)],
                     ["Built over", ha(cls("vegchange", "built_over").area_ha ?? cls("vegchange", "encroached").area_ha)],
                     ["Gained", ha(cls("vegchange", "gained").area_ha)],
-                    ["Model", "7 of 8"]],
+                    ["Model", "7 of 7"]],
       script: [...changeModel("vegchange", 2600)], hold: 6400 },
 
     // ── MAPPING: the survey's own measured layers ────────────────
@@ -321,11 +321,22 @@ export const PLATFORM_STEPS = [
           { run: async () => { await callTour(GUNTUR_DRONE, "showDetection", "road_damage"); }, wait: 2000 },
       ], hold: 5600 },
 
+    // ── MAPPING: every run, kept ─────────────────────────────────
+    { id: "rail-runs", route: "/mapping", keepClear: '[data-tour="map-canvas"]', target: '[data-tour="runs-rail"]', title: "Every run, kept — by year and source",
+      desc: "Nothing a model produces is thrown away. <strong>Model runs</strong>, below the layers, lists every finished run by what it found, when, and from what — <em>Open plots · 2026 · Satellite</em>, <em>Buildings · 2022 · Drone</em>. Each category opens on a tap; ticking a run draws it with its own colour key. The layers above fold the same way, so a long list reads as a few lines.",
+      stats: () => [["Same 25 km²", "3 dates"], ["2017", "Satellite"], ["2022", "Drone"], ["2026", "Satellite"]],
+      script: [
+          { run: async () => { await callTour("areaModel", "clear"); await callTour("mapping", "clearAOI");
+                               await callTour("runsRail", "open", "Open plots"); }, wait: 1200 },
+          { run: async () => { await callTour("runsRail", "show", "openplot", "2026"); await sleep(6000); }, wait: 1200 },
+      ], hold: 6000 },
+
     // ── MAPPING: ask it in English ───────────────────────────────
     { id: "ask-intro", route: "/mapping", keepClear: '[data-tour="map-canvas"]', target: '[data-tour="ask-launch"]', title: "Ask the survey, in English",
       desc: "Not everyone who needs an answer writes queries. <strong>Ask the survey</strong> turns a sentence into a question against the data and answers from it — and puts the answer on the map.",
       script: [
-          { run: async () => { await callTour(ONGOLE_SAT, "hideAll");
+          { run: async () => { await callTour("runsRail", "hide");
+                               await callTour(ONGOLE_SAT, "hideAll");
                                await callTour(ONGOLE_DRONE, "showImagery");
                                await callTour("mapping", "statsCard", false);
                                await callTour("mapping", "aoiCard", false); }, wait: 600 },
@@ -353,7 +364,7 @@ export const PLATFORM_STEPS = [
 
     // ── DATA LOGS ────────────────────────────────────────────────
     { id: "datalogs", route: "/datalogs", target: '[data-tour="datalogs"]', title: "Data Logs — the audit trail",
-      desc: "Every job is recorded: which model, which imagery, which area, when, and what it returned. A change layer nobody can trace is a change layer nobody will sign off, so <strong>provenance travels with the result</strong>.",
+      desc: "Every job is recorded: which model, which imagery, which area, when, and what it returned. <strong>Model runs</strong> here can be searched and filtered by model, image and date, exported, and opened back on the map in one click. A change layer nobody can trace is a change layer nobody will sign off, so <strong>provenance travels with the result</strong>.",
       hold: 6000 },
 
     // ── REPORTS ──────────────────────────────────────────────────

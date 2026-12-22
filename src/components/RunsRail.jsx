@@ -4,6 +4,7 @@ import { gpuBase, probeGpu, useGpuStatus } from "../lib/modelApi";
 import { syncRuns } from "../lib/recentRuns";
 import { Empty, ToggleRow } from "./ui";
 import { RailGroup } from "./DroneLayers";
+import { registerTour, unregisterTour } from "../tour/tourBus";
 
 /*
  * Every finished model run, in the left rail, named the way a department
@@ -82,6 +83,21 @@ export default function RunsRail() {
         return () => { live = false; clearTimeout(timer); window.removeEventListener("urbanly:run-shown", onShown); };
     }, [gpu.base]);
 
+    // The guided tour opens a category and shows one run, the way a person would.
+    useEffect(() => {
+        registerTour("runsRail", {
+            open: (cat) => setOpenCats((p) => ({ ...p, [cat]: true })),
+            show: (task, match = "") => {
+                const r = runs.find((x) => x.task === task && runLabel(x).toLowerCase().includes(String(match).toLowerCase()));
+                if (r) window.dispatchEvent(new CustomEvent("urbanly:show-run", { detail: r }));
+                return !!r;
+            },
+            hide: () => window.dispatchEvent(new CustomEvent("urbanly:hide-run")),
+            count: () => runs.length,
+        });
+        return () => unregisterTour("runsRail");
+    }, [runs]);
+
     if (!gpu.base) return null;
     if (!runs.length) return <Empty>No finished runs on the GPU server yet.</Empty>;
 
@@ -101,7 +117,7 @@ export default function RunsRail() {
         byCat[c].push(r);
     }
     return (
-        <div className="px-1.5 pb-1">
+        <div className="px-1.5 pb-1" data-tour="runs-rail">
             {cats.map((c) => (
                 <RailGroup key={c} title={c} count={byCat[c].length} indent={false}
                            open={!!openCats[c] || byCat[c].some((r) => r.jobId === shown)}
