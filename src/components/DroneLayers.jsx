@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import mapboxgl from "mapbox-gl";
-import { Crosshair, Droplets, Image as ImageIcon, LandPlot, Route, ScanSearch, Building2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Crosshair, Droplets, Image as ImageIcon, LandPlot, Route, ScanSearch, Building2 } from "lucide-react";
 import { gpuBase, probeGpu, useGpuStatus } from "../lib/modelApi";
 import { GRID_BEFORE, clipNumber } from "./DroneGrid";
 import { imageryBeforeId } from "../lib/mapOrder";
@@ -71,6 +71,30 @@ const CHANGES = [
 
 export const DRONE_DISTRICTS = ["ongole", "guntur"];
 
+// Land-use classes are their own category in the rail; everything else an
+// image carries is a detection.
+const isLandUse = (det) => det.sub === "land use" || det.layer.startsWith("lu_");
+
+/*
+ * A category in the rail: a small arrow, its name and how many layers it
+ * holds. Closed until tapped, so a long list of layers reads as a few lines.
+ */
+export function RailGroup({ title, count, open, onToggle, children, indent = true }) {
+    const Arrow = open ? ChevronDown : ChevronRight;
+    return (
+        <div>
+            <button type="button" onClick={onToggle}
+                    className="flex w-full items-center gap-1 rounded-[5px] px-2 pb-0.5 pt-1 text-left text-[10px] uppercase tracking-[0.09em] hover:bg-[var(--surface-2)]"
+                    style={{ color: "var(--text-mute)" }} aria-expanded={open}>
+                <Arrow size={11} />
+                <span className="flex-1">{title}</span>
+                {count != null && <span className="mono normal-case tracking-normal">{count}</span>}
+            </button>
+            {open && <div className={indent ? "ml-1" : ""}>{children}</div>}
+        </div>
+    );
+}
+
 /*
  * Imagery is tagged by whoever ingested it, and the same survey has been
  * filed under both the city and the revenue district it sits in: the Ongole
@@ -109,6 +133,10 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
     const [busy, setBusy] = useState(null);
     const [zoom, setZoom] = useState(0);
     const active = useRef(new Map());          // source id -> {url, minzoom}
+    // Which images and categories are open in the rail. Closed by default.
+    const [openKeys, setOpenKeys] = useState({});
+    const isOpen = (k) => !!openKeys[k];
+    const flip = (k) => setOpenKeys((p) => ({ ...p, [k]: !p[k] }));
 
     useEffect(() => {
         let live = true;
@@ -393,6 +421,11 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                 return (
                     <div key={img.id} className="mb-1">
                         <div className="flex items-center">
+                            <button type="button" onClick={() => flip(img.id)} title={isOpen(img.id) ? "Hide its layers" : "Show its layers"}
+                                    className="ml-0.5 rounded-[5px] p-0.5 hover:bg-[var(--surface-2)]" style={{ color: "var(--text-mute)" }}
+                                    aria-expanded={isOpen(img.id)}>
+                                {isOpen(img.id) ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                            </button>
                             <div className="min-w-0 flex-1">
                                 <ToggleRow on={!!on[imgId]} onClick={() => toggleImage(img)} colour="#2DD4BF"
                                     label={sat ? `Satellite · ${img.captured || img.name}`
@@ -405,13 +438,18 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                             </button>
                         </div>
 
+                        {isOpen(img.id) && (
                         <div className="ml-3 mt-0.5 border-l pl-1.5" style={{ borderColor: "var(--line)" }}>
-                            {/* Only layers that exist, or are being made: a list of
-                                "not run yet" rows was most of the rail and said nothing. */}
-                            {dets.some((det) => jobFor(img, det) || run.some((j) => det.task.includes(j.task))) && (
-                                <div className="px-2 pb-0.5 pt-1 text-[10px] uppercase tracking-[0.09em]" style={{ color: "var(--text-mute)" }}>Detections</div>
-                            )}
-                            {dets.map((det) => {
+                            {/* Only layers that exist, or are being made, in categories that
+                                open on a tap: Detections, Land use, Change. */}
+                            {[["det", "Detections", dets.filter((d) => !isLandUse(d))],
+                              ["lu", "Land use", dets.filter(isLandUse)]].map(([gk, title, list]) => {
+                                const avail = list.filter((det) => jobFor(img, det) || run.some((j) => det.task.includes(j.task)));
+                                if (!avail.length) return null;
+                                return (
+                                <RailGroup key={gk} title={title} count={avail.length}
+                                           open={isOpen(`${img.id}:${gk}`)} onToggle={() => flip(`${img.id}:${gk}`)}>
+                            {avail.map((det) => {
                                 const job = jobFor(img, det);
                                 const id = `drone-det-${img.id}-${det.layer}`;
                                 const n = job ? (det.layer === "road_damage" ? job.stats?.on_road ?? job.layers?.road_damage : job.layers?.[det.layer]) : null;
@@ -427,6 +465,9 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                                             : on[id] && zoom < det.minzoom ? `zoom in to see (level ${det.minzoom}+)`
                                             : `${(n ?? 0).toLocaleString()}${gt ? " · on ground-truth roads" : det.sub ? " · " + det.sub : ""}${refined ? " · refined" : ""}`}
                                         icon={busy === id ? <Spinner size={11} /> : <Icon size={12} style={{ color: det.color }} />} />
+                                );
+                            })}
+                                </RailGroup>
                                 );
                             })}
                             {!sat && (() => {
@@ -452,10 +493,9 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                                 );
                             })()}
                             {(jobs.some((j) => j.imagery_id === img.id && j.task === "change")) && (
-                                <>
-                                    <div className="px-2 pb-0.5 pt-2 text-[10px] uppercase tracking-[0.09em]" style={{ color: "var(--text-mute)" }}>
-                                        Change since {jobs.find((j) => j.imagery_id === img.id && j.task === "change")?.stats?.before || "the earlier date"}
-                                    </div>
+                                <RailGroup title={`Change since ${jobs.find((j) => j.imagery_id === img.id && j.task === "change")?.stats?.before || "the earlier date"}`}
+                                           count={CHANGES.filter((det) => jobFor(img, det)).length}
+                                           open={isOpen(`${img.id}:chg`)} onToggle={() => flip(`${img.id}:chg`)}>
                                     {CHANGES.map((det) => {
                                         const job = jobFor(img, det);
                                         const id = `drone-det-${img.id}-${det.layer}`;
@@ -470,7 +510,7 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                                                 icon={busy === id ? <Spinner size={11} /> : <Icon size={12} style={{ color: det.color }} />} />
                                         );
                                     })}
-                                </>
+                                </RailGroup>
                             )}
                             {run.length > 0 && (
                                 <div className="flex items-center gap-1.5 px-2 py-1 text-[10.5px]" style={{ color: "var(--text-dim)" }}>
@@ -478,6 +518,7 @@ export default function DroneLayers({ getMap, district = "ongole", kind = "drone
                                 </div>
                             )}
                         </div>
+                        )}
                     </div>
                 );
             })}

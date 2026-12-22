@@ -3,6 +3,7 @@ import { Building2, Droplets, GitCompareArrows, LandPlot, Layers, Route, Car, Tr
 import { gpuBase, probeGpu, useGpuStatus } from "../lib/modelApi";
 import { syncRuns } from "../lib/recentRuns";
 import { Empty, ToggleRow } from "./ui";
+import { RailGroup } from "./DroneLayers";
 
 /*
  * Every finished model run, in the left rail, named the way a department
@@ -57,6 +58,7 @@ export default function RunsRail() {
     const gpu = useGpuStatus();
     const [runs, setRuns] = useState([]);
     const [shown, setShown] = useState(null);
+    const [openCats, setOpenCats] = useState({});
 
     useEffect(() => {
         let live = true, timer;
@@ -88,19 +90,35 @@ export default function RunsRail() {
         else window.dispatchEvent(new CustomEvent("urbanly:show-run", { detail: r }));
     };
 
+    // One category per kind of result, in the order first seen (newest run
+    // first), each closed until tapped. The run on the map keeps its category
+    // open so its tick stays in view.
+    const cats = [];
+    const byCat = {};
+    for (const r of runs) {
+        const c = (CATEGORY[r.task] || [r.taskLabel || r.task || "Other"])[0];
+        if (!byCat[c]) { byCat[c] = []; cats.push(c); }
+        byCat[c].push(r);
+    }
     return (
         <div className="px-1.5 pb-1">
-            {runs.map((r) => {
-                const [, Icon = Layers, colour = "#94A3B8"] = CATEGORY[r.task] || [];
-                const n = r.kind !== "raster" && typeof r.count === "number" ? r.count.toLocaleString() : "";
-                const day = r.when ? new Date(r.when).toLocaleDateString("en-IN", { day: "numeric", month: "short" }) : "";
-                return (
-                    <ToggleRow key={r.jobId} on={shown === r.jobId} onClick={() => toggle(r)} colour={colour}
-                        label={runLabel(r)}
-                        sub={[n && `${n} features`, day && `run ${day}`].filter(Boolean).join(" · ")}
-                        icon={<Icon size={12} style={{ color: colour }} />} />
-                );
-            })}
+            {cats.map((c) => (
+                <RailGroup key={c} title={c} count={byCat[c].length} indent={false}
+                           open={!!openCats[c] || byCat[c].some((r) => r.jobId === shown)}
+                           onToggle={() => setOpenCats((p) => ({ ...p, [c]: !(p[c] || byCat[c].some((r) => r.jobId === shown)) }))}>
+                    {byCat[c].map((r) => {
+                        const [, Icon = Layers, colour = "#94A3B8"] = CATEGORY[r.task] || [];
+                        const n = r.kind !== "raster" && typeof r.count === "number" ? r.count.toLocaleString() : "";
+                        const day = r.when ? new Date(r.when).toLocaleDateString("en-IN", { day: "numeric", month: "short" }) : "";
+                        return (
+                            <ToggleRow key={r.jobId} on={shown === r.jobId} onClick={() => toggle(r)} colour={colour}
+                                label={runWhen(r) || runLabel(r)}
+                                sub={[n && `${n} features`, day && `run ${day}`].filter(Boolean).join(" · ")}
+                                icon={<Icon size={12} style={{ color: colour }} />} />
+                        );
+                    })}
+                </RailGroup>
+            ))}
         </div>
     );
 }
