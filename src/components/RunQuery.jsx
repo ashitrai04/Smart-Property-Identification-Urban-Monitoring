@@ -85,10 +85,10 @@ const PRESETS = [
     { group: "Change", label: "Not assessed", conds: [{ field: "change", op: "=", value: "not_assessed" }] },
     { group: "Change", label: "Floors added (estimate)", conds: [{ field: "floor_delta_est", op: ">", value: "0" }] },
     // floor change
-    { group: "Floors", label: "Floors added", conds: [{ field: "verdict", op: "=", value: "vertical-growth" }] },
-    { group: "Floors", label: "Possibly removed", conds: [{ field: "verdict", op: "=", value: "possible-removal" }] },
-    { group: "Floors", label: "Consistent with 2017", conds: [{ field: "verdict", op: "=", value: "consistent" }] },
-    { group: "Floors", label: "Not assessed", conds: [{ field: "verdict", op: "=", value: "unassessed" }] },
+    { group: "Floor change", label: "Floors added", conds: [{ field: "verdict", op: "=", value: "vertical-growth" }] },
+    { group: "Floor change", label: "Possibly removed", conds: [{ field: "verdict", op: "=", value: "possible-removal" }] },
+    { group: "Floor change", label: "Consistent with 2017", conds: [{ field: "verdict", op: "=", value: "consistent" }] },
+    { group: "Floor change", label: "Not assessed", conds: [{ field: "verdict", op: "=", value: "unassessed" }] },
     // the survey record
     { group: "Survey record", label: "Not in the 2017 survey", conds: [{ field: "record_match", op: "=", value: "no surveyed building at this footprint" }] },
     { group: "Survey record", label: "Matched to the survey", conds: [{ field: "record_match", op: "=", value: "matched to the 2017 survey record" }] },
@@ -126,8 +126,8 @@ const PRESETS = [
     { group: "Change", label: "Grew taller (3 m+)", conds: [{ field: "height_delta_m", op: ">=", value: "3" }] },
     { group: "Change", label: "Surveyed building changed", conds: [{ field: "change", op: "in", value: "expanded,reduced,redeveloped,demolished" }, { field: "record_match", op: "=", value: "matched to the 2017 survey record" }] },
     // floor change: by the surveyed floor count
-    { group: "Floors", label: "Grown from G", conds: [{ field: "verdict", op: "=", value: "vertical-growth" }, { field: "floors_2017", op: "=", value: "1" }] },
-    { group: "Floors", label: "Grown from G+1", conds: [{ field: "verdict", op: "=", value: "vertical-growth" }, { field: "floors_2017", op: "=", value: "2" }] },
+    { group: "Floor change", label: "Grown from G", conds: [{ field: "verdict", op: "=", value: "vertical-growth" }, { field: "floors_2017", op: "=", value: "1" }] },
+    { group: "Floor change", label: "Grown from G+1", conds: [{ field: "verdict", op: "=", value: "vertical-growth" }, { field: "floors_2017", op: "=", value: "2" }] },
     // size and height
     { group: "Size & height", label: "Height measured", conds: [{ field: "measurement_quality", op: "=", value: "good" }] },
     { group: "Size & height", label: "Outline corrected", conds: [{ field: "angle_note", op: "contains", value: "turned" }] },
@@ -233,7 +233,10 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
     const [asking, setAsking] = useState(false);
     const [said, setSaid] = useState("");
     const [sumField, setSumField] = useState("");
-    const [preset, setPreset] = useState("");            // label of the quick filter in use
+    // Quick filters in use, one per group: { "Land use": "Non-residential",
+    // "Floors": "4+ floors" }. Filters from different groups stack - all must
+    // match - and a second pick inside a group replaces the first.
+    const [picked, setPicked] = useState({});
     const [ward, setWard] = useState("");
     const fitNext = useRef(false);                       // zoom to the matches once they are known
     const baseFilters = useRef({});
@@ -245,7 +248,7 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
     // A new result: start clean.
     useEffect(() => {
         setConds([]); setText(""); setSort({ field: "", order: "desc" }); setLimit(0); setSaid("");
-        setPreset(""); setWard(""); setPlace("");
+        setPicked({}); setWard(""); setPlace("");
         baseFilters.current = {};
     }, [version]);
 
@@ -261,10 +264,29 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
             ? layerVals.map((v) => ({ group: "By class", label: CLASS_LABELS[v] || v.replace(/_/g, " "),
                                       conds: [{ field: "layer", op: "contains", value: v.replace(/_centrelines$/, "") }] }))
             : [];
-        return [...PRESETS, ...byClass].filter((pr) => pr.conds.every((c) => byName[c.field]))
-            .map((pr) => ({ ...pr, n: fs.reduce((k, f) => k + (pr.conds.every((c) => test(f.properties || {}, c, byName[c.field]?.numeric)) ? 1 : 0), 0) }))
-            .filter((pr) => pr.n > 0);
-    }, [open, features, byName, version]);   // eslint-disable-line react-hooks/exhaustive-deps
+        // "At least N floors" off whichever floor count this result carries:
+        // floors now (floor change), measured storeys, or the survey's floors.
+        const ff = ["floors_b_est", "storeys", "floors", "TFLOR"].find((k) => byName[k]?.numeric);
+        const atLeast = ff ? [2, 3, 4, 5, 6].map((n) => ({ group: "Floors", label: `${n}+ floors`,
+            title: `G+${n - 1} and above (${fieldLabel(ff).toLowerCase()})`,
+            conds: [{ field: ff, op: ">=", value: String(n) }] })) : [];
+        return [...PRESETS, ...atLeast, ...byClass].filter((pr) => pr.conds.every((c) => byName[c.field]));
+    }, [open, byName, version]);   // eslint-disable-line react-hooks/exhaustive-deps
+
+    // Each chip's count is what it would show alongside the filters already
+    // picked in other groups, so "4+ floors 312" reads as 312 non-residential
+    // buildings of four floors or more once Non-residential is on.
+    const counted = useMemo(() => {
+        const fs = features || [];
+        const num = (c) => byName[c.field]?.numeric;
+        const others = (g) => Object.entries(picked).filter(([pg]) => pg !== g)
+            .flatMap(([, l]) => presets.find((x) => x.label === l)?.conds || []);
+        const extra = conds.filter((c) => !c.pick && c.field && c.value !== "" && c.value != null);
+        return presets.map((pr) => {
+            const all = [...pr.conds, ...others(pr.group), ...extra];
+            return { ...pr, n: fs.reduce((k, f) => k + (all.every((c) => test(f.properties || {}, c, num(c))) ? 1 : 0), 0) };
+        }).filter((pr) => pr.n > 0 || picked[pr.group] === pr.label);
+    }, [presets, picked, conds, features, byName]);
     const wardField = byName.WARD_NO ? "WARD_NO" : byName.WRD_ID ? "WRD_ID" : null;
     const [place, setPlace] = useState("");
     const localities = useMemo(() => (byName.LOCALITY ? [...new Set((features || []).map((f) => f.properties?.LOCALITY)
@@ -281,16 +303,18 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
 
     // A quick filter and a ward are just conditions - shown in the list below,
     // editable like any other.
-    const applyQuick = (label, w = ward) => {
+    const applyQuick = (label) => {
         const pr = presets.find((x) => x.label === label);
-        const cs = pr && label !== preset ? pr.conds.map((c) => ({ ...c })) : [];
-        if (w && wardField) cs.push({ field: wardField, op: "=", value: w });
-        if (place) cs.push({ field: "LOCALITY", op: "=", value: place });
-        setPreset(pr && label !== preset ? label : "");
+        if (!pr) return;
+        const next = { ...picked };
+        if (next[pr.group] === label) delete next[pr.group]; else next[pr.group] = label;
+        const fromPicks = Object.values(next).flatMap((l) =>
+            (presets.find((x) => x.label === l)?.conds || []).map((c) => ({ ...c, pick: l })));
+        setPicked(next);
         setMatch("all");
         setMode("hide");
-        fitNext.current = cs.length > 0;
-        setConds(cs);
+        fitNext.current = true;
+        setConds((cs) => [...cs.filter((c) => !c.pick), ...fromPicks]);
     };
     const applyWard = (w) => {
         setWard(w);
@@ -422,6 +446,7 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
             const p = await r.json();
             if (p.error) throw new Error(p.error);
             setConds(p.conditions || []);
+            setPicked({});
             setMatch(p.match === "any" ? "any" : "all");
             setSort(p.sort?.field ? p.sort : { field: "", order: "desc" });
             setLimit(p.limit || 0);
@@ -520,16 +545,19 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
                     {/* quick filters */}
                     {(presets.length > 0 || wards.length > 0 || localities.length > 0) && (
                         <div className="space-y-1.5">
-                            {[...new Set(presets.map((x) => x.group))].map((g) => (
+                            <p className="text-[10px] leading-snug text-[var(--text-muted)]">
+                                Tap filters from different groups to combine them - e.g. Non-residential + 4+ floors + a ward.
+                            </p>
+                            {[...new Set(counted.map((x) => x.group))].map((g) => (
                                 <div key={g}>
                                     <div className="text-[9.5px] uppercase tracking-[0.08em] text-[var(--text-muted)] mb-0.5">{g}</div>
                                     <div className="flex flex-wrap gap-1">
-                                        {presets.filter((x) => x.group === g).map((x) => (
-                                            <button key={x.label} onClick={() => applyQuick(x.label)}
+                                        {counted.filter((x) => x.group === g).map((x) => (
+                                            <button key={x.label} onClick={() => applyQuick(x.label)} title={x.title}
                                                 className="rounded-full border px-2 py-0.5 text-[10.5px]"
-                                                style={{ borderColor: preset === x.label ? "var(--accent)" : "var(--border-default)",
-                                                         background: preset === x.label ? "var(--accent)" : "var(--surface-2)",
-                                                         color: preset === x.label ? "#04201C" : "var(--text-secondary)" }}>
+                                                style={{ borderColor: picked[g] === x.label ? "var(--accent)" : "var(--border-default)",
+                                                         background: picked[g] === x.label ? "var(--accent)" : "var(--surface-2)",
+                                                         color: picked[g] === x.label ? "#04201C" : "var(--text-secondary)" }}>
                                                 {x.label} <span className="opacity-70">{x.n.toLocaleString()}</span>
                                             </button>
                                         ))}
@@ -583,7 +611,13 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
                                     <input value={c.value ?? ""} onChange={(e) => set({ value: e.target.value })}
                                         placeholder={f?.numeric ? `${fmt(f.min)} – ${fmt(f.max)}` : "value"} className={box} />
                                 )}
-                                <button onClick={() => setConds((cs) => cs.filter((_, j) => j !== i))} title="Remove"
+                                <button onClick={() => {
+                                        // A quick filter's row takes its chip (and its other rows) with it.
+                                        if (c.pick) {
+                                            setPicked((pk) => Object.fromEntries(Object.entries(pk).filter(([, l]) => l !== c.pick)));
+                                            setConds((cs) => cs.filter((x) => x.pick !== c.pick));
+                                        } else setConds((cs) => cs.filter((_, j) => j !== i));
+                                    }} title="Remove"
                                     className="text-[var(--text-muted)] hover:text-[var(--critical)]"><X size={13} /></button>
                             </div>
                         );
@@ -612,7 +646,7 @@ export default function RunQuery({ map, features, version, layers, onApplied, la
                             </>
                         )}
                         {(active || conds.length > 0) && (
-                            <button onClick={() => { setConds([]); setText(""); setSort({ field: "", order: "desc" }); setLimit(0); setSaid(""); setPreset(""); setWard(""); setPlace(""); }}
+                            <button onClick={() => { setConds([]); setText(""); setSort({ field: "", order: "desc" }); setLimit(0); setSaid(""); setPicked({}); setWard(""); setPlace(""); }}
                                 className="text-[11px] text-[var(--text-muted)] hover:text-[var(--critical)] ml-auto">Clear</button>
                         )}
                     </div>
