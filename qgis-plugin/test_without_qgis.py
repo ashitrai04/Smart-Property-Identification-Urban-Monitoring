@@ -463,6 +463,30 @@ def main():
         check("server-side models offer the server catalogue, never a QGIS layer",
               server_models_never_offer_qgis_layers)
 
+        # ---- the drawn area against the chosen image -------------------
+        # Repalle: a 500 m drone image. An area drawn over the same image
+        # loaded WITHOUT its coordinate system lands at 0,0 in pixel units.
+        from building_delineator.gui.panel import aoi_vs_image
+        REP = [80.8330855, 16.0195839, 80.8377817, 16.0241257]
+        def sq(w, s, e, n):
+            return {"type": "Feature", "geometry": {"type": "Polygon",
+                    "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]}}
+
+        def area_checks():
+            _eq(aoi_vs_image(sq(80.834, 16.020, 80.836, 16.022), REP), "inside")
+            _eq(aoi_vs_image(sq(80.82, 16.01, 80.85, 16.03), REP), "partial")
+            _eq(aoi_vs_image(sq(80.0, 15.5, 80.01, 15.51), REP), "outside")
+            # pixel units read as degrees: x up to 8334, y down to -8334
+            _eq(aoi_vs_image(sq(1200, -6000, 5200, -2000), REP), "off-map")
+            _eq(aoi_vs_image(sq(1200, -6000, 5200, -2000), None), "off-map")
+            _eq(aoi_vs_image(sq(80.0, 15.5, 80.01, 15.51), None), "inside")
+            multi = {"type": "Feature", "geometry": {"type": "MultiPolygon", "coordinates": [
+                sq(80.834, 16.020, 80.835, 16.021)["geometry"]["coordinates"],
+                sq(80.836, 16.022, 80.837, 16.023)["geometry"]["coordinates"]]}}
+            _eq(aoi_vs_image(multi, REP), "inside")
+        check("an area is placed against the image: inside, partial, outside, off the map",
+              area_checks)
+
         # ---- the second epoch box, for water change --------------------
         def epoch_b_offers_the_other_layers():
             e = epoch_b_entries(QGIS_RASTERS, "l1")

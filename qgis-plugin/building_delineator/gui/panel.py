@@ -13,6 +13,7 @@ which are the two stages the pipeline really has.
 """
 import base64
 import json
+import math
 import os
 import random
 import re
@@ -74,6 +75,9 @@ RASTER_TASKS = ("landcover", "waterchange")
 # There is no server field for this, so it stays a written-down list - but a
 # short one, and wrong entries fail loudly rather than quietly.
 UPLOAD_TASKS = ("landcover", "waterchange")
+# The finest a clip of a QGIS layer is uploaded at. Land cover reads at about
+# 0.2 m; anything finer is upload time and tunnel limit spent on nothing.
+CLIP_MIN_GSD_M = 0.15
 
 # Tasks that compare two dates and therefore need TWO images chosen, not one.
 # Water change runs the same land-cover model over both and differences the
@@ -300,6 +304,44 @@ def run_title(row):
     """The layer title for a past run: its model, and its image when known."""
     label = re.sub(r"\s*\(2 epochs?\)\s*$", "", str(row.get("taskLabel") or row.get("task") or "Run"))
     return "%s (%s)" % (label, row["imageryName"]) if row.get("imageryName") else label
+
+
+def _coords(geom):
+    """Every (lon, lat) in a Polygon / MultiPolygon GeoJSON geometry."""
+    def walk(c):
+        if c and isinstance(c[0], (int, float)):
+            yield c[0], c[1]
+        else:
+            for x in c or []:
+                yield from walk(x)
+    return list(walk((geom or {}).get("coordinates")))
+
+
+def aoi_vs_image(feature, bounds):
+    """Where a drawn area sits against an image's footprint.
+
+    Returns "off-map" when the area's coordinates are not longitudes and
+    latitudes at all - what an area drawn over a raster with no coordinate
+    system gives, since QGIS lays such a raster out in pixel units at 0,0 -
+    "outside" when it misses the image, "partial" when it runs past its edge
+    and "inside" when it is within it. `bounds` is [west, south, east, north];
+    None skips the image test.
+    """
+    pts = _coords((feature or {}).get("geometry"))
+    if not pts:
+        return "off-map"
+    xs = [x for x, _ in pts]; ys = [y for _, y in pts]
+    w, e, s_, n = min(xs), max(xs), min(ys), max(ys)
+    if not (-180 <= w <= e <= 180 and -90 <= s_ <= n <= 90):
+        return "off-map"
+    if not bounds:
+        return "inside"
+    bw, bs, be, bn = bounds
+    if e <= bw or w >= be or n <= bs or s_ >= bn:
+        return "outside"
+    if w >= bw and e <= be and s_ >= bs and n <= bn:
+        return "inside"
+    return "partial"
 
 
 def imagery_entries(is_raster, qgis_rasters, server_rows):
@@ -898,24 +940,40 @@ class DelineatorPanel(QWidget):
         ulx, uly, lrx, lry = min(xs), max(ys), max(xs), min(ys)
 
         px = lyr.rasterUnitsPerPixelX() or 0.0
+        # Metres per layer unit: 1 in a projected CRS, about 111 km per
+        # degree (narrowing with latitude) in a geographic one. Without this a
+        # layer in degrees reported a "resolution" of 0.0000005.
+        if lyr.crs().isGeographic():
+            lat = (uly + lry) / 2.0
+            m_per_unit = 111320.0 * max(0.1, math.cos(math.radians(lat)))
+        else:
+            m_per_unit = 1.0
+        native_m = px * m_per_unit
         wpx = int(abs(lrx - ulx) / px) if px else 0
         hpx = int(abs(uly - lry) / px) if px else 0
         self._log("Clipping %s (%s) — %d x %d px at %.2f m"
-                  % (lyr.name(), what, wpx, hpx, px))
+                  % (lyr.name(), what, wpx, hpx, native_m))
 
-        # The predict endpoints refuse anything over 8192 px a side, and a
-        # whole-scene clip would be far over. Downsample the clip rather than
-        # fail, and say so - the model works at ~0.2-0.3 m anyway.
+        # Sent no finer than CLIP_MIN_GSD_M. Land cover reads at 20 cm, so a
+        # 3-6 cm drone layer sent as it is costs 10-40 times the upload for
+        # nothing - and a whole 500 m drone clip at 6 cm is over the tunnel's
+        # 100 MB request limit. Coarser layers go as they are. 8192 px a side
+        # stays the hard cap the predict endpoints enforce.
         opts = {"format": "GTiff", "projWin": [ulx, uly, lrx, lry],
                 "projWinSRS": lyr.crs().toWkt(), "bandList": [1, 2, 3],
+                "resampleAlg": "average",
                 "creationOptions": ["COMPRESS=DEFLATE"]}
+        step = px
+        if native_m and native_m < CLIP_MIN_GSD_M:
+            step = px * CLIP_MIN_GSD_M / native_m
         cap = 8192
-        if wpx > cap or hpx > cap:
-            k = cap / float(max(wpx, hpx))
-            opts["width"] = max(1, int(wpx * k))
-            opts["height"] = max(1, int(hpx * k))
-            self._log("   too large for one request — resampled to %d x %d"
-                      % (opts["width"], opts["height"]))
+        if step and max(abs(lrx - ulx), abs(uly - lry)) / step > cap:
+            step = max(abs(lrx - ulx), abs(uly - lry)) / cap
+        if step and step != px:
+            opts["width"] = max(1, int(round(abs(lrx - ulx) / step)))
+            opts["height"] = max(1, int(round(abs(uly - lry) / step)))
+            self._log("   sent at %.2f m (%d x %d px) — the model reads at about 0.2 m"
+                      % (step * m_per_unit, opts["width"], opts["height"]))
 
         clip = os.path.join(tempfile.gettempdir(),
                             "urbanly_clip_%s_%s.tif" % (what, layer_id[:8]))
@@ -923,9 +981,12 @@ class DelineatorPanel(QWidget):
             ds = gdal.Translate(clip, src, **opts)
             if ds is None:
                 raise RuntimeError("GDAL could not clip that area out of the layer")
-            out = {"path": clip, "gt": ds.GetGeoTransform(),
+            gt_ = ds.GetGeoTransform()
+            out = {"path": clip, "gt": gt_,
                    "wkt": ds.GetProjection(), "cw": ds.RasterXSize,
-                   "ch": ds.RasterYSize, "px": px, "layer": lyr}
+                   "ch": ds.RasterYSize, "px": px, "layer": lyr,
+                   # The clip's own pixel, in metres - what the model is told.
+                   "gsd_m": abs(gt_[1]) * m_per_unit}
             ds = None
         except Exception as e:
             self._reset_run_ui()
@@ -1068,7 +1129,7 @@ class DelineatorPanel(QWidget):
 
         try:
             res = client.landcover_predict(clip["path"], server=url,
-                                           gsd=(clip["px"] or None))
+                                           gsd=(clip.get("gsd_m") or None))
         except Exception as e:
             self._reset_run_ui()
             self._log("The server refused the upload: %s" % str(e)[:200])
@@ -1082,7 +1143,7 @@ class DelineatorPanel(QWidget):
             self._log("   server did not send a class map; retrying with overlay…")
             try:
                 res = client.landcover_predict(clip["path"], server=url,
-                                               gsd=(clip["px"] or None),
+                                               gsd=(clip.get("gsd_m") or None),
                                                want_overlay=True, preview_max=256)
             except Exception as e:
                 self._reset_run_ui()
@@ -1439,12 +1500,15 @@ class DelineatorPanel(QWidget):
                           "" if cc is None else "  ·  %g%% cloud" % cc),
                 r.get("date"))
 
-    def _aoi_geojson(self):
+    def _aoi_wgs84(self):
         d = QgsCoordinateTransform(self.canvas.mapSettings().destinationCrs(), WGS84,
                                    QgsProject.instance())
         g = QgsGeometry(self.aoi_geom)
         g.transform(d)
-        return {"type": "Feature", "properties": {}, "geometry": json.loads(g.asJson())}
+        return g
+
+    def _aoi_geojson(self):
+        return {"type": "Feature", "properties": {}, "geometry": json.loads(self._aoi_wgs84().asJson())}
 
     # ── running ─────────────────────────────────────────────────
     def run(self):
@@ -1465,6 +1529,17 @@ class DelineatorPanel(QWidget):
         # QGIS and the server share a machine.
         url = client.resolve(self.server.currentText())
         self.resolved = url
+        if aoi_vs_image(self._aoi_geojson(), None) == "off-map":
+            QMessageBox.information(
+                self, "The area is not on the map",
+                "The area you drew does not have real coordinates - this "
+                "happens when it is drawn over a raster that has no "
+                "coordinate system, which QGIS places at 0,0 in pixel units."
+                + chr(10) + chr(10) +
+                "Load the georeferenced copy of the image (a GeoTIFF that "
+                "opens in the right place over the basemap), draw the area "
+                "over that, and run again.")
+            return
         if self._is_raster():
             # Nothing from the building controls applies, and work_gsd_m in
             # particular must NOT be sent: the server treats an explicit value
@@ -1605,9 +1680,34 @@ class DelineatorPanel(QWidget):
                 self._run_on_qgis_layer(chosen_img[1], url)
                 return
 
+            aoi = self._aoi_geojson()
             if chosen_img:
                 params["imagery_id"] = chosen_img
                 self._log("Imagery: %s" % self.imagery.currentText())
+                row = next((r for r in getattr(self, "_server_rows", [])
+                            if r.get("id") == chosen_img), None)
+                bounds = (row or {}).get("bounds")
+                where = aoi_vs_image(aoi, bounds)
+                if where == "outside":
+                    self._reset_run_ui()
+                    QMessageBox.information(
+                        self, "The area is not over this image",
+                        "The area you drew does not overlap %s, so the model "
+                        "would have nothing to read. Draw the area over the "
+                        "image (Zoom to it in the Imagery list's layer, or "
+                        "load it from the server), or choose Auto."
+                        % (row.get("name") or chosen_img))
+                    return
+                if where == "partial":
+                    # Only the part over the image can be read. Sending the
+                    # whole drawn area makes a small image a "large area"
+                    # run of pieces that each find nothing.
+                    g = self._aoi_wgs84().intersection(
+                        QgsGeometry.fromRect(QgsRectangle(*bounds)))
+                    if not g.isEmpty():
+                        aoi = {"type": "Feature", "properties": {},
+                               "geometry": json.loads(g.asJson())}
+                        self._log("   area trimmed to the image's footprint")
 
             # The second epoch for a server-side comparison. Checked here
             # rather than left to the server, which answers "building change
@@ -1635,8 +1735,7 @@ class DelineatorPanel(QWidget):
                 params["imagery_id_b"] = other
                 self._log("Compare with: %s" % self.imagery_b.currentText())
 
-            self.task = AreaJobTask(url, self.model.currentData(),
-                                    self._aoi_geojson(), params)
+            self.task = AreaJobTask(url, self.model.currentData(), aoi, params)
             self.task.started_job.connect(self._job_started)
             self.task.found.connect(self._add_buildings)
             self.task.note.connect(self._log)
