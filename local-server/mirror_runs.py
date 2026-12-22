@@ -70,6 +70,31 @@ def server(host):
     return url.rstrip("/")
 
 
+def settle(base, r, status):
+    """A run's real state, from the run; written back to the shared list when it changed."""
+    try:
+        d = json.loads(get("%s/area/%s" % (base, r["jobId"]), timeout=60))
+    except Exception:                                            # noqa: BLE001
+        return r, status
+    st = d.get("status")
+    if st not in ("done", "failed", "cancelled"):
+        return r, status
+    feats = (d.get("stats") or {}).get("features")
+    n = d.get("buildings")
+    if n is None and isinstance(feats, dict):
+        n = sum(int(v or 0) for v in feats.values())
+    r = dict(r, status=st, **({"count": n} if n is not None else {}))
+    if st != "done" and d.get("message"):
+        r["why"] = str(d["message"])[:200]
+    try:
+        req = urllib.request.Request(base + "/runs", data=json.dumps(r).encode(), method="POST",
+                                     headers=dict(UA, **{"Content-Type": "application/json"}))
+        urllib.request.urlopen(req, timeout=60).read()
+    except Exception:                                            # noqa: BLE001
+        pass
+    return r, st
+
+
 def mirror(base, dest):
     dest.mkdir(parents=True, exist_ok=True)
     runs = json.loads(get(base + "/runs")).get("runs") or []
@@ -79,6 +104,12 @@ def mirror(base, dest):
         if not jid:
             continue
         status = r.get("status") or ("done" if r.get("count") is not None else "running")
+        if status in ("queued", "running"):
+            # The list is only updated by the browser tab that started a run.
+            # A run started anywhere else (a script, another tab since closed)
+            # stays "running" there for ever, so ask the run itself - and put
+            # the answer back in the shared list for everyone else.
+            r, status = settle(base, r, status)
         index.append({**r, "status": status})
         if status != "done":
             continue
