@@ -2179,7 +2179,13 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             await showChangeVectors(id);
                         // Nothing streamed means this task writes its result at
                         // the end rather than per window. Fetch it.
-                        else if (!featsRef.current.length) await loadResult(id);
+                        // A drone run is straightened AFTER its last window -
+                        // turned to its neighbours' angle and squared - so the
+                        // outlines that streamed in are the raw ones. Swap them
+                        // for the saved result whenever the server did that;
+                        // only a replay used to show the corrected shapes.
+                        else if (!featsRef.current.length
+                                 || (st.align && !st.align.error)) await loadResult(id);
                         /*
                          * The sketches have done their job: the real result
                          * is on the map behind them.
