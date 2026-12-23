@@ -122,8 +122,12 @@ def split_crowns(canopy, res=0.25):
         if n <= 1:
             out.append(_smooth(poly))
             continue
-        ws = cv2.watershed(cv2.cvtColor((m * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR),
-                           np.where(m > 0, lab, 0).astype(np.int32) + (m == 0) * (n + 1))
+        # Markers must be a contiguous int32 image: crowns 1..n, the ground
+        # outside the canopy n+1, and 0 for the canopy still to be claimed.
+        markers = np.where(m > 0, lab, n + 1).astype(np.int32)
+        markers[(m > 0) & (lab == 0)] = 0
+        markers = np.ascontiguousarray(markers)
+        ws = cv2.watershed(cv2.cvtColor((m * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR), markers)
         for g, v in shapes(ws.astype(np.int32), mask=(ws > 0) & (ws <= n), transform=tr):
             p = shape(g).buffer(0)
             if p.geom_type == "MultiPolygon":
