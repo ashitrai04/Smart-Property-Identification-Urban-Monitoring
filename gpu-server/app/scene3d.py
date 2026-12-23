@@ -44,8 +44,9 @@ HOME = os.environ.get("SP_SAM3D_HOME", "").rstrip("/")
 # seconds on an A100, so 300 is a run of roughly 25 minutes on two cards;
 # everything past it stays on the map as a stand-in on its outline.
 MAX_MODELS = int(os.environ.get("SCENE3D_MAX_MODELS", "300"))
-# What one worker needs: measured peak 17.7 GB.
-GPU_FREE_MB = int(os.environ.get("SCENE3D_GPU_FREE_MB", "20000"))
+# A worker peaks at 17.7 GB. With running out of memory now waited out and
+# retried rather than failed, a card with 18.5 GB free is worth starting on.
+GPU_FREE_MB = int(os.environ.get("SCENE3D_GPU_FREE_MB", "18500"))
 MAX_WORKERS = int(os.environ.get("SCENE3D_WORKERS", "2"))
 
 # A crown under this is a shrub or a noise pixel, not a tree worth a model;
