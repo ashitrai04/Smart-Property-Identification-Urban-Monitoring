@@ -877,12 +877,31 @@ def _change_colormaps():
 
 
 TASK_COLORMAPS = {"landcover": landcover.COLORMAP,
+                  # Water detection is the land-cover model keeping only its
+                  # water class; without this entry its tiles were coloured
+                  # with the 5-class table, which has no class 6, and every
+                  # pond drew transparent while the legend said "Water".
+                  "water": landcover.COLORMAP,
                   "waterchange": waterchange.COLORMAP,
                   **_change_colormaps()}
 
 
-def _colormap_for(job):
-    return TASK_COLORMAPS.get(job.get("task"), CLASS_COLORMAP)
+def _colormap_for(job, path=None):
+    """The job's palette: its task's table, else the colour table its own
+    class raster carries (every class raster is written with one), and only
+    then the old 5-class table. A task missing from TASK_COLORMAPS can no
+    longer draw invisible."""
+    cm = TASK_COLORMAPS.get(job.get("task"))
+    if cm is None and path:
+        try:
+            import rasterio
+            with rasterio.open(path) as src:
+                cm = {int(k): tuple(int(c) for c in v) for k, v in src.colormap(1).items()}
+                if src.nodata is not None:
+                    cm[int(src.nodata)] = (0, 0, 0, 0)
+        except Exception:
+            cm = None
+    return cm or CLASS_COLORMAP
 
 
 @app.get("/results/{jid}/classes/{z}/{x}/{y}.png")
@@ -897,7 +916,9 @@ def result_class_tile(jid: str, z: int, x: int, y: int):
     # through a Cloudflare quick tunnel that Mapbox can saturate on its own,
     # and every re-render was competing with the job polling for it. Panning
     # back over ground already seen now costs a file read.
-    key = os.path.join(j["result_dir"], "tiles", str(z), str(x), f"{y}.png")
+    # "tiles2": the first cache held water tiles rendered with the wrong
+    # palette (fully transparent); a new folder redraws them once.
+    key = os.path.join(j["result_dir"], "tiles2", str(z), str(x), f"{y}.png")
     try:
         if os.path.getmtime(key) >= os.path.getmtime(p):
             with open(key, "rb") as fh:
@@ -906,7 +927,7 @@ def result_class_tile(jid: str, z: int, x: int, y: int):
     except OSError:
         pass
 
-    data = imagery.tile(p, z, x, y, colormap=_colormap_for(j))
+    data = imagery.tile(p, z, x, y, colormap=_colormap_for(j, p))
     if data is None:
         return Response(status_code=204)
     try:
