@@ -98,7 +98,15 @@ LAYER_STYLE = {"roads": ("235,100,40", "polygon"),
                # server's key), and buildings the drone survey found that
                # neither satellite date did (grey - not a finding).
                "persistent": ("41,121,255", "polygon"),
-               "not_assessed": ("148,163,184", "polygon")}
+               # Building change v3's "check by eye": neither there nor gone on
+               # the evidence - shown, never a finding.
+               "not_assessed": ("210,210,210", "polygon"),
+               # 3D city model: what its detectors found, drawn flat here (the
+               # 3D scene itself is in the webapp's Mapping view).
+               "trees": ("79,138,60", "polygon"),
+               "vehicles": ("91,127,168", "polygon"),
+               "open_plots": ("201,165,106", "polygon"),
+               "green_cover": ("106,168,79", "polygon")}
 
 # The presets that matter, measured rather than guessed - see PIPELINE.md.
 # "Best" is four resolutions with a 2-vote agreement filter, worth about five

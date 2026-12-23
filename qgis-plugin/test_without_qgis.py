@@ -739,7 +739,7 @@ def main():
           live_feed_reads_both_kinds_of_item)
 
     def building_change_addons_have_colours():
-        _eq(layer_colour("not_assessed"), "148,163,184")
+        _eq(layer_colour("not_assessed"), "210,210,210")
         _eq(layer_colour("persistent", {"persistent": "#2979FF"}), "41,121,255")
     check("building change add-ons: unchanged blue from the key, not assessed grey",
           building_change_addons_have_colours)
