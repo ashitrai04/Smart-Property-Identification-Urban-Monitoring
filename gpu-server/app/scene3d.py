@@ -218,9 +218,10 @@ THING_PROMPTS = {"tree": (4, 400), "car": (4, 30), "truck": (10, 80), "bus": (15
 MAX_TREES = int(os.environ.get("SCENE3D_MAX_TREES", "0"))
 MAX_VEHICLES = int(os.environ.get("SCENE3D_MAX_VEHICLES", "0"))
 # The object finder has a fixed 200 object slots: at most 200 of one kind per
-# chip (100 m x 100 m at 10 cm). Far above town densities (~25 trees a chip in
-# Repalle), but a chip that comes within 10 of it is recorded here and in the
-# run's stats, so a ceiling hit is reported rather than silently losing objects.
+# image it is shown. A chip that comes within 10 of it is looked at again as
+# nine half-size chips at twice the resolution, recursively, so a dense area
+# is never cut off; every such chip is listed here and in the run's stats
+# ("resolved": false only if the image's own resolution stopped the split).
 SAM_SLOTS = 200
 SATURATED = []
 
@@ -248,12 +249,91 @@ def things(src, aoi, buildings=(), cancelled=lambda: False, progress=lambda f: N
     del sd
     m = m.to(dev).eval()
     proc = Sam3Processor(m, resolution=1008, device=dev, confidence_threshold=0.30)
+    src_res = abs(src.transform.a) if src.crs and src.crs.is_projected else THING_RES / 4
+    C = THING_CHIP
+
+    def look(bb, res, kinds, edges, depth):
+        """Run the finder on one chip for `kinds`. A kind that fills the
+        finder's 200 slots is looked at again as 9 overlapping half-size
+        chips read at twice the resolution (real detail from the source, not
+        an upscale), replacing this chip's answer for that kind. Repeats
+        until no chip is full or the source's own resolution is reached.
+
+        edges: (left, top, right, bottom) - drop a mask touching that side,
+        because the neighbouring chip holds it whole."""
+        a = src.read([1, 2, 3], window=from_bounds(*bb, src.transform),
+                     out_shape=(3, C, C), boundless=True, fill_value=0,
+                     resampling=Resampling.average)
+        if a.max() == 0:
+            return []
+        rgb = np.moveaxis(a, 0, -1)
+        if rgb.dtype != np.uint8:
+            rgb = np.clip(rgb / max(np.percentile(rgb, 99), 1) * 255, 0, 255).astype(np.uint8)
+        tr = Affine(res, 0, bb[0], 0, -res, bb[3])
+        out, full = [], []
+        with torch.no_grad():
+            st = proc.set_image(Image.fromarray(np.ascontiguousarray(rgb)))
+            for cls in kinds:
+                amin, amax = THING_PROMPTS[cls]
+                if hasattr(proc, "reset_all_prompts"):
+                    proc.reset_all_prompts(st)
+                st = proc.set_text_prompt(cls, st)
+                ms = st["masks"]
+                sc = st["scores"].detach().cpu().numpy()
+                if len(sc) >= SAM_SLOTS - 10:
+                    can = res / 2 >= src_res * 0.8 and depth < 4
+                    SATURATED.append({"kind": cls, "found": int(len(sc)), "res_m": round(res, 3),
+                                      "chip_xy": [round(bb[0], 1), round(bb[3], 1)],
+                                      "resolved": bool(can)})
+                    print("[scene3d] %s: %d of %d slots in a %.0f m chip at %.0f cm - %s"
+                          % (cls, len(sc), SAM_SLOTS, C * res, res * 100,
+                             "looking again in finer chips" if can else
+                             "already at the image's own resolution"), flush=True)
+                    if can:
+                        full.append(cls)
+                        continue
+                for j in range(len(sc)):
+                    mk = ms[j, 0].detach().cpu().numpy().astype(np.uint8)
+                    cs, _ = cv2.findContours(mk, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    if not cs:
+                        continue
+                    cc = max(cs, key=cv2.contourArea)
+                    if len(cc) < 4:
+                        continue
+                    bx, by, bw, bh = cv2.boundingRect(cc)
+                    if ((bx <= 2 and edges[0]) or (by <= 2 and edges[1]) or
+                            (bx + bw >= C - 2 and edges[2]) or (by + bh >= C - 2 and edges[3])):
+                        continue
+                    pts = [tr * (float(q[0][0]) + .5, float(q[0][1]) + .5) for q in cc]
+                    pg = Polygon(pts).buffer(0).simplify(0.15)
+                    if pg.geom_type == "MultiPolygon":
+                        pg = max(pg.geoms, key=lambda g: g.area)
+                    if pg.is_empty or pg.geom_type != "Polygon" or not (amin <= pg.area <= amax):
+                        continue
+                    if not aoi.contains(pg.centroid):
+                        continue
+                    out.append((cls, pg, float(sc[j])))
+        if full:
+            # 3 x 3 half-size chips, half overlapping, covering this chip.
+            half = C * res / 2
+            for i in range(3):
+                for jj in range(3):
+                    if cancelled():
+                        return out
+                    sx0 = bb[0] + i * half / 2
+                    sy1 = bb[3] - jj * half / 2
+                    sub = (sx0, sy1 - half, sx0 + half, sy1)
+                    se = (i > 0 or edges[0], jj > 0 or edges[1],
+                          i < 2 or edges[2], jj < 2 or edges[3])
+                    out += look(sub, res / 2, full, se, depth + 1)
+        return out
+
     try:
         x0, y0, x1, y1 = aoi.bounds
         W = int((x1 - x0) / THING_RES)
         H = int((y1 - y0) / THING_RES)
-        rows = list(range(0, max(H - THING_CHIP, 0) + THING_STRIDE, THING_STRIDE))
-        cols = list(range(0, max(W - THING_CHIP, 0) + THING_STRIDE, THING_STRIDE))
+        rows = list(range(0, max(H - C, 0) + THING_STRIDE, THING_STRIDE))
+        cols = list(range(0, max(W - C, 0) + THING_STRIDE, THING_STRIDE))
         total, k, found = len(rows) * len(cols), 0, []
         SATURATED.clear()
         for r0 in rows:
@@ -263,52 +343,12 @@ def things(src, aoi, buildings=(), cancelled=lambda: False, progress=lambda f: N
                     return None
                 bx0 = x0 + c0 * THING_RES
                 by1 = y1 - r0 * THING_RES
-                bb = (bx0, by1 - THING_CHIP * THING_RES, bx0 + THING_CHIP * THING_RES, by1)
-                a = src.read([1, 2, 3], window=from_bounds(*bb, src.transform),
-                             out_shape=(3, THING_CHIP, THING_CHIP), boundless=True, fill_value=0,
-                             resampling=Resampling.average)
-                if a.max() == 0:
-                    continue
-                rgb = np.moveaxis(a, 0, -1)
-                if rgb.dtype != np.uint8:
-                    rgb = np.clip(rgb / max(np.percentile(rgb, 99), 1) * 255, 0, 255).astype(np.uint8)
-                tr = Affine(THING_RES, 0, bb[0], 0, -THING_RES, bb[3])
-                with torch.no_grad():
-                    st = proc.set_image(Image.fromarray(np.ascontiguousarray(rgb)))
-                    for cls, (amin, amax) in THING_PROMPTS.items():
-                        if hasattr(proc, "reset_all_prompts"):
-                            proc.reset_all_prompts(st)
-                        st = proc.set_text_prompt(cls, st)
-                        ms = st["masks"]
-                        sc = st["scores"].detach().cpu().numpy()
-                        if len(sc) >= SAM_SLOTS - 10:
-                            SATURATED.append({"kind": cls, "found": int(len(sc)),
-                                              "chip_xy": [round(bb[0], 1), round(bb[3], 1)]})
-                            print("[scene3d] %s: %d of %d object slots used in one chip - "
-                                  "objects may be missing there" % (cls, len(sc), SAM_SLOTS), flush=True)
-                        for j in range(len(sc)):
-                            mk = ms[j, 0].detach().cpu().numpy().astype(np.uint8)
-                            cs, _ = cv2.findContours(mk, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                            if not cs:
-                                continue
-                            cc = max(cs, key=cv2.contourArea)
-                            if len(cc) < 4:
-                                continue
-                            bx, by, bw, bh = cv2.boundingRect(cc)
-                            if ((bx <= 2 and c0 > 0) or (by <= 2 and r0 > 0) or
-                                    (bx + bw >= THING_CHIP - 2 and c0 + THING_CHIP < W) or
-                                    (by + bh >= THING_CHIP - 2 and r0 + THING_CHIP < H)):
-                                continue
-                            pts = [tr * (float(q[0][0]) + .5, float(q[0][1]) + .5) for q in cc]
-                            pg = Polygon(pts).buffer(0).simplify(0.15)
-                            if pg.geom_type == "MultiPolygon":
-                                pg = max(pg.geoms, key=lambda g: g.area)
-                            if pg.is_empty or pg.geom_type != "Polygon" or not (amin <= pg.area <= amax):
-                                continue
-                            if not aoi.contains(pg.centroid):
-                                continue
-                            found.append((cls, pg, float(sc[j])))
+                bb = (bx0, by1 - C * THING_RES, bx0 + C * THING_RES, by1)
+                edges = (c0 > 0, r0 > 0, c0 + C < W, r0 + C < H)
+                found += look(bb, THING_RES, list(THING_PROMPTS), edges, 0)
                 progress(k / max(total, 1))
+        if cancelled():
+            return None
     finally:
         del proc, m
         try:
@@ -316,17 +356,27 @@ def things(src, aoi, buildings=(), cancelled=lambda: False, progress=lambda f: N
         except Exception:
             pass
     # One object per thing, across chip overlaps and across the kinds; what
-    # mostly lies on a building is part of that building's model.
+    # mostly lies on a building is part of that building's model. Indexed, so
+    # thousands of objects stay quick.
     found.sort(key=lambda t: -t[2])
     btree = STRtree(list(buildings)) if buildings else None
-    keep = []
-    for cls, g, scr in found:
+    ftree = STRtree([g for _, g, _ in found]) if found else None
+    kept_ix, keep = set(), []
+    for i, (cls, g, scr) in enumerate(found):
         if btree is not None:
             on_b = sum(g.intersection(buildings[j]).area for j in btree.query(g))
             if on_b > 0.5 * g.area:
                 continue
-        if any(q.intersects(g) and q.intersection(g).area / min(q.area, g.area) > 0.6 for _, q, _ in keep):
+        dup = False
+        for j in ftree.query(g):
+            if j in kept_ix:
+                q = found[j][1]
+                if q.intersects(g) and q.intersection(g).area / min(q.area, g.area) > 0.6:
+                    dup = True
+                    break
+        if dup:
             continue
+        kept_ix.add(i)
         keep.append((cls, g, scr))
     trees = sorted([t for t in keep if t[0] == "tree"], key=lambda t: -t[1].area)[:MAX_TREES or None]
     veh = [t for t in keep if t[0] != "tree"][:MAX_VEHICLES or None]
