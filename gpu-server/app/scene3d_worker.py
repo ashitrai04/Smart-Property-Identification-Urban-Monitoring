@@ -508,6 +508,219 @@ def run_model(inf, image, mask):
     return inf(image, mask, seed=42)
 
 
+# --- trees and vehicles, built from their measurements -----------------------
+#
+# From straight above, a tree is a canopy and a vehicle is a roof: a model
+# rebuilt from that view gave flat mats for trees and floating blobs for
+# cars. So they are built here instead - CPU only, in a second or so each -
+# from what was detected and measured: the crown outline and the surveyed
+# height for a tree, the footprint's size and long axis for a vehicle. Each
+# still wears the drone photograph: a crown its real canopy, a vehicle the
+# real colour of its paint.
+
+def _top_photo(o):
+    """-> (PIL image, crop box) or (None, None)."""
+    from PIL import Image
+    p = os.path.join(WORK, "crops", "%05d" % o["id"], "roof.jpg")
+    if not os.path.exists(p) or not o.get("crop"):
+        return None, None
+    return Image.open(p).convert("RGB"), o["crop"]
+
+
+def _photo_colour(o, poly, inset=0.25):
+    """Median colour of the photograph inside the outline."""
+    from PIL import Image, ImageDraw
+    img, crop = _top_photo(o)
+    if img is None:
+        return None
+    x0, y0, x1, y1 = crop
+    W, H = img.size
+    q = poly.buffer(-inset) if poly.buffer(-inset).area > 0.3 else poly
+    ring = [((x - x0) / (x1 - x0) * W, (y1 - y) / (y1 - y0) * H) for x, y in q.exterior.coords]
+    m = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(m).polygon(ring, fill=255)
+    a = np.asarray(img)[np.asarray(m) > 0]
+    return np.median(a, axis=0) if len(a) > 20 else None
+
+
+def _planar_uv(V, crop):
+    x0, y0, x1, y1 = crop
+    return np.c_[(V[:, 0] - x0) / (x1 - x0), (-V[:, 2] - y0) / (y1 - y0)]
+
+
+def make_tree(o):
+    """Trunk and a clumpy crown shaped by the detected outline, at the
+    surveyed height where there is one, wearing the photographed canopy."""
+    import trimesh
+    from shapely.geometry import Polygon
+    poly = Polygon(o["poly"]).buffer(0)
+    r = max(0.8, math.sqrt(poly.area / math.pi))
+    H = float(o["h_meas"]) if o.get("h_meas") and o["h_meas"] > 1.8 else float(np.clip(2.2 + 1.5 * r, 3.0, 14.0))
+    base = max(1.2, H * 0.32)
+    rect = poly.minimum_rotated_rectangle
+    xy = np.asarray(rect.exterior.coords)[:4]
+    e1, e2 = xy[1] - xy[0], xy[2] - xy[1]
+    a, b = max(np.linalg.norm(e1), 0.6), max(np.linalg.norm(e2), 0.6)
+    ang = math.atan2(e1[1], e1[0])
+    rng = np.random.default_rng(int(o["id"]) * 31 + 7)
+    lumps = []
+    cz = base + (H - base) / 2
+    for k in range(1 + min(4, int(r / 1.5))):
+        sp = trimesh.creation.icosphere(subdivisions=3)
+        rr = 1.0 if k == 0 else rng.uniform(0.45, 0.7)
+        off = np.zeros(3) if k == 0 else np.r_[rng.uniform(-0.45, 0.45), rng.uniform(-0.25, 0.25),
+                                               rng.uniform(-0.45, 0.45)]
+        v = sp.vertices.copy()
+        # a leafy surface: low-frequency bumps along the normal
+        dirs = rng.normal(size=(6, 3)); dirs /= np.linalg.norm(dirs, axis=1)[:, None]
+        bump = sum(np.sin(v @ d * rng.uniform(3, 6) + rng.uniform(0, 6)) for d in dirs) / 6
+        v = v * (1 + 0.10 * bump)[:, None]
+        v = v * rr + off
+        lumps.append(trimesh.Trimesh(v, sp.faces, process=False))
+    crown = trimesh.util.concatenate(lumps)
+    V = crown.vertices.copy()
+    V[:, 0] *= a / 2; V[:, 2] *= b / 2; V[:, 1] *= (H - base) / 2
+    ca, sa = math.cos(ang), math.sin(ang)
+    E, N = V[:, 0] * ca - V[:, 2] * sa, V[:, 0] * sa + V[:, 2] * ca   # plan rotation (x=east, z=north here)
+    c = poly.centroid
+    V = np.c_[E + c.x, V[:, 1] + cz, -(N + c.y)]
+    scene = trimesh.Scene()
+    img, crop = _top_photo(o)
+    if img is not None:
+        # Only the canopy itself: outside the crown outline the photograph is
+        # ground, so it is replaced by the canopy's own median colour and the
+        # crown's flanks do not pick up the road beside the tree.
+        from PIL import Image, ImageDraw
+        Wp, Hp = img.size
+        x0, y0, x1, y1 = crop
+        ring = [((x - x0) / (x1 - x0) * Wp, (y1 - y) / (y1 - y0) * Hp)
+                for x, y in poly.buffer(0.3).exterior.coords]
+        m = Image.new("L", (Wp, Hp), 0)
+        ImageDraw.Draw(m).polygon(ring, fill=255)
+        a = np.asarray(img).copy()
+        inside = np.asarray(m) > 0
+        if inside.sum() > 20:
+            leaf = np.median(a[inside], axis=0)
+            a[~inside] = leaf.astype(np.uint8)
+            img = Image.fromarray(a)
+        mat = trimesh.visual.material.PBRMaterial(baseColorTexture=img, metallicFactor=0.0,
+                                                  roughnessFactor=1.0, doubleSided=True)
+        scene.add_geometry(trimesh.Trimesh(V, crown.faces, visual=trimesh.visual.TextureVisuals(
+            uv=_planar_uv(V, crop), material=mat), process=False), geom_name="crown")
+    else:
+        scene.add_geometry(trimesh.Trimesh(V, crown.faces, vertex_colors=[70, 120, 60, 255],
+                                           process=False), geom_name="crown")
+    tr = 0.10 + 0.035 * r
+    trunk = trimesh.creation.cylinder(radius=tr, height=base + 0.4, sections=10)
+    tv = trunk.vertices.copy()
+    tv = np.c_[tv[:, 0] + c.x, tv[:, 2] + (base + 0.4) / 2, -(tv[:, 1] + c.y)]
+    scene.add_geometry(trimesh.Trimesh(tv, trunk.faces, vertex_colors=[96, 72, 52, 255], process=False),
+                       geom_name="trunk")
+    return scene, H
+
+
+def _box(cx, cy, cz, L, W, Hh, ang, rgb, taper=0.0):
+    """A box (or with `taper`, a trapezoid in profile) in plan rotation `ang`,
+    returned in the viewer frame (east, up, south)."""
+    import trimesh
+    hl, hw = L / 2, W / 2
+    t = taper * hl
+    bot = [(-hl, -hw), (hl, -hw), (hl, hw), (-hl, hw)]
+    top = [(-hl + t, -hw), (hl - t, -hw), (hl - t, hw), (-hl + t, hw)]
+    P = [(x, y, 0.0) for x, y in bot] + [(x, y, Hh) for x, y in top]
+    ca, sa = math.cos(ang), math.sin(ang)
+    V = np.array([[cx + x * ca - y * sa, cz + z, -(cy + x * sa + y * ca)] for x, y, z in P], np.float64)
+    F = np.array([[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+                  [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]])
+    m = trimesh.Trimesh(V, F, process=False)
+    m.fix_normals()
+    m.visual.vertex_colors = np.tile(np.r_[np.clip(rgb, 0, 255), 255], (8, 1)).astype(np.uint8)
+    return m
+
+
+def make_vehicle(o):
+    """A car or a truck on the detected footprint, along its long axis, in
+    the colour of the vehicle in the photograph."""
+    import trimesh
+    from shapely.geometry import Polygon
+    poly = Polygon(o["poly"]).buffer(0)
+    rect = poly.minimum_rotated_rectangle
+    xy = np.asarray(rect.exterior.coords)[:4]
+    e1, e2 = xy[1] - xy[0], xy[2] - xy[1]
+    if np.linalg.norm(e2) > np.linalg.norm(e1):
+        e1, e2 = e2, e1
+    L = float(np.clip(np.linalg.norm(e1), 3.0, 12.0))
+    W = float(np.clip(np.linalg.norm(e2), 1.4, 2.6))
+    ang = math.atan2(e1[1], e1[0])
+    c = rect.centroid
+    paint = _photo_colour(o, poly)
+    paint = np.array([150, 150, 155], float) if paint is None else np.asarray(paint, float)
+    glass = np.array([38, 46, 56], float)
+    dark = np.array([28, 28, 30], float)
+    ca, sa = math.cos(ang), math.sin(ang)
+    at = lambda u: (c.x + u * ca, c.y + u * sa)            # a point along the long axis
+    parts = []
+    if L <= 5.6:                                           # a car
+        wr, body_lo, body_h, cab_h = 0.32, 0.28, 0.55, 0.52
+        parts.append(_box(c.x, c.y, body_lo, L, W, body_h, ang, paint, taper=0.06))
+        cx, cy = at(-0.06 * L)
+        parts.append(_box(cx, cy, body_lo + body_h, 0.52 * L, 0.88 * W, cab_h, ang, glass, taper=0.28))
+        cx, cy = at(-0.06 * L)
+        parts.append(_box(cx, cy, body_lo + body_h + cab_h - 0.04, 0.30 * L, 0.80 * W, 0.05, ang, paint))
+        axles = (0.33 * L, -0.33 * L)
+    else:                                                  # a truck or a bus
+        wr = 0.48
+        cab_l = min(2.2, 0.28 * L)
+        hx, hy = at(L / 2 - cab_l / 2)
+        parts.append(_box(hx, hy, 0.45, cab_l, W, 2.0, ang, paint, taper=0.05))
+        wx, wy = at(L / 2 - 0.05)
+        parts.append(_box(wx, wy, 1.4, 0.1, 0.85 * W, 0.8, ang, glass))
+        bx, by = at(-cab_l / 2)
+        parts.append(_box(bx, by, 0.5, L - cab_l - 0.15, W, 2.5, ang, paint * 0.92))
+        axles = (L / 2 - 0.7, -L / 2 + 1.0)
+    for u in axles:                                        # four wheels
+        for side in (-1, 1):
+            wx, wy = at(u)
+            wx, wy = wx - side * (W / 2 - 0.12) * sa, wy + side * (W / 2 - 0.12) * ca
+            cyl = trimesh.creation.cylinder(radius=wr, height=0.24, sections=16)
+            v = cyl.vertices.copy()                        # axis along the vehicle's width
+            v = np.c_[v[:, 0], v[:, 2], v[:, 1]]           # cylinder axis z -> plan y
+            px, py = v[:, 0], v[:, 1]
+            E, N = px * ca - py * sa, px * sa + py * ca
+            V = np.c_[E + wx, v[:, 2] + wr, -(N + wy)]
+            m = trimesh.Trimesh(V, cyl.faces, process=False)
+            m.visual.vertex_colors = np.tile(np.r_[dark, 255], (len(V), 1)).astype(np.uint8)
+            parts.append(m)
+    scene = trimesh.Scene()
+    scene.add_geometry(trimesh.util.concatenate(parts), geom_name="vehicle")
+    return scene, max(p.vertices[:, 1].max() for p in parts)
+
+
+def props():
+    """Build every tree and vehicle. No GPU, no wait."""
+    objs = [o for o in json.load(open(os.path.join(WORK, "objects.json")))["objects"]
+            if o.get("model") and o["cls"] in ("tree", "vehicle")]
+    log("building %d trees and vehicles" % len(objs))
+    for o in objs:
+        dst = os.path.join(MODELS, "%05d.glb" % o["id"])
+        if os.path.exists(dst[:-4] + ".json"):
+            continue
+        t = time.time()
+        try:
+            scene, h = make_tree(o) if o["cls"] == "tree" else make_vehicle(o)
+            scene.export(dst, file_type="glb")
+            with open(dst[:-4] + ".json", "w") as fh:
+                json.dump({"id": o["id"], "cls": o["cls"], "lon": o["lon"], "lat": o["lat"],
+                           "height_m": round(float(h), 2),
+                           "height_source": "survey" if o.get("h_meas") else "estimate",
+                           "built": "measured", "secs": round(time.time() - t, 2)}, fh)
+        except Exception as e:
+            with open(dst[:-4] + ".err", "w") as fh:
+                fh.write(traceback.format_exc())
+            log("object %d could not be built: %s" % (o["id"], e))
+    log("PROPS_DONE")
+
+
 CLAIM_STALE_S = 900      # a claim older than this belongs to a worker that died
 
 
@@ -547,7 +760,11 @@ def build():
     sys.path.insert(0, os.path.join(REPO, "notebook"))
     from inference import Inference, load_image, load_single_mask
 
-    objs = [o for o in json.load(open(os.path.join(WORK, "objects.json")))["objects"] if o.get("model")]
+    objs = [o for o in json.load(open(os.path.join(WORK, "objects.json")))["objects"]
+            if o.get("model") and o["cls"] == "building"]
+    if not objs:
+        log("WORKER_DONE")
+        return
     try:
         inf = Inference(os.path.join(REPO, "checkpoints", "hf", "pipeline.yaml"), compile=False)
     except Exception as e:
@@ -690,5 +907,7 @@ if __name__ == "__main__":
     os.makedirs(MODELS, exist_ok=True)
     if MODE == "build":
         build()
+    elif MODE == "props":
+        props()
     elif MODE == "enhance":
         enhance()

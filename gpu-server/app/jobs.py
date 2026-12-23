@@ -5616,9 +5616,17 @@ def _run_scene3d(job, img, out_dir):
                    + [{"cls": "vehicle", "geom": p, "score": s} for p, s in veh]
                    + [{"cls": "tree", "geom": g, "score": 1.0}
                       for g in sorted(crowns, key=lambda g: -g.area)])
+        # Buildings go through the 3D model, on the GPU, largest first up to
+        # `max_models`; trees and vehicles are built from their measurements
+        # on the CPU, every one of them.
+        nb = 0
         for i, o in enumerate(objects):
             o["id"] = i
-            o["model"] = i < max_models
+            if o["cls"] == "building":
+                o["model"] = nb < max_models
+                nb += 1
+            else:
+                o["model"] = True
 
         # Real heights where an elevation survey covers this image's date -
         # on Ongole the 2022 drone DSM/DTM. A model rebuilt from a top-down

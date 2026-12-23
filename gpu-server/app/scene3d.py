@@ -243,33 +243,33 @@ def write_crops(src, objects, work):
                "h_meas": o.get("h_meas"),
                "model": bool(o.get("model"))}
         if o.get("model"):
-            npx = int(min(768, max(256, 2 * hs / gsd)))
             bb = (cx - hs, cy - hs, cx + hs, cy + hs)
-            a = src.read([1, 2, 3], window=from_bounds(*bb, src.transform),
-                         out_shape=(3, npx, npx), boundless=True, fill_value=0,
-                         resampling=Resampling.bilinear)
-            rgb = np.transpose(a, (1, 2, 0))
-            if rgb.dtype != np.uint8:
-                rgb = np.clip(rgb / max(np.percentile(rgb, 99), 1) * 255, 0, 255).astype(np.uint8)
-            px = 2 * hs / npx
-            mk = rasterize([(g, 255)], out_shape=(npx, npx),
-                           transform=Affine(px, 0, bb[0], 0, -px, bb[3]), dtype="uint8")
             d = os.path.join(work, "crops", "%05d" % o["id"])
             os.makedirs(d, exist_ok=True)
-            Image.fromarray(np.ascontiguousarray(rgb)).save(os.path.join(d, "image.png"))
-            Image.fromarray(mk, "L").save(os.path.join(d, "0.png"))
-            # The roof photograph, at the image's own resolution: the 3D model
-            # reads a 768 px crop, but the roof it is draped with should be as
-            # sharp as the survey is.
-            if True:                                 # every modelled object wears its own top
-                ntx = int(min(ROOF_TEX_PX, max(256, 2 * hs / gsd)))
+            if o["cls"] == "building":
+                # What the 3D model reads: a 768 px crop and the mask.
+                npx = int(min(768, max(256, 2 * hs / gsd)))
                 a = src.read([1, 2, 3], window=from_bounds(*bb, src.transform),
-                             out_shape=(3, ntx, ntx), boundless=True, fill_value=0,
-                             resampling=Resampling.lanczos)
-                tx = np.transpose(a, (1, 2, 0))
-                if tx.dtype != np.uint8:
-                    tx = np.clip(tx / max(np.percentile(tx, 99), 1) * 255, 0, 255).astype(np.uint8)
-                Image.fromarray(np.ascontiguousarray(tx)).save(os.path.join(d, "roof.jpg"), quality=92)
+                             out_shape=(3, npx, npx), boundless=True, fill_value=0,
+                             resampling=Resampling.bilinear)
+                rgb = np.transpose(a, (1, 2, 0))
+                if rgb.dtype != np.uint8:
+                    rgb = np.clip(rgb / max(np.percentile(rgb, 99), 1) * 255, 0, 255).astype(np.uint8)
+                px = 2 * hs / npx
+                mk = rasterize([(g, 255)], out_shape=(npx, npx),
+                               transform=Affine(px, 0, bb[0], 0, -px, bb[3]), dtype="uint8")
+                Image.fromarray(np.ascontiguousarray(rgb)).save(os.path.join(d, "image.png"))
+                Image.fromarray(mk, "L").save(os.path.join(d, "0.png"))
+            # Every modelled object wears its own top: the photograph at the
+            # image's own resolution - a roof, a canopy, a vehicle's paint.
+            ntx = int(min(ROOF_TEX_PX, max(128, 2 * hs / gsd)))
+            a = src.read([1, 2, 3], window=from_bounds(*bb, src.transform),
+                         out_shape=(3, ntx, ntx), boundless=True, fill_value=0,
+                         resampling=Resampling.lanczos)
+            tx = np.transpose(a, (1, 2, 0))
+            if tx.dtype != np.uint8:
+                tx = np.clip(tx / max(np.percentile(tx, 99), 1) * 255, 0, 255).astype(np.uint8)
+            Image.fromarray(np.ascontiguousarray(tx)).save(os.path.join(d, "roof.jpg"), quality=92)
         out.append(rec)
     with open(os.path.join(work, "objects.json"), "w") as fh:
         json.dump({"objects": out}, fh)
@@ -340,19 +340,30 @@ def build_models(work, n_models, cancelled=lambda: False, progress=lambda f: Non
         except Exception:
             pass
 
+    # Trees and vehicles: built from their measurements, on the CPU, now.
+    props = launch(["props"], "")
+    objs = json.load(open(os.path.join(work, "objects.json"))).get("objects", [])
+    n_bld = sum(1 for o in objs if o.get("model") and o["cls"] == "building")
+
+    def bld_left():
+        md = os.path.join(work, "models")
+        names = set(os.listdir(md))
+        return sum(1 for o in objs if o.get("model") and o["cls"] == "building"
+                   and "%05d.json" % o["id"] not in names and "%05d.err" % o["id"] not in names)
+
     running = {}                                   # gpu -> process
     t0, waited, last_look = time.time(), 0.0, 0.0
     try:
         while True:
             if cancelled():
-                for p in running.values():
+                for p in list(running.values()) + [props]:
                     kill(p)
                 return {"state": "cancelled", **status(work)}
             running = {g: p for g, p in running.items() if p.poll() is None}
             st = status(work)
-            left = n_models - st["done"] - st["failed"]
+            left = bld_left() if n_bld else 0
             progress(min(0.98, (st["done"] + st["failed"]) / max(n_models, 1)))
-            if left <= 0 and not running:
+            if left <= 0 and not running and props.poll() is not None:
                 break
             # More hands while there is work: a card with room and no worker.
             if left > 0 and len(running) < MAX_WORKERS and time.time() - last_look > 20:
@@ -361,10 +372,10 @@ def build_models(work, n_models, cancelled=lambda: False, progress=lambda f: Non
                     if g not in running and len(running) < MAX_WORKERS and left > len(running):
                         running[g] = launch(["build"], g)
             if left > 0 and not running:
-                phase("waiting for a free graphics card - the cards are in use by other work; "
-                      "the run continues by itself when one frees up")
+                phase("waiting for a free graphics card for the buildings - the cards are in use "
+                      "by other work; the run continues by itself when one frees up")
                 waited += 4
-            elif running:
+            elif running or props.poll() is None:
                 phase("building 3D models (%d of %d)" % (st["done"], n_models))
             time.sleep(4)
         st = status(work)
@@ -380,7 +391,7 @@ def build_models(work, n_models, cancelled=lambda: False, progress=lambda f: Non
                 "waited_for_card_s": round(waited),
                 "enhanced": os.path.exists(os.path.join(work, "models", "enhanced.json")), **st}
     finally:
-        for p in running.values():
+        for p in list(running.values()) + [props]:
             if p.poll() is None:
                 kill(p)
 
