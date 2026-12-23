@@ -5571,8 +5571,31 @@ def _run_scene3d(job, img, out_dir):
         aoi = _aoi_in_crs(params.get("aoi"), crs)
         if aoi is None or aoi.is_empty:
             raise ValueError("draw an area first")
-        blds = [g for g in _layer(bdir / "results.gpkg", "buildings", crs)
-                if aoi.contains(g.centroid)]
+        # The buildings with every attribute the delineation run gave them -
+        # record match, ward, land use, floors, the issued fields - so this
+        # run's buildings answer a click exactly as that task's do.
+        bld_rows = []
+        try:
+            import pyogrio
+            bp = bdir / "results.gpkg"
+            if bp.exists() and "buildings" in list(pyogrio.list_layers(str(bp))[:, 0]):
+                bg = gpd.read_file(str(bp), layer="buildings").to_crs(crs)
+                for _, row in bg.iterrows():
+                    g = row.geometry
+                    if g is None or g.is_empty:
+                        continue
+                    if g.geom_type == "MultiPolygon":
+                        g = max(g.geoms, key=lambda q: q.area)
+                    if g.geom_type == "Polygon" and aoi.contains(g.centroid):
+                        pr = {k: (None if (isinstance(v, float) and v != v) else v)
+                              for k, v in row.drop(labels="geometry").items()}
+                        bld_rows.append((g, pr))
+        except Exception as e:                                       # noqa: BLE001
+            print("[scene3d] building attributes unavailable: %s" % e, flush=True)
+            bld_rows = [(g, {"area_m2": round(g.area, 2)})
+                        for g in _layer(bdir / "results.gpkg", "buildings", crs)
+                        if aoi.contains(g.centroid)]
+        blds = [g for g, _ in bld_rows]
 
         # 1b. The 3D step starts on the buildings now, while the rest is found.
         objects = [{"cls": "building", "geom": g, "score": 1.0}
@@ -5621,8 +5644,8 @@ def _run_scene3d(job, img, out_dir):
             _live_geoms(out_dir, [g for _, g, _ in vehs], crs, "vehicles", 0)
 
         sink = _Sink(out_dir / "results.gpkg", crs)
-        if blds:
-            sink.add("buildings", blds, [{"area_m2": round(g.area, 2)} for g in blds])
+        if bld_rows:
+            sink.add("buildings", [g for g, _ in bld_rows], [pr for _, pr in bld_rows])
         if trees:
             sink.add("trees", trees, [{"area_m2": round(g.area, 2)} for g in trees])
         if vehs:
