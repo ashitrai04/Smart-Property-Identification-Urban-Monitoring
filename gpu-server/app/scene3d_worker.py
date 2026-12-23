@@ -696,18 +696,127 @@ def make_vehicle(o):
     return scene, max(p.vertices[:, 1].max() for p in parts)
 
 
+def plain_model(v, f, col):
+    """The 3D model exactly as it came out, fitted to its outline."""
+    import trimesh
+    s = trimesh.Scene()
+    s.add_geometry(trimesh.Trimesh(v, f, vertex_colors=col, process=False), geom_name="model")
+    return s, float(v[:, 1].max())
+
+
+FENCE_POST_GAP = 2.5
+FENCE_H = 1.5
+
+
+def make_fence(o):
+    """An open plot's boundary fence: concrete posts every 2.5 m and three
+    strands of wire between them, as these plots are usually fenced."""
+    import trimesh
+    from shapely.geometry import Polygon
+    poly = Polygon(o["poly"]).buffer(0)
+    if poly.geom_type == "MultiPolygon":
+        poly = max(poly.geoms, key=lambda q: q.area)
+    ring = poly.exterior
+    L = ring.length
+    n = max(4, int(math.ceil(L / FENCE_POST_GAP)))
+    post_rgb = np.array([186, 182, 172], float)
+    wire_rgb = np.array([88, 86, 82], float)
+    parts = []
+    pts = [ring.interpolate(L * k / n) for k in range(n)]
+    for p in pts:                                          # posts
+        parts.append(_box(p.x, p.y, 0.0, 0.14, 0.14, FENCE_H + 0.1, 0.0, post_rgb))
+    for k in range(n):                                     # three strands per bay
+        a, b = pts[k], pts[(k + 1) % n]
+        seg = math.hypot(b.x - a.x, b.y - a.y)
+        if seg < 0.05:
+            continue
+        ang = math.atan2(b.y - a.y, b.x - a.x)
+        mx, my = (a.x + b.x) / 2, (a.y + b.y) / 2
+        for z in (0.45, 0.95, 1.45):
+            parts.append(_box(mx, my, z, seg, 0.025, 0.025, ang, wire_rgb))
+    s = trimesh.Scene()
+    s.add_geometry(trimesh.util.concatenate(parts), geom_name="fence")
+    return s, FENCE_H + 0.1
+
+
+GROUND_RELIEF = {"grass": 0.28, "field": 0.5}     # metres of uneven vegetation
+
+
+def make_ground(o):
+    """Grassland or a field as living ground cover: the outline filled with a
+    gently uneven surface - higher in the middle, down to the ground at the
+    edge - wearing the photograph of that very ground, a touch greener."""
+    import shapely
+    import trimesh
+    from PIL import Image, ImageEnhance
+    from shapely.geometry import MultiPoint, Polygon
+    poly = Polygon(o["poly"]).buffer(0)
+    if poly.geom_type == "MultiPolygon":
+        poly = max(poly.geoms, key=lambda q: q.area)
+    step = max(0.75, math.sqrt(poly.area / 6000.0))
+    rng = np.random.default_rng(int(o["id"]) * 13 + 5)
+    x0, y0, x1, y1 = poly.bounds
+    gx, gy = np.meshgrid(np.arange(x0, x1, step), np.arange(y0, y1, step))
+    gx = gx.ravel() + rng.uniform(-0.3, 0.3, gx.size) * step
+    gy = gy.ravel() + rng.uniform(-0.3, 0.3, gy.size) * step
+    inside = shapely.contains_xy(poly, gx, gy)
+    ring = poly.exterior
+    nb = max(8, int(ring.length / step))
+    edge = np.array([ring.interpolate(ring.length * k / nb).coords[0] for k in range(nb)])
+    pts = np.r_[np.c_[gx[inside], gy[inside]], edge]
+    tris = shapely.delaunay_triangles(MultiPoint(pts))
+    T = [np.asarray(t.exterior.coords)[:3] for t in getattr(tris, "geoms", [])
+         if poly.contains(t.representative_point())]
+    if not T:
+        raise ValueError("ground outline too small to fill")
+    T = np.asarray(T)                                    # (n, 3, 2)
+    flat = np.round(T.reshape(-1, 2), 4)
+    uniq, inv = np.unique(flat, axis=0, return_inverse=True)
+    F = inv.reshape(-1, 3)
+    E, N = uniq[:, 0], uniq[:, 1]
+    d = shapely.distance(shapely.points(E, N), ring)
+    amp = GROUND_RELIEF.get(o["cls"], 0.3)
+    dirs = rng.normal(size=(5, 2))
+    noise = sum(np.sin(E * a + N * b + rng.uniform(0, 6)) for a, b in dirs * 0.9) / 5
+    H = amp * (0.55 + 0.45 * noise) * np.clip(d / 1.5, 0, 1) + 0.03
+    V = np.c_[E, H, -N]
+    # faces up
+    m = trimesh.Trimesh(V, F, process=False)
+    if np.mean(m.face_normals[:, 1]) < 0:
+        F = F[:, ::-1]
+    scene = trimesh.Scene()
+    img, crop = _top_photo(o)
+    if img is not None:
+        img = ImageEnhance.Color(img).enhance(1.25)
+        mat = trimesh.visual.material.PBRMaterial(baseColorTexture=img, metallicFactor=0.0,
+                                                  roughnessFactor=1.0, doubleSided=True)
+        scene.add_geometry(trimesh.Trimesh(V, F, visual=trimesh.visual.TextureVisuals(
+            uv=_planar_uv(V, crop), material=mat), process=False), geom_name="ground")
+    else:
+        scene.add_geometry(trimesh.Trimesh(V, F, vertex_colors=[96, 140, 70, 255], process=False),
+                           geom_name="ground")
+    return scene, float(H.max())
+
+
 def props():
     """Build every tree and vehicle. No GPU, no wait."""
     objs = [o for o in json.load(open(os.path.join(WORK, "objects.json")))["objects"]
-            if o.get("model") and o["cls"] in ("tree", "vehicle")]
-    log("building %d trees and vehicles" % len(objs))
+            if o.get("how") in ("measured", "fence", "ground")]
+    log("building %d fences, ground covers, trees and vehicles" % len(objs))
     for o in objs:
         dst = os.path.join(MODELS, "%05d.glb" % o["id"])
         if os.path.exists(dst[:-4] + ".json"):
             continue
         t = time.time()
         try:
-            scene, h = make_tree(o) if o["cls"] == "tree" else make_vehicle(o)
+            if o.get("how") == "fence":
+                scene, h = make_fence(o)
+            elif o.get("how") == "ground":
+                scene, h = make_ground(o)
+            elif o["cls"] == "tree":
+                scene, h = make_tree(o)
+            else:
+                scene, h = make_vehicle(o)
             scene.export(dst, file_type="glb")
             with open(dst[:-4] + ".json", "w") as fh:
                 json.dump({"id": o["id"], "cls": o["cls"], "lon": o["lon"], "lat": o["lat"],
@@ -761,7 +870,7 @@ def build():
     from inference import Inference, load_image, load_single_mask
 
     objs = [o for o in json.load(open(os.path.join(WORK, "objects.json")))["objects"]
-            if o.get("model") and o["cls"] == "building"]
+            if o.get("how") == "sam3d"]
     if not objs:
         log("WORKER_DONE")
         return
@@ -788,15 +897,15 @@ def build():
                 v, f, col = lighten(as_mesh(out["glb"]), FACES.get(o["cls"], 3000))
                 poly = Polygon(o["poly"])
                 w, ff, iou, th, h = place(v, f, poly)
-                asm, h = as_modelled(w, ff, col, o, o.get("h_meas"))
+                # The model as it came out: its own shape, texture and
+                # proportions, fitted to the outline - the default look.
+                scene, h = plain_model(w, ff, col)
+                scene.export(dst, file_type="glb")
                 if o["cls"] == "building":
-                    # Realistic by default; the model as it came out is kept
-                    # beside it for the map's "As modelled" switch.
-                    real, h = clean_building(w, ff, col, o, o.get("h_meas"))
-                    real.export(dst, file_type="glb")
-                    asm.export(dst[:-4] + "_m.glb", file_type="glb")
-                else:
-                    asm.export(dst, file_type="glb")
+                    # The "Realistic" switch: straight walls on the outline,
+                    # photographed roof, drawn facades, surveyed height.
+                    real, _ = clean_building(w, ff, col, o, o.get("h_meas"))
+                    real.export(dst[:-4] + "_r.glb", file_type="glb")
                 # The .json is written last: the server counts a model as
                 # made only when both files exist.
                 with open(dst[:-4] + ".json", "w") as fh:

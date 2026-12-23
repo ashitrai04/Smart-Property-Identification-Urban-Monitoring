@@ -1236,11 +1236,11 @@ AREA_TASKS = {
                 "check."},
     "scene3d": {"label": "3D city model", "kind": "vector",
                 "note": "The drawn area rebuilt in 3D on the basemap. This "
-                        "platform's own detectors find every building, tree and "
-                        "vehicle - each drawn on the map as it is found - and the "
-                        "largest are then rebuilt as 3D models fitted to their "
-                        "outlines, appearing one by one; the rest stand as raised "
-                        "outlines. Switch to 3D view to tilt and rotate. Best on "
+                        "platform's own detectors find every building, tree, "
+                        "vehicle and open plot - each drawn on the map as it is "
+                        "found - and they are then rebuilt as 3D models fitted to "
+                        "their outlines, appearing one by one; every open plot gets "
+                        "a fence along its boundary. Switch to 3D view to tilt and rotate. Best on "
                         "the drone survey; vehicles need it. Heights are read from "
                         "a top-down photograph, so treat them as approximate. "
                         "About 10 s per model - keep the area to a few hundred "
@@ -1724,7 +1724,7 @@ def area_model(jid: str, name: str):
     import re as _re
     from fastapi.responses import FileResponse
     from config import RESULTS
-    if not _re.fullmatch(r"[A-Za-z0-9_]{1,40}", jid) or not _re.fullmatch(r"\d{5}(_m)?\.glb", name):
+    if not _re.fullmatch(r"[A-Za-z0-9_]{1,40}", jid) or not _re.fullmatch(r"\d{5}(_r)?\.glb", name):
         raise HTTPException(400, "bad model name")
     path = os.path.join(str(RESULTS), jid, "scene3d", "models", name)
     if not os.path.exists(path):

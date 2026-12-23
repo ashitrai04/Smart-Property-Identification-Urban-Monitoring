@@ -5535,7 +5535,7 @@ def _run_scene3d(job, img, out_dir):
     bdir = out_dir / "run_buildings"
     bdir.mkdir(parents=True, exist_ok=True)
     r1 = _patient(jid, "finding buildings", lambda: _run_hisup(
-        job, img, bdir, progress_span=(0.0, 0.32), phase="finding buildings",
+        job, img, bdir, progress_span=(0.0, 0.30), phase="finding buildings",
         live={"dir": out_dir, "kind": "final"}))
     if r1 is None:
         return None
@@ -5546,8 +5546,11 @@ def _run_scene3d(job, img, out_dir):
     tdir = out_dir / "run_trees"
     tdir.mkdir(parents=True, exist_ok=True)
     j2 = dict(job)
-    j2["params"] = dict(params, only_classes=["tree"], vectorize=["tree"])
-    with _ProgressSpan(jid, 0.32, 0.48):
+    # One land-use pass for the trees and the green ground alike: rangeland
+    # (grass, scrub) and agriculture (fields) become ground cover in 3D.
+    j2["params"] = dict(params, only_classes=["tree", "rangeland", "agriculture"],
+                        vectorize=["tree", "rangeland", "agriculture"])
+    with _ProgressSpan(jid, 0.30, 0.44):
         r2 = _patient(jid, "finding trees", lambda: _run_landcover(j2, img, tdir))
     if r2 is None:
         return None
@@ -5579,6 +5582,13 @@ def _run_scene3d(job, img, out_dir):
         blds = [g for g in _layer(bdir / "results.gpkg", "buildings", crs)
                 if aoi.contains(g.centroid)]
         canopy = _layer(tdir / "results.gpkg", "tree", crs)
+        green = []
+        for lname, cls in (("rangeland", "grass"), ("agriculture", "field")):
+            for g in _layer(tdir / "results.gpkg", lname, crs):
+                g = g.intersection(aoi) if not aoi.contains(g) else g
+                for q in (getattr(g, "geoms", None) or [g]):
+                    if q.geom_type == "Polygon" and q.area >= 25:
+                        green.append((cls, q.simplify(0.3)))
         _phase(jid, "separating trees")
         crowns = [c for c in S3.split_crowns(canopy) if aoi.contains(c.centroid)]
         if blds:
@@ -5591,7 +5601,7 @@ def _run_scene3d(job, img, out_dir):
 
         # 3. Vehicles: the parking bundle's vehicle detector, tile by tile.
         _phase(jid, "finding vehicles")
-        with _ProgressSpan(jid, 0.48, 0.56):
+        with _ProgressSpan(jid, 0.44, 0.50):
             veh, veh_why = _patient(jid, "finding vehicles", lambda: S3.vehicles(
                 src, aoi, cancelled=lambda: _cancelled(jid),
                 progress=lambda f: _progress(jid, f))) or (None, "")
@@ -5599,6 +5609,20 @@ def _run_scene3d(job, img, out_dir):
             return None
         if veh:
             _live_geoms(out_dir, [p for p, _ in veh], crs, "vehicles", 0)
+        if green:
+            _live_geoms(out_dir, [g for _, g in green], crs, "green_cover", 0, simplify_m=0.3)
+
+        # 4. Open plots: this platform's open plot model; each gets a fence
+        # along its boundary in the 3D scene.
+        _phase(jid, "finding open plots")
+        odir = out_dir / "run_openplots"
+        odir.mkdir(parents=True, exist_ok=True)
+        with _ProgressSpan(jid, 0.50, 0.56):
+            r4 = _patient(jid, "finding open plots", lambda: _run_openplot(job, img, odir))
+        plots = [g for g in _layer(odir / "results.gpkg", "open_plots", crs)
+                 if aoi.contains(g.representative_point()) and g.area >= 20] if r4 is not None else []
+        if plots:
+            _live_geoms(out_dir, plots, crs, "open_plots", 0, simplify_m=0.2)
 
         sink = _Sink(out_dir / "results.gpkg", crs)
         if blds:
@@ -5608,6 +5632,11 @@ def _run_scene3d(job, img, out_dir):
         if veh:
             sink.add("vehicles", [p for p, _ in veh],
                      [{"area_m2": round(p.area, 2), "score": round(s, 3)} for p, s in veh])
+        if plots:
+            sink.add("open_plots", plots, [{"area_m2": round(g.area, 1)} for g in plots])
+        if green:
+            sink.add("green_cover", [g for _, g in green],
+                     [{"cover": c, "area_m2": round(g.area, 1)} for c, g in green])
 
         # 4. Every object, largest buildings first, then vehicles, then
         # trees; the first `max_models` are rebuilt in 3D.
@@ -5615,18 +5644,28 @@ def _run_scene3d(job, img, out_dir):
                     for g in sorted(blds, key=lambda g: -g.area)]
                    + [{"cls": "vehicle", "geom": p, "score": s} for p, s in veh]
                    + [{"cls": "tree", "geom": g, "score": 1.0}
-                      for g in sorted(crowns, key=lambda g: -g.area)])
-        # Buildings go through the 3D model, on the GPU, largest first up to
-        # `max_models`; trees and vehicles are built from their measurements
-        # on the CPU, every one of them.
-        nb = 0
+                      for g in sorted(crowns, key=lambda g: -g.area)]
+                   + [{"cls": "openplot", "geom": g, "score": 1.0} for g in plots]
+                   + [{"cls": c, "geom": g, "score": 1.0} for c, g in green])
+        # Every building, vehicle and tree within `max_models` - largest
+        # buildings first - is rebuilt by the 3D model on the GPU, keeping
+        # the shape and texture it generates. Trees and vehicles past that
+        # are built from their measurements on the CPU so nothing is missing;
+        # buildings past it stand as raised outlines. Each open plot gets a
+        # fence along its boundary.
+        cap = max_models
         for i, o in enumerate(objects):
             o["id"] = i
-            if o["cls"] == "building":
-                o["model"] = nb < max_models
-                nb += 1
+            if o["cls"] == "openplot":
+                o["how"] = "fence"
+            elif o["cls"] in ("grass", "field"):
+                o["how"] = "ground"
+            elif cap > 0:
+                o["how"] = "sam3d"
+                cap -= 1
             else:
-                o["model"] = True
+                o["how"] = None if o["cls"] == "building" else "measured"
+            o["model"] = o["how"] is not None
 
         # Real heights where an elevation survey covers this image's date -
         # on Ongole the 2022 drone DSM/DTM. A model rebuilt from a top-down
@@ -5668,6 +5707,7 @@ def _run_scene3d(job, img, out_dir):
     # 5. The 3D step, in its own environment. Our detectors are dropped first
     # so the card they were on has room for it.
     n_models = sum(1 for o in objects if o["model"])
+    n_sam = sum(1 for o in objects if o.get("how") == "sam3d")
     free_vram()
     _phase(jid, "building 3D models")
     with _ProgressSpan(jid, 0.58, 0.995):
@@ -5677,16 +5717,22 @@ def _run_scene3d(job, img, out_dir):
     if res3d.get("state") == "cancelled":
         return None
 
-    counts = {"buildings": len(blds), "trees": len(crowns), "vehicles": len(veh)}
+    counts = {"buildings": len(blds), "trees": len(crowns), "vehicles": len(veh),
+              "open_plots": len(plots),
+              "grassland": sum(1 for c, _ in green if c == "grass"),
+              "fields": sum(1 for c, _ in green if c == "field")}
     stats = {
         "model": "scene3d", "features": counts, "objects": len(objects),
         "modelled": n_models, "scene3d": res3d,
         "gsd": (r1.get("stats") or {}).get("gsd"),
-        "note": ("Every building, tree and vehicle was found by this platform's own "
-                 "detectors; the largest %d were rebuilt as 3D models fitted to their "
-                 "outlines, and the rest stand on the map as raised outlines. Heights "
-                 "come from the 3D model's reading of a top-down photograph, so treat "
-                 "them as approximate." % n_models),
+        "note": ("Every building, tree, vehicle and open plot was found by this "
+                 "platform's own detectors. %d objects were rebuilt as 3D models fitted to "
+                 "their outlines; trees and vehicles past that were built from their "
+                 "measurements, and each open plot has a fence along its boundary. Heights "
+                 "come from the 3D model's reading of a top-down photograph (the Realistic "
+                 "view uses the elevation survey where one covers the date), so treat them "
+                 "as approximate; the Realistic view's windows are drawn, not observed."
+                 % n_sam),
     }
     stats["heights"] = hstat
     if veh_why:

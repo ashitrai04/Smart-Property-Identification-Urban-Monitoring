@@ -241,12 +241,15 @@ def write_crops(src, objects, work):
                         round(cx + hs - c.x, 3), round(cy + hs - c.y, 3)],
                # measured from the elevation survey where one covers it
                "h_meas": o.get("h_meas"),
-               "model": bool(o.get("model"))}
-        if o.get("model"):
+               "model": bool(o.get("model")),
+               # how it is made: "sam3d" (the 3D model, GPU), "measured" (built
+               # from its outline and height, CPU), "fence" (an open plot's)
+               "how": o.get("how")}
+        if o.get("how") in ("sam3d", "measured", "ground"):
             bb = (cx - hs, cy - hs, cx + hs, cy + hs)
             d = os.path.join(work, "crops", "%05d" % o["id"])
             os.makedirs(d, exist_ok=True)
-            if o["cls"] == "building":
+            if o.get("how") == "sam3d":
                 # What the 3D model reads: a 768 px crop and the mask.
                 npx = int(min(768, max(256, 2 * hs / gsd)))
                 a = src.read([1, 2, 3], window=from_bounds(*bb, src.transform),
@@ -262,7 +265,7 @@ def write_crops(src, objects, work):
                 Image.fromarray(mk, "L").save(os.path.join(d, "0.png"))
             # Every modelled object wears its own top: the photograph at the
             # image's own resolution - a roof, a canopy, a vehicle's paint.
-            ntx = int(min(ROOF_TEX_PX, max(128, 2 * hs / gsd)))
+            ntx = int(min(ROOF_TEX_PX if o.get("how") != "ground" else 1536, max(128, 2 * hs / gsd)))
             a = src.read([1, 2, 3], window=from_bounds(*bb, src.transform),
                          out_shape=(3, ntx, ntx), boundless=True, fill_value=0,
                          resampling=Resampling.lanczos)
@@ -340,15 +343,16 @@ def build_models(work, n_models, cancelled=lambda: False, progress=lambda f: Non
         except Exception:
             pass
 
-    # Trees and vehicles: built from their measurements, on the CPU, now.
+    # Fences, and trees and vehicles past the model limit: built from their
+    # measurements, on the CPU, now.
     props = launch(["props"], "")
     objs = json.load(open(os.path.join(work, "objects.json"))).get("objects", [])
-    n_bld = sum(1 for o in objs if o.get("model") and o["cls"] == "building")
+    n_bld = sum(1 for o in objs if o.get("how") == "sam3d")
 
     def bld_left():
         md = os.path.join(work, "models")
         names = set(os.listdir(md))
-        return sum(1 for o in objs if o.get("model") and o["cls"] == "building"
+        return sum(1 for o in objs if o.get("how") == "sam3d"
                    and "%05d.json" % o["id"] not in names and "%05d.err" % o["id"] not in names)
 
     running = {}                                   # gpu -> process
@@ -372,7 +376,7 @@ def build_models(work, n_models, cancelled=lambda: False, progress=lambda f: Non
                     if g not in running and len(running) < MAX_WORKERS and left > len(running):
                         running[g] = launch(["build"], g)
             if left > 0 and not running:
-                phase("waiting for a free graphics card for the buildings - the cards are in use "
+                phase("waiting for a free graphics card for the 3D models - the cards are in use "
                       "by other work; the run continues by itself when one frees up")
                 waited += 4
             elif running or props.poll() is None:
@@ -415,6 +419,6 @@ def scene_payload(work):
     enh = os.path.join(md, "enhanced.json")
     version = json.load(open(enh)).get("version", 2) if os.path.exists(enh) else 1
     return {"objects": [{k: o.get(k) for k in ("id", "cls", "area_m2", "ring", "lon", "lat",
-                                              "model", "h_meas")}
+                                              "model", "h_meas", "how")}
                         for o in objs],
             "models": models, "version": version}
