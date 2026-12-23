@@ -2237,8 +2237,12 @@ export default function Mapping() {
                                 {aoiMin ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
                             </button>
                         </div>
-                        {!aoiMin && (
-                            <div className="min-h-0 flex-1 overflow-y-auto p-3">
+                        {/* Minimising HIDES the body, it does not remove it. Removing it
+                            unmounted the model panel, which stopped following the run,
+                            dropped its layers from the map and lost every selection - when
+                            all the operator wanted was more map to look at. */}
+                        <div className="min-h-0 flex-1 overflow-y-auto p-3"
+                             style={aoiMin ? { display: "none" } : undefined}>
                                 {drawMode ? (
                                     <div className="space-y-2">
                                         <div className="flex items-start gap-2 rounded-[6px] px-2.5 py-2"
@@ -2294,8 +2298,7 @@ export default function Mapping() {
                                 )}
                                 <Divider />
                                 <AreaModelPanel map={mapRef.current} aoiFeatures={aoiFeatures} />
-                            </div>
-                        )}
+                        </div>
                     </div>
                 </Draggable>
 
