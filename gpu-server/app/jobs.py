@@ -2172,6 +2172,29 @@ def _run_roadnet(job, img, out_dir, version=None, *, params_override=None,
                     # worse outcome than a slightly blobbier road.
                     print("[roadnet] neat render failed, keeping the first "
                           "stage: %s: %s" % (type(e).__name__, e), flush=True)
+            # Junctions: the road package's own last step (fix_junctions.py,
+            # taken as delivered). A wide road came out as several centrelines
+            # at a junction - triangles, zig-zags, a strip per short piece; this
+            # draws a main road as one strip straight through its junctions,
+            # runs side roads on until they meet it, and takes widths away from
+            # the swollen junction surface. Same weights, same earlier stages.
+            # On any failure the render above is kept: it is a usable result.
+            if len(L) and params.get("junctions", True) not in (False, 0, "false", "off"):
+                try:
+                    import fix_junctions as _FJ
+                    C, P = _FJ.fix_junctions(
+                        L[["geometry", "width_m"]].copy(),
+                        log=lambda *a: print("[roadnet] junctions:", *a, flush=True))
+                    if len(C):
+                        C = C.copy()
+                        C["length_m"] = C.geometry.length
+                        L = C
+                        if len(P):
+                            S = P
+                        applied += "+fix_junctions"
+                except Exception as e:
+                    print("[roadnet] junction step failed, keeping the render: "
+                          "%s: %s" % (type(e).__name__, e), flush=True)
             # Zeroing the probability outside the AOI is not enough on its own.
             # A centreline that runs along the boundary is re-centred on the
             # middle of its road and then simplified, which can nudge a point
@@ -4095,6 +4118,49 @@ def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
     }
 
 
+def _change_v3(job, t1, t2, params, out_dir, post_filter=None):
+    """Building change v3 - each building looked up in the other year. See
+    bldgchange_v3.py. Returns the dict _run_buildingchange writes from, the
+    same shape the other two methods return."""
+    import shapely.wkt
+    import bldgchange_v3 as BV3
+    jid = job["id"]
+    started = time.time()
+    free_vram()
+    _phase(jid, "finding every building on both dates and looking each one up in the other")
+    gdf, st = BV3.run(t1, t2, params.get("aoi"), out_dir,
+                      progress=lambda f: _progress(jid, 0.05 + 0.80 * f),
+                      cancelled=lambda: _cancelled(jid))
+    if gdf is None:
+        return None
+    gdf = gdf.reset_index(drop=True)
+    if post_filter is not None and len(gdf):
+        gdf = post_filter(gdf)
+    gdf = gdf.reset_index(drop=True)
+    kinds = ("PERSISTENT", "EXPANDED", "DEMOLISHED", "NEW_CONSTRUCTION", "REDUCED",
+             "REDEVELOPED", "NOT_ASSESSED")
+    counts = {k: (int((gdf["change_type"] == k).sum()) if len(gdf) else 0) for k in kinds}
+    t1_polys = [shapely.wkt.loads(w) for w, ct in
+                zip(gdf.get("outline_2017", []), gdf.get("change_type", []))
+                if ct != "NEW_CONSTRUCTION" and isinstance(w, str) and w]
+    t2_polys = [g for g, ct in zip(gdf.geometry, gdf.get("change_type", [])) if ct != "DEMOLISHED"]
+    med = st.get("median_shift_m") or [0.0, 0.0]
+    return {
+        "changes": gdf, "crs": gdf.crs, "px_m": 0.30, "chunks": 0,
+        "t1": t1_polys, "t2": t2_polys,
+        "shift_dx_m": med[0], "shift_dy_m": med[1],
+        "has_nir_t2": False, "counts": counts,
+        "elapsed_s": round(time.time() - started, 1),
+        "date_t2": t2.get("captured"),
+        "applied": "rectangle_lookup_v3",
+        "vector_stats": {
+            "shift_source": "per building",
+            "v3": {k: st.get(k) for k in ("version", "weights", "corrected",
+                                         "failed_windows", "images", "median_shift_m")},
+        },
+    }
+
+
 def _run_buildingchange(job, img, out_dir):
     """Instance-matched building change across two epochs.
 
@@ -4216,8 +4282,15 @@ def _run_buildingchange(job, img, out_dir):
     # regulariser, same seam repair, same size floor - that produces the
     # footprints the map draws. "raster" is the original suite path, kept so
     # a published run can be reproduced exactly.
-    method = str(params.get("method") or "vector").strip().lower()
-    if method in ("vector", "delineation"):
+    # v3 - each building looked up in the other year - is the default
+    # wherever its package is installed; "vector" and "raster" stay reachable.
+    import bldgchange_v3 as _BV3
+    method = str(params.get("method") or ("v3" if _BV3.available()[0] else "vector")).strip().lower()
+    if method == "v3":
+        res = _change_v3(job, t1, t2, params, out_dir, post_filter=_post)
+        if res is None:
+            return None
+    elif method in ("vector", "delineation"):
         res = _change_vector(job, t1, t2, params, out_dir, post_filter=_post)
         if res is None:
             return None
@@ -4257,14 +4330,15 @@ def _run_buildingchange(job, img, out_dir):
     # it is also by far the largest layer, and it is what makes a download
     # of a whole block slow.
     want = params.get("vectorize")
-    names = (["new", "demolished", "expanded", "reduced", "redeveloped"]
+    names = (["new", "demolished", "expanded", "reduced", "redeveloped", "not_assessed"]
              if want is None
              else [] if want in (False, 0, "none", []) else [str(n) for n in want])
     for name in names:
         ctype = {"new": "NEW_CONSTRUCTION", "demolished": "DEMOLISHED",
                  "expanded": "EXPANDED", "persistent": "PERSISTENT",
                  "reduced": "REDUCED",
-                 "redeveloped": "REDEVELOPED"}.get(name)
+                 "redeveloped": "REDEVELOPED",
+                 "not_assessed": "NOT_ASSESSED"}.get(name)
         if ctype is None or not len(gdf):
             continue
         sub = gdf[gdf["change_type"] == ctype]
@@ -4287,7 +4361,9 @@ def _run_buildingchange(job, img, out_dir):
                   "match_score": _num(r.match_score) or 0.0,
                   "ndvi_t2": _num(r.ndvi_t2),
                   "epoch": str(r.epoch), "source": str(r.source),
-                  "note": BC.CLASSES[BC.TYPE_TO_ID[ctype]][2],
+                  # v3 says per building why it decided what it did.
+                  "note": (getattr(r, "v3_note", None)
+                           or BC.CLASSES[BC.TYPE_TO_ID[ctype]][2]),
                   # Empty dict where this row was not measured - a sampled
                   # persistent layer carries heights on some rows and not
                   # others, and a missing column reads better than a zero.
@@ -4339,6 +4415,7 @@ def _run_buildingchange(job, img, out_dir):
         "expanded": c["EXPANDED"], "persistent": c["PERSISTENT"],
         "reduced": c.get("REDUCED", 0),
         "redeveloped": c.get("REDEVELOPED", 0),
+        "not_assessed": c.get("NOT_ASSESSED", 0),
         "area_new_m2": round(float(gdf[gdf.change_type == "NEW_CONSTRUCTION"].area_sqm.sum()) if len(gdf) else 0.0, 1),
         "area_demolished_m2": round(float(gdf[gdf.change_type == "DEMOLISHED"].area_sqm.sum()) if len(gdf) else 0.0, 1),
         "coreg_shift_m": [res["shift_dx_m"], res["shift_dy_m"]],
@@ -4515,6 +4592,8 @@ def run_job(job):
             res = _run_openplot(job, img, out_dir)
         elif job["task"] == "parking":
             res = _run_parking(job, img, out_dir)
+        elif job["task"] == "scene3d":
+            res = _run_scene3d(job, img, out_dir)
         elif job["task"] == "pothole":
             res = _run_pothole(job, img, out_dir)
         elif job["task"] == "refine":
@@ -4542,10 +4621,50 @@ def run_job(job):
             db.update_job(jid, status="cancelled", message="cancelled",
                           finished=time.time())
             return
+        if gpu.is_oom(e) and _oom_tries.get(jid, 0) < OOM_RETRIES:
+            # The card is shared: another user filling it is not this job's
+            # fault. Put it back in the queue (any server may take it) and
+            # make this server wait a little before claiming again, instead
+            # of recording a failure the user would have to resume by hand.
+            _oom_tries[jid] = _oom_tries.get(jid, 0) + 1
+            print("[worker] %s ran out of GPU memory (try %d of %d); back in "
+                  "the queue" % (jid, _oom_tries[jid], OOM_RETRIES), flush=True)
+            db.update_job(jid, status="queued", owner="", progress=0,
+                          message="waiting for GPU memory (the card is shared)")
+            _backoff[0] = time.time() + 90
+            return
         traceback.print_exc()
         db.update_job(jid, status="failed", message=str(e)[:500], finished=time.time())
     finally:
         gpu.release()
+
+
+# A shared card can be full for minutes at a time. Jobs that hit that are
+# queued again rather than failed, and a server does not take a new job while
+# its card has less than SP_MIN_FREE_GB free (its own cached blocks count as
+# free - they are released before the next job loads).
+OOM_RETRIES = int(os.environ.get("SP_OOM_RETRIES", "8"))
+MIN_FREE_GB = float(os.environ.get("SP_MIN_FREE_GB", "2"))
+_oom_tries = {}
+_backoff = [0.0]
+
+
+def _room_on_card():
+    """(enough, free_gb). Never raises; on a CPU box always enough."""
+    try:
+        import torch
+        if not torch.cuda.is_available() or os.environ.get("SEG_DEVICE", "").startswith("cpu"):
+            return True, None
+        i = torch.cuda.current_device()
+        want = os.environ.get("SEG_DEVICE", "")
+        if want.startswith("cuda:"):
+            i = int(want.split(":", 1)[1])
+        free, _ = torch.cuda.mem_get_info(i)
+        free += torch.cuda.memory_reserved(i) - torch.cuda.memory_allocated(i)
+        gb = free / 2**30
+        return gb >= MIN_FREE_GB, round(gb, 2)
+    except Exception:                                        # noqa: BLE001
+        return True, None
 
 
 def worker():
@@ -4557,8 +4676,36 @@ def worker():
     raised inside run_job's `finally`. A job that fails is recorded as failed
     and the next one starts.
     """
+    last_sweep = 0.0
+    waiting = False
     while not _stop.is_set():
         try:
+            # Once a minute: free the jobs of any server that has stopped, so
+            # a crash never leaves a piece of a large area waiting for ever.
+            if time.time() - last_sweep > 60:
+                last_sweep = time.time()
+                try:
+                    back = db.requeue_orphans()
+                    if back:
+                        print("[worker] requeued %d job(s) from stopped servers: %s"
+                              % (len(back), ", ".join(back[:8])), flush=True)
+                except Exception as e:                       # noqa: BLE001
+                    print("[worker] orphan sweep failed: %s" % e, flush=True)
+            if time.time() < _backoff[0]:
+                _stop.wait(5)
+                continue
+            ok, free_gb = _room_on_card()
+            if not ok:
+                if not waiting:
+                    print("[worker] card has %.1f GB free (< %.1f); waiting before "
+                          "taking a job" % (free_gb, MIN_FREE_GB), flush=True)
+                waiting = True
+                _stop.wait(30)
+                continue
+            if waiting:
+                print("[worker] card has %.1f GB free again; taking jobs" % free_gb,
+                      flush=True)
+                waiting = False
             job = db.next_queued()
             if job:
                 run_job(job)
@@ -4654,15 +4801,20 @@ _KEEPS = {
     "segment": ("inference", "fusion"),
     "fusion": ("inference", "fusion"),
     "refine": ("fusion",),
-    "hisup": ("buildings",),
+    # Every network a task uses stays resident between jobs. Keeping only some
+    # reloaded them from disk on every tile of a district run: about 2 GB of
+    # SAM for buildings, and two of land cover's three models.
+    "hisup": ("buildings", "bldgchange_arch"),
     "roadnet": ("roadnet",), "roadnet_v2": ("roadnet",), "roadnet_param": ("roadnet",),
-    "landcover": ("landcover",),
-    "waterchange": ("landcover",),
-    "buildingchange": ("bldgchange_arch",),
-    "vegchange": ("landcover",),
+    "landcover": ("landcover", "roadnet", "buildings_dino"),
+    "water": ("landcover", "roadnet", "buildings_dino"),
+    "roadchange": ("roadnet",),
+    "waterchange": ("landcover", "roadnet", "buildings_dino"),
+    "buildingchange": ("bldgchange_arch", "buildings"),
+    "vegchange": ("landcover", "roadnet", "buildings_dino"),
     "openplot": ("openplot",),
     "parking": ("parking",),
-    "pothole": ("pothole",),
+    "pothole": ("pothole", "inference"),
 }
 
 
@@ -5382,6 +5534,253 @@ def _run_openplot(job, img, out_dir):
                                 "instead. Every plot says which, in "
                                 "`boundary`.")) if reg_tally else
                                 {"state": "off"}}}
+
+
+class _ProgressSpan:
+    """Map a sub-run's own 0..1 onto a slice of this job's bar.
+
+    For a task called from inside another that has no `progress_span` of its
+    own: without this the bar runs to the end once per sub-run and starts
+    again. One job runs at a time in this process, so swapping the module's
+    progress function for the duration is safe.
+    """
+
+    def __init__(self, jid, lo, hi):
+        self.jid, self.lo, self.hi = jid, lo, hi
+
+    def __enter__(self):
+        g = globals()
+        self.orig = g["_progress"]
+        orig, jid, lo, hi = self.orig, self.jid, self.lo, self.hi
+        g["_progress"] = lambda j, p: orig(j, lo + (hi - lo) * min(max(p, 0.0), 1.0)
+                                           if j == jid else p)
+        return self
+
+    def __exit__(self, *a):
+        globals()["_progress"] = self.orig
+
+
+def _patient(jid, label, fn):
+    """Run one step of a 3D city model job, waiting out a full card.
+
+    The cards are shared: someone else's work filling one is not this job
+    failing. Out of memory frees what this process holds, waits - longer
+    each time, up to two minutes - and runs the step again; anything else is
+    a real error and is raised. Cancelling the job ends the wait.
+    """
+    wait = 20
+    while True:
+        try:
+            return fn()
+        except Exception as e:                                       # noqa: BLE001
+            t = (type(e).__name__ + " " + str(e)).lower()
+            if "out of memory" not in t and "outofmemory" not in t:
+                raise
+            if _cancelled(jid):
+                return None
+            free_vram()
+            try:
+                import torch
+                torch.cuda.empty_cache()
+            except Exception:                                        # noqa: BLE001
+                pass
+            _phase(jid, "%s: waiting for room on the graphics card (in use by other work)" % label)
+            print("[scene3d] %s: card full, retrying in %d s" % (label, wait), flush=True)
+            time.sleep(wait)
+            wait = min(120, wait * 2)
+
+
+def _run_scene3d(job, img, out_dir):
+    """3D city model of the drawn area. See scene3d.py.
+
+    Buildings come from this platform's building delineation and open plots
+    from its open plot model; trees, cars, trucks and buses are found by
+    name with the object finder. Every object is streamed to the map as it
+    is found, then rebuilt by the 3D model - its own shape, texture and
+    proportions - fitted to its outline. Each open plot gets a fence.
+
+    The 3D step does not wait for the other detectors: it starts on the
+    buildings as soon as they are found, and the rest join its list.
+    """
+    import threading
+    import scene3d as S3
+    jid = job["id"]
+    params = job.get("params") or {}
+    max_models = int(params.get("max_models") or S3.MAX_MODELS)
+    work = out_dir / "scene3d"
+    work.mkdir(parents=True, exist_ok=True)
+    final_flag = work / "objects.final"
+    if final_flag.exists():
+        final_flag.unlink()
+
+    def _layer(path, name, crs):
+        try:
+            import pyogrio
+            if not path.exists() or name not in list(pyogrio.list_layers(str(path))[:, 0]):
+                return []
+            g = gpd.read_file(str(path), layer=name).to_crs(crs)
+        except Exception as e:                                       # noqa: BLE001
+            print("[scene3d] could not read %s/%s: %s" % (path, name, e), flush=True)
+            return []
+        out = []
+        for x in g.geometry:
+            if x is None or x.is_empty:
+                continue
+            if x.geom_type == "MultiPolygon":
+                out.extend(p for p in x.geoms if not p.is_empty)
+            elif x.geom_type == "Polygon":
+                out.append(x)
+        return out
+
+    # 1. Buildings: the delineation run itself, streamed into THIS job's feed.
+    _phase(jid, "finding buildings")
+    bdir = out_dir / "run_buildings"
+    bdir.mkdir(parents=True, exist_ok=True)
+    r1 = _patient(jid, "finding buildings", lambda: _run_hisup(
+        job, img, bdir, progress_span=(0.0, 0.35), phase="finding buildings",
+        live={"dir": out_dir, "kind": "final"}))
+    if r1 is None:
+        return None
+
+    res3d, t3d = {}, None
+    with rasterio.open(img["cog_path"]) as src:
+        crs = src.crs
+        aoi = _aoi_in_crs(params.get("aoi"), crs)
+        if aoi is None or aoi.is_empty:
+            raise ValueError("draw an area first")
+        # The buildings with every attribute the delineation run gave them -
+        # record match, ward, land use, floors, the issued fields - so this
+        # run's buildings answer a click exactly as that task's do.
+        bld_rows = []
+        try:
+            import pyogrio
+            bp = bdir / "results.gpkg"
+            if bp.exists() and "buildings" in list(pyogrio.list_layers(str(bp))[:, 0]):
+                bg = gpd.read_file(str(bp), layer="buildings").to_crs(crs)
+                for _, row in bg.iterrows():
+                    g = row.geometry
+                    if g is None or g.is_empty:
+                        continue
+                    if g.geom_type == "MultiPolygon":
+                        g = max(g.geoms, key=lambda q: q.area)
+                    if g.geom_type == "Polygon" and aoi.contains(g.centroid):
+                        pr = {k: (None if (isinstance(v, float) and v != v) else v)
+                              for k, v in row.drop(labels="geometry").items()}
+                        bld_rows.append((g, pr))
+        except Exception as e:                                       # noqa: BLE001
+            print("[scene3d] building attributes unavailable: %s" % e, flush=True)
+            bld_rows = [(g, {"area_m2": round(g.area, 2)})
+                        for g in _layer(bdir / "results.gpkg", "buildings", crs)
+                        if aoi.contains(g.centroid)]
+        blds = [g for g, _ in bld_rows]
+
+        # 1b. The 3D step starts on the buildings now, while the rest is found.
+        objects = [{"cls": "building", "geom": g, "score": 1.0}
+                   for g in sorted(blds, key=lambda g: -g.area)]
+        cap = max_models
+        for i, o in enumerate(objects):
+            o["id"] = i
+            o["how"] = "sam3d" if cap > 0 else None
+            cap -= 1 if cap > 0 else 0
+            o["model"] = o["how"] is not None
+        S3.write_crops(src, objects, str(work))
+        free_vram()
+
+        def _run3d():
+            res3d.update(S3.build_models(
+                str(work), cancelled=lambda: _cancelled(jid),
+                progress=lambda f: _progress(jid, 0.58 + 0.415 * f),
+                phase=lambda t: _phase(jid, t)))
+        t3d = threading.Thread(target=_run3d, name="scene3d-%s" % jid, daemon=True)
+        t3d.start()
+
+        # 2. Open plots: the open plot model, its own weights and script.
+        _phase(jid, "finding open plots (3D buildings are being made meanwhile)")
+        odir = out_dir / "run_openplots"
+        odir.mkdir(parents=True, exist_ok=True)
+        with _ProgressSpan(jid, 0.35, 0.43):
+            r4 = _patient(jid, "finding open plots", lambda: _run_openplot(job, img, odir))
+        plots = [g for g in _layer(odir / "results.gpkg", "open_plots", crs)
+                 if aoi.contains(g.representative_point()) and g.area >= 20] if r4 is not None else []
+        if plots:
+            _live_geoms(out_dir, plots, crs, "open_plots", 0, simplify_m=0.2)
+
+        # 3. Trees, cars, trucks and buses, found by name.
+        _phase(jid, "finding trees and vehicles (3D buildings are being made meanwhile)")
+        with _ProgressSpan(jid, 0.43, 0.56):
+            found = _patient(jid, "finding trees and vehicles", lambda: S3.things(
+                src, aoi, buildings=blds, cancelled=lambda: _cancelled(jid),
+                progress=lambda f: _progress(jid, f)))
+        if found is None:
+            return None
+        trees = [g for c, g, _ in found if c == "tree"]
+        vehs = [(c, g, sc) for c, g, sc in found if c != "tree"]
+        for i in range(0, len(trees), 200):
+            _live_geoms(out_dir, trees[i:i + 200], crs, "trees", i // 200, simplify_m=0.1)
+        if vehs:
+            _live_geoms(out_dir, [g for _, g, _ in vehs], crs, "vehicles", 0)
+
+        sink = _Sink(out_dir / "results.gpkg", crs)
+        if bld_rows:
+            sink.add("buildings", [g for g, _ in bld_rows], [pr for _, pr in bld_rows])
+        if trees:
+            sink.add("trees", trees, [{"area_m2": round(g.area, 2)} for g in trees])
+        if vehs:
+            sink.add("vehicles", [g for _, g, _ in vehs],
+                     [{"kind": c, "area_m2": round(g.area, 2), "score": round(sc, 3)}
+                      for c, g, sc in vehs])
+        if plots:
+            sink.add("open_plots", plots, [{"area_m2": round(g.area, 1)} for g in plots])
+
+        # 4. The rest joins the 3D step's list: vehicles then trees within
+        # the model limit; each open plot gets a fence.
+        rest = ([{"cls": c, "geom": g, "score": sc} for c, g, sc in vehs]
+                + [{"cls": "tree", "geom": g, "score": 1.0} for g in trees]
+                + [{"cls": "openplot", "geom": g, "score": 1.0} for g in plots])
+        for k, o in enumerate(rest):
+            o["id"] = len(objects) + k
+            if o["cls"] == "openplot":
+                o["how"] = "fence"
+            elif cap > 0:
+                o["how"] = "sam3d"
+                cap -= 1
+            else:
+                o["how"] = None
+            o["model"] = o["how"] is not None
+        objects += rest
+        S3.write_crops(src, objects, str(work))
+        final_flag.write_text(str(len(objects)))
+        _progress(jid, 0.58)
+
+    # 5. The 3D step finishes the list it was given.
+    while t3d.is_alive():
+        t3d.join(timeout=5)
+        if _cancelled(jid):
+            t3d.join(timeout=60)
+            return None
+    if res3d.get("state") == "cancelled":
+        return None
+
+    n_sam = sum(1 for o in objects if o.get("how") == "sam3d")
+    counts = {"buildings": len(blds), "trees": len(trees),
+              "cars": sum(1 for c, _, _ in vehs if c == "car"),
+              "trucks": sum(1 for c, _, _ in vehs if c == "truck"),
+              "buses": sum(1 for c, _, _ in vehs if c == "bus"),
+              "open_plots": len(plots)}
+    stats = {
+        "model": "scene3d", "features": counts, "objects": len(objects),
+        "modelled": n_sam, "scene3d": res3d,
+        "gsd": (r1.get("stats") or {}).get("gsd"),
+        "note": ("Buildings come from this platform's building delineation and open plots "
+                 "from its open plot model; trees and vehicles were found by name. %d objects "
+                 "were rebuilt as 3D models fitted to their outlines, each open plot has a "
+                 "fence, and anything past the model limit stands as a raised outline. Heights "
+                 "come from the 3D model's reading of a top-down photograph, so treat them as "
+                 "approximate." % n_sam),
+    }
+    if (r1.get("stats") or {}).get("align"):
+        stats["align"] = r1["stats"]["align"]
+    return {"layers": sink.counts, "stats": stats}
 
 
 def _run_parking(job, img, out_dir):

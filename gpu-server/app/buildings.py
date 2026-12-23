@@ -1234,6 +1234,17 @@ AREA_TASKS = {
                 "measured from the buildings that did not change. The ward "
                 "table is the reliable reading; the pins are prompts to "
                 "check."},
+    "scene3d": {"label": "3D city model", "kind": "vector",
+                "note": "The drawn area rebuilt in 3D on the basemap. Buildings come "
+                        "from this platform's building delineation and open plots "
+                        "from its open plot model; trees, cars, trucks and buses are "
+                        "found by name. Each is drawn on the map as it is found, then "
+                        "rebuilt as a 3D model fitted to its outline, appearing one by "
+                        "one; every open plot gets a fence along its boundary. Switch "
+                        "to 3D view to tilt and turn around. Best on the drone survey. "
+                        "Heights are read from a top-down photograph, so treat them as "
+                        "approximate. About 10 s per model - keep the area to a few "
+                        "hundred metres for a run of under half an hour."},
     "vegchange": {"label": "Vegetation change (2 epochs)", "kind": "raster",
                   "needs": ["imagery_id", "imagery_id_b"],
                   "note": "Green cover gained and lost between two dates - tree, "
@@ -1315,6 +1326,13 @@ def area_tasks():
                 v["unavailable_why"] = (
                     "this server has no Copernicus credentials, so Sentinel-2 "
                     "cannot be read. Water detection on its own still works.")
+        if k == "scene3d":
+            import scene3d as _s3
+            ok, why = _s3.available()
+            if not ok:
+                # The detectors still run; only the 3D step is missing.
+                v["note"] = v["note"] + " On this server: " + why + \
+                    ", so the run finds the objects and stands them as raised outlines."
         if v.pop("epochs_from", None) == "height":
             if served is None:
                 try:
@@ -1627,6 +1645,24 @@ def area_cancel(jid: str):
     return {"id": jid, "status": "cancelled"}
 
 
+@area_router.post("/{jid}/resume")
+@router.post("/area/{jid}/resume")
+def area_resume(jid: str):
+    """Run a cancelled or failed job again, from the start, on the queue."""
+    import db
+    import jobs
+    row = db.get_job(jid)
+    if not row:
+        raise HTTPException(404, "no such job")
+    st = dict(row).get("status")
+    if st in ("cancelled", "failed", "stopped"):
+        db.update_job(jid, status="queued", progress=0.0, message="resumed",
+                      started=None, finished=None)
+        jobs.ensure_worker()
+        return {"id": jid, "status": "queued"}
+    return {"id": jid, "status": st}
+
+
 @area_router.get("/{jid}/live")
 @router.get("/area/{jid}/live")
 def area_live(jid: str, since: int = 0):
@@ -1659,6 +1695,42 @@ def area_live(jid: str, since: int = 0):
     p = float(j.get("progress") or 0.0)
     return {"id": jid, "status": j.get("status"), "percent": round(p * 100, 1),
             "next": n, "count": n, "items": items}
+
+
+@area_router.get("/{jid}/scene3d")
+@router.get("/area/{jid}/scene3d")
+def area_scene3d(jid: str):
+    """A 3D city model run's objects and the models finished so far.
+
+    Polled by the map while the run builds, so each model appears as soon as
+    it exists. Under /area so the data server passes it through.
+    """
+    import db
+    import scene3d as S3
+    from config import RESULTS
+    row = db.get_job(jid)
+    if not row:
+        raise HTTPException(404, "no such job")
+    j = dict(row)
+    out = S3.scene_payload(os.path.join(str(RESULTS), jid, "scene3d"))
+    out.update(id=jid, status=j.get("status"))
+    return out
+
+
+@area_router.get("/{jid}/model/{name}")
+@router.get("/area/{jid}/model/{name}")
+def area_model(jid: str, name: str):
+    """One finished 3D model (glTF binary)."""
+    import re as _re
+    from fastapi.responses import FileResponse
+    from config import RESULTS
+    if not _re.fullmatch(r"[A-Za-z0-9_]{1,40}", jid) or not _re.fullmatch(r"\d{5}(_r)?\.glb", name):
+        raise HTTPException(400, "bad model name")
+    path = os.path.join(str(RESULTS), jid, "scene3d", "models", name)
+    if not os.path.exists(path):
+        raise HTTPException(404, "no such model")
+    return FileResponse(path, media_type="model/gltf-binary",
+                        headers={"Cache-Control": "public, max-age=300"})
 
 
 @area_router.get("/{jid}/result.geojson")
