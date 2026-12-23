@@ -40,10 +40,12 @@ import time
 import numpy as np
 
 HOME = os.environ.get("SP_SAM3D_HOME", "").rstrip("/")
-# Objects modelled per run, largest buildings first. A model costs about ten
-# seconds on an A100, so 300 is a run of roughly 25 minutes on two cards;
-# everything past it stays on the map as a stand-in on its outline.
-MAX_MODELS = int(os.environ.get("SCENE3D_MAX_MODELS", "300"))
+# Objects modelled per run, largest buildings first. 0 = no limit: every
+# building, tree and vehicle found gets its own 3D model (the operator's
+# choice, 2026-12-23 - a run takes as long as it takes). A model costs about
+# 3.6 s of wall time with three workers, so Repalle's ~1,250 objects are a run
+# of roughly 75-80 minutes. Set SCENE3D_MAX_MODELS to cap it again.
+MAX_MODELS = int(os.environ.get("SCENE3D_MAX_MODELS", "0"))
 # A worker peaks at 17.7 GB. With running out of memory now waited out and
 # retried rather than failed, a card with 18.5 GB free is worth starting on.
 GPU_FREE_MB = int(os.environ.get("SCENE3D_GPU_FREE_MB", "18500"))
@@ -211,7 +213,10 @@ def vehicles(src, aoi, cancelled=lambda: False, progress=lambda f: None):
 THING_RES = 0.10
 THING_CHIP, THING_STRIDE = 1008, 700
 THING_PROMPTS = {"tree": (4, 400), "car": (4, 30), "truck": (10, 80), "bus": (15, 80)}
-MAX_TREES, MAX_VEHICLES = 600, 300
+# 0 = keep every tree and vehicle found (Repalle hit the old 600-tree cap
+# exactly, so trees were being dropped). Set either to cap them again.
+MAX_TREES = int(os.environ.get("SCENE3D_MAX_TREES", "0"))
+MAX_VEHICLES = int(os.environ.get("SCENE3D_MAX_VEHICLES", "0"))
 
 
 def things(src, aoi, buildings=(), cancelled=lambda: False, progress=lambda f: None):
@@ -311,8 +316,8 @@ def things(src, aoi, buildings=(), cancelled=lambda: False, progress=lambda f: N
         if any(q.intersects(g) and q.intersection(g).area / min(q.area, g.area) > 0.6 for _, q, _ in keep):
             continue
         keep.append((cls, g, scr))
-    trees = sorted([t for t in keep if t[0] == "tree"], key=lambda t: -t[1].area)[:MAX_TREES]
-    veh = [t for t in keep if t[0] != "tree"][:MAX_VEHICLES]
+    trees = sorted([t for t in keep if t[0] == "tree"], key=lambda t: -t[1].area)[:MAX_TREES or None]
+    veh = [t for t in keep if t[0] != "tree"][:MAX_VEHICLES or None]
     return veh + trees
 
 

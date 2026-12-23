@@ -5667,6 +5667,8 @@ def _run_scene3d(job, img, out_dir):
     jid = job["id"]
     params = job.get("params") or {}
     max_models = int(params.get("max_models") or S3.MAX_MODELS)
+    if max_models <= 0:
+        max_models = 10 ** 9           # no limit: every object gets its model
     work = out_dir / "scene3d"
     work.mkdir(parents=True, exist_ok=True)
     final_flag = work / "objects.final"
@@ -5834,7 +5836,7 @@ def _run_scene3d(job, img, out_dir):
         "note": ("Buildings come from this platform's building delineation and open plots "
                  "from its open plot model; trees and vehicles were found by name. %d objects "
                  "were rebuilt as 3D models fitted to their outlines, each open plot has a "
-                 "fence, and anything past the model limit stands as a raised outline. Heights "
+                 "fence, and anything past a model limit, if one is set, stands as a raised outline. Heights "
                  "come from the 3D model's reading of a top-down photograph, so treat them as "
                  "approximate." % n_sam),
     }
