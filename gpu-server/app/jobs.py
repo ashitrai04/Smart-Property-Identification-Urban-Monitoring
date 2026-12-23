@@ -4118,6 +4118,49 @@ def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
     }
 
 
+def _change_v3(job, t1, t2, params, out_dir, post_filter=None):
+    """Building change v3 - each building looked up in the other year. See
+    bldgchange_v3.py. Returns the dict _run_buildingchange writes from, the
+    same shape the other two methods return."""
+    import shapely.wkt
+    import bldgchange_v3 as BV3
+    jid = job["id"]
+    started = time.time()
+    free_vram()
+    _phase(jid, "finding every building on both dates and looking each one up in the other")
+    gdf, st = BV3.run(t1, t2, params.get("aoi"), out_dir,
+                      progress=lambda f: _progress(jid, 0.05 + 0.80 * f),
+                      cancelled=lambda: _cancelled(jid))
+    if gdf is None:
+        return None
+    gdf = gdf.reset_index(drop=True)
+    if post_filter is not None and len(gdf):
+        gdf = post_filter(gdf)
+    gdf = gdf.reset_index(drop=True)
+    kinds = ("PERSISTENT", "EXPANDED", "DEMOLISHED", "NEW_CONSTRUCTION", "REDUCED",
+             "REDEVELOPED", "NOT_ASSESSED")
+    counts = {k: (int((gdf["change_type"] == k).sum()) if len(gdf) else 0) for k in kinds}
+    t1_polys = [shapely.wkt.loads(w) for w, ct in
+                zip(gdf.get("outline_2017", []), gdf.get("change_type", []))
+                if ct != "NEW_CONSTRUCTION" and isinstance(w, str) and w]
+    t2_polys = [g for g, ct in zip(gdf.geometry, gdf.get("change_type", [])) if ct != "DEMOLISHED"]
+    med = st.get("median_shift_m") or [0.0, 0.0]
+    return {
+        "changes": gdf, "crs": gdf.crs, "px_m": 0.30, "chunks": 0,
+        "t1": t1_polys, "t2": t2_polys,
+        "shift_dx_m": med[0], "shift_dy_m": med[1],
+        "has_nir_t2": False, "counts": counts,
+        "elapsed_s": round(time.time() - started, 1),
+        "date_t2": t2.get("captured"),
+        "applied": "rectangle_lookup_v3",
+        "vector_stats": {
+            "shift_source": "per building",
+            "v3": {k: st.get(k) for k in ("version", "weights", "corrected",
+                                         "failed_windows", "images", "median_shift_m")},
+        },
+    }
+
+
 def _run_buildingchange(job, img, out_dir):
     """Instance-matched building change across two epochs.
 
@@ -4239,8 +4282,15 @@ def _run_buildingchange(job, img, out_dir):
     # regulariser, same seam repair, same size floor - that produces the
     # footprints the map draws. "raster" is the original suite path, kept so
     # a published run can be reproduced exactly.
-    method = str(params.get("method") or "vector").strip().lower()
-    if method in ("vector", "delineation"):
+    # v3 - each building looked up in the other year - is the default
+    # wherever its package is installed; "vector" and "raster" stay reachable.
+    import bldgchange_v3 as _BV3
+    method = str(params.get("method") or ("v3" if _BV3.available()[0] else "vector")).strip().lower()
+    if method == "v3":
+        res = _change_v3(job, t1, t2, params, out_dir, post_filter=_post)
+        if res is None:
+            return None
+    elif method in ("vector", "delineation"):
         res = _change_vector(job, t1, t2, params, out_dir, post_filter=_post)
         if res is None:
             return None
@@ -4280,14 +4330,15 @@ def _run_buildingchange(job, img, out_dir):
     # it is also by far the largest layer, and it is what makes a download
     # of a whole block slow.
     want = params.get("vectorize")
-    names = (["new", "demolished", "expanded", "reduced", "redeveloped"]
+    names = (["new", "demolished", "expanded", "reduced", "redeveloped", "not_assessed"]
              if want is None
              else [] if want in (False, 0, "none", []) else [str(n) for n in want])
     for name in names:
         ctype = {"new": "NEW_CONSTRUCTION", "demolished": "DEMOLISHED",
                  "expanded": "EXPANDED", "persistent": "PERSISTENT",
                  "reduced": "REDUCED",
-                 "redeveloped": "REDEVELOPED"}.get(name)
+                 "redeveloped": "REDEVELOPED",
+                 "not_assessed": "NOT_ASSESSED"}.get(name)
         if ctype is None or not len(gdf):
             continue
         sub = gdf[gdf["change_type"] == ctype]
@@ -4310,7 +4361,9 @@ def _run_buildingchange(job, img, out_dir):
                   "match_score": _num(r.match_score) or 0.0,
                   "ndvi_t2": _num(r.ndvi_t2),
                   "epoch": str(r.epoch), "source": str(r.source),
-                  "note": BC.CLASSES[BC.TYPE_TO_ID[ctype]][2],
+                  # v3 says per building why it decided what it did.
+                  "note": (getattr(r, "v3_note", None)
+                           or BC.CLASSES[BC.TYPE_TO_ID[ctype]][2]),
                   # Empty dict where this row was not measured - a sampled
                   # persistent layer carries heights on some rows and not
                   # others, and a missing column reads better than a zero.
@@ -4362,6 +4415,7 @@ def _run_buildingchange(job, img, out_dir):
         "expanded": c["EXPANDED"], "persistent": c["PERSISTENT"],
         "reduced": c.get("REDUCED", 0),
         "redeveloped": c.get("REDEVELOPED", 0),
+        "not_assessed": c.get("NOT_ASSESSED", 0),
         "area_new_m2": round(float(gdf[gdf.change_type == "NEW_CONSTRUCTION"].area_sqm.sum()) if len(gdf) else 0.0, 1),
         "area_demolished_m2": round(float(gdf[gdf.change_type == "DEMOLISHED"].area_sqm.sum()) if len(gdf) else 0.0, 1),
         "coreg_shift_m": [res["shift_dx_m"], res["shift_dy_m"]],

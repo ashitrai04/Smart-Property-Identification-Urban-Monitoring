@@ -70,6 +70,9 @@ CLASSES = {
     # demolition next to a new build.
     5: ("reduced", "Footprint shrank", "the building stood on both dates and lost more than a third", "#FFD600", 210),
     6: ("redeveloped", "Plot redeveloped", "buildings stood on both dates but the plot was re-divided", "#D500F9", 215),
+    # Building change v3's honest answer when the evidence is between "there"
+    # and "not there": shown, never counted as a change.
+    7: ("not_assessed", "Check by eye", "the evidence does not decide - look at this one in the imagery", "#D2D2D2", 160),
 }
 # Alpha matches export_raster_mask's embedded table, so the map overlay and a
 # QGIS open of the same file look the same.
@@ -77,7 +80,8 @@ COLORMAP = {0: (0, 0, 0, 0), 1: (41, 121, 255, 160), 2: (255, 145, 0, 210),
             3: (255, 23, 68, 220), 4: (0, 230, 118, 220),
             5: (255, 214, 0, 210), 6: (213, 0, 249, 215)}
 TYPE_TO_ID = {"PERSISTENT": 1, "EXPANDED": 2, "DEMOLISHED": 3,
-              "NEW_CONSTRUCTION": 4, "REDUCED": 5, "REDEVELOPED": 6}
+              "NEW_CONSTRUCTION": 4, "REDUCED": 5, "REDEVELOPED": 6,
+              "NOT_ASSESSED": 7}
 ID_TO_TYPE = {v: k for k, v in TYPE_TO_ID.items()}
 
 
