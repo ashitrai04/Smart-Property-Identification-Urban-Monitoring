@@ -1739,6 +1739,71 @@ def area_model(jid: str, name: str):
                         headers={"Cache-Control": "public, max-age=300"})
 
 
+_EXPORTS = {}            # jid -> {"state", "why", "bytes"} for 3D city model packages
+
+
+def _export_path(jid):
+    from config import RESULTS
+    return os.path.join(str(RESULTS), jid, "city3d_%s.zip" % jid)
+
+
+@area_router.post("/{jid}/export3d")
+@router.post("/area/{jid}/export3d")
+def area_export3d_start(jid: str):
+    """Pack a finished 3D city model run for QGIS (3D Tiles + GeoPackage +
+    imagery + a ready project + one scene.glb). Built in the background - a
+    large run takes longer than the tunnel's 100 s request limit - then
+    downloaded with GET. Reads only finished files; touches no running job."""
+    import re as _re
+    import db
+    from config import RESULTS
+    if not _re.fullmatch(r"[A-Za-z0-9_]{1,40}", jid):
+        raise HTTPException(400, "bad job id")
+    row = db.get_job(jid)
+    if not row or dict(row).get("task") != "scene3d":
+        raise HTTPException(404, "no such 3D city model run")
+    j = dict(row)
+    if j.get("status") != "done":
+        raise HTTPException(409, "the run has not finished yet - export it when it is done")
+    if os.path.exists(_export_path(jid)):
+        return {"state": "ready", "bytes": os.path.getsize(_export_path(jid))}
+    st = _EXPORTS.get(jid)
+    if st and st.get("state") == "building":
+        return st
+    _EXPORTS[jid] = {"state": "building"}
+
+    def run():
+        try:
+            import scene3d_export as X
+            img = db.get_imagery(j.get("imagery_id")) if j.get("imagery_id") else None
+            img = dict(img) if img else {}
+            res = X.build(os.path.join(str(RESULTS), jid, "scene3d"), _export_path(jid),
+                          img.get("name") or "3D city model",
+                          results_gpkg=os.path.join(str(RESULTS), jid, "results.gpkg"),
+                          image_path=img.get("cog_path"))
+            _EXPORTS[jid] = {"state": "ready", "bytes": res["bytes"]}
+        except Exception as e:                                       # noqa: BLE001
+            _EXPORTS[jid] = {"state": "failed", "why": str(e)[:300]}
+    threading.Thread(target=run, name="export3d-" + jid, daemon=True).start()
+    return _EXPORTS[jid]
+
+
+@area_router.get("/{jid}/export3d")
+@router.get("/area/{jid}/export3d")
+def area_export3d_get(jid: str, download: int = 0):
+    """The package's state, or with ?download=1 the zip itself."""
+    import re as _re
+    from fastapi.responses import FileResponse
+    if not _re.fullmatch(r"[A-Za-z0-9_]{1,40}", jid):
+        raise HTTPException(400, "bad job id")
+    p = _export_path(jid)
+    if os.path.exists(p):
+        if download:
+            return FileResponse(p, media_type="application/zip", filename="city3d_%s.zip" % jid)
+        return {"state": "ready", "bytes": os.path.getsize(p)}
+    return _EXPORTS.get(jid) or {"state": "none"}
+
+
 @area_router.get("/{jid}/result.geojson")
 @router.get("/area/{jid}/result.geojson")
 def area_result(jid: str):

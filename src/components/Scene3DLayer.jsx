@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Box, RotateCw, Square } from "lucide-react";
+import { Box, Download, RotateCw, Square } from "lucide-react";
 import mapboxgl from "mapbox-gl";
 import { gpuBase, gpuOnlyFetch } from "../lib/modelApi";
 import { featurePopupHTML, featureTitle } from "../lib/sopAttributes";
@@ -82,6 +82,31 @@ export default function Scene3DLayer({ map, jobId, status }) {
     const aliveRef = useRef(true);
     const blobsRef = useRef([]);
     const [loadedN, setLoadedN] = useState(0);
+    // "Export for QGIS": built on the server in the background, then downloaded.
+    const [exp, setExp] = useState(null);       // null | {state, bytes, why}
+    const exportRun = async () => {
+        if (!jobId) return;
+        try {
+            setExp({ state: "building" });
+            let r = await gpuOnlyFetch(`/area/${jobId}/export3d`, { method: "POST" });
+            let d = await r.json();
+            if (!r.ok) { setExp({ state: "failed", why: d?.detail || `HTTP ${r.status}` }); return; }
+            for (let i = 0; i < 400 && d.state === "building"; i++) {
+                await new Promise((res) => setTimeout(res, 3000));
+                r = await gpuOnlyFetch(`/area/${jobId}/export3d`);
+                d = await r.json();
+            }
+            setExp(d);
+            if (d.state === "ready") {
+                const a = document.createElement("a");
+                a.href = `${gpuBase()}/area/${jobId}/export3d?download=1`;
+                a.download = `city3d_${jobId}.zip`;
+                document.body.appendChild(a); a.click(); a.remove();
+            }
+        } catch (e) {
+            setExp({ state: "failed", why: String(e?.message || e) });
+        }
+    };
 
     // ---- poll the run ------------------------------------------------------
     useEffect(() => {
@@ -412,6 +437,27 @@ export default function Scene3DLayer({ map, jobId, status }) {
                         </label>
                     ))}
             </div>
+            {scene.status === "done" && made > 0 && (
+                <div className="space-y-1">
+                    <button type="button" onClick={exportRun} disabled={exp?.state === "building"}
+                            className="w-full rounded-md border px-2 py-1 text-[10px]"
+                            style={{ borderColor: "var(--line)", color: "var(--text-primary)" }}
+                            title="A zip to share: open city3d.qgz in QGIS 3.34 or newer, then View > 3D Map Views > New 3D Map View. Also holds the GeoPackage, the imagery and one scene.glb for 3D Viewer or PowerPoint.">
+                        <Download size={10} className="mr-1 inline" />
+                        {exp?.state === "building" ? "Packing for QGIS… (a minute or two)" : "Export for QGIS (3D package)"}
+                    </button>
+                    {exp?.state === "ready" && (
+                        <p className="text-[10px]" style={{ color: "var(--text-dim)" }}>
+                            Downloading ({Math.round((exp.bytes || 0) / 1e6)} MB). Unzip, open city3d.qgz and allow its macro - it adds the 3D models from the folder it is in.
+                        </p>
+                    )}
+                    {exp?.state === "failed" && (
+                        <p className="text-[10px]" style={{ color: "var(--danger, #e5484d)" }}>
+                            Export failed: {exp.why}
+                        </p>
+                    )}
+                </div>
+            )}
         </div>
     );
 }
