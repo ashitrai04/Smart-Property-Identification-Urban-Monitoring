@@ -325,12 +325,18 @@ const imageMeets = (im, features) => {
     if (!a || !Array.isArray(b) || b.length !== 4) return true;
     return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
 };
+// The 3D city model finds its buildings with the same delineation, so it
+// takes the same method choice. Its default is Version 3 on drone imagery;
+// "standard" there asks for the single detector explicitly.
 const methodParams = (task, method) =>
-    (task !== "hisup" ? {}
-        : method === "v3" ? { hisup_only: false }
-            : method === "v2" ? { sat_detector: "v2" } : {});
+    (task === "scene3d"
+        ? (method === "v2" ? { sat_detector: "v2" }
+            : method === "v3" ? { hisup_only: false } : { hisup_only: true })
+        : task !== "hisup" ? {}
+            : method === "v3" ? { hisup_only: false }
+                : method === "v2" ? { sat_detector: "v2" } : {});
 const methodSuffix = (task, method) =>
-    (task !== "hisup" ? "" : method === "v3" ? " (version 3)" : method === "v2" ? " (v2)" : "");
+    (task !== "hisup" && task !== "scene3d" ? "" : method === "v3" ? " (version 3)" : method === "v2" ? " (v2)" : "");
 
 // How long a building shows its raw outline before the regularized one
 // replaces it. Long enough to see the shape snap square, short enough that a
@@ -853,6 +859,12 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
         if (!METHODS.some((m) => m.id === method)) setMethod("standard");
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [runKind]);
+    // The 3D city model opens on Version 3 for drone imagery: the paired
+    // segmenter separates the touching roofs its models are fitted to.
+    useEffect(() => {
+        if (task === "scene3d") setMethod(runKind === "drone" ? "v3" : "standard");
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [task, runKind]);
     const [roadReg, setRoadReg] = useState("neat");
 
     // See the note by imageryId. Bound to the preset's own coarsest target so
@@ -3047,6 +3059,21 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                             two resolutions, on one shared grid.
                         </p>
                     )}
+                </>
+            )}
+
+            {task === "scene3d" && (
+                <>
+                    <select value={method} onChange={(e) => setMethod(e.target.value)} disabled={running}
+                            aria-label="Building method for the 3D city model"
+                            className="w-full rounded-md px-2 py-1.5 text-[11px]"
+                            style={{ background: "var(--surface)", border: "1px solid var(--line)",
+                                     color: "var(--text-primary)" }}>
+                        {METHODS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                    </select>
+                    <p className="text-[10px]" style={{ color: "var(--text-dim)" }}>
+                        Buildings for the 3D model: {(METHODS.find((m) => m.id === method) || METHODS[0]).note}
+                    </p>
                 </>
             )}
 

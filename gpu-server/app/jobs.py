@@ -5698,8 +5698,13 @@ def _run_scene3d(job, img, out_dir):
     _phase(jid, "finding buildings")
     bdir = out_dir / "run_buildings"
     bdir.mkdir(parents=True, exist_ok=True)
+    # Version 3 - the paired segmenter - unless the run asks otherwise: it
+    # separates touching roofs, which is what the 3D models are fitted to
+    # (operator's choice, 2026-12-23). hisup_only: true asks for the single
+    # detector instead.
+    bjob = dict(job, params=dict(params, hisup_only=bool(params.get("hisup_only", False))))
     r1 = _patient(jid, "finding buildings", lambda: _run_hisup(
-        job, img, bdir, progress_span=(0.0, 0.35), phase="finding buildings",
+        bjob, img, bdir, progress_span=(0.0, 0.35), phase="finding buildings",
         live={"dir": out_dir, "kind": "final"}))
     if r1 is None:
         return None
