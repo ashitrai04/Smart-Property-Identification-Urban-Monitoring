@@ -2172,6 +2172,29 @@ def _run_roadnet(job, img, out_dir, version=None, *, params_override=None,
                     # worse outcome than a slightly blobbier road.
                     print("[roadnet] neat render failed, keeping the first "
                           "stage: %s: %s" % (type(e).__name__, e), flush=True)
+            # Junctions: the road package's own last step (fix_junctions.py,
+            # taken as delivered). A wide road came out as several centrelines
+            # at a junction - triangles, zig-zags, a strip per short piece; this
+            # draws a main road as one strip straight through its junctions,
+            # runs side roads on until they meet it, and takes widths away from
+            # the swollen junction surface. Same weights, same earlier stages.
+            # On any failure the render above is kept: it is a usable result.
+            if len(L) and params.get("junctions", True) not in (False, 0, "false", "off"):
+                try:
+                    import fix_junctions as _FJ
+                    C, P = _FJ.fix_junctions(
+                        L[["geometry", "width_m"]].copy(),
+                        log=lambda *a: print("[roadnet] junctions:", *a, flush=True))
+                    if len(C):
+                        C = C.copy()
+                        C["length_m"] = C.geometry.length
+                        L = C
+                        if len(P):
+                            S = P
+                        applied += "+fix_junctions"
+                except Exception as e:
+                    print("[roadnet] junction step failed, keeping the render: "
+                          "%s: %s" % (type(e).__name__, e), flush=True)
             # Zeroing the probability outside the AOI is not enough on its own.
             # A centreline that runs along the boundary is re-centred on the
             # middle of its road and then simplified, which can nudge a point
