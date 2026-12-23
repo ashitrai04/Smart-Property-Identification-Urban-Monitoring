@@ -3317,10 +3317,13 @@ def _run_waterquality(job, img, out_dir):
 
     water = wq.water_mask(ndwi_u, valid_u, detected=detected)
     graded = wq.grade(ndti_u, ndci_u, water)
+    # Detected water Sentinel could not grade is drawn grey ("not graded"),
+    # not left blank: small ponds would otherwise leave an empty map.
+    painted = np.where(detected & (graded == 0), wq.UNGRADED["id"], graded).astype(graded.dtype)
 
     prof.update(nodata=0)
     with rasterio.open(cls_path, "w", **prof) as dst:
-        dst.write(graded, 1)
+        dst.write(painted, 1)
         dst.write_colormap(1, {i: tuple(v) for i, v in wq.colormap().items()})
 
     summary = wq.summarise(graded, px_area)
@@ -3338,7 +3341,12 @@ def _run_waterquality(job, img, out_dir):
     st["graded_px"] = int((graded > 0).sum())
     st["detected_water_m2"] = round(float(detected.sum()) * px_area, 1)
     st["unreadable_water_m2"] = round(
-        float((detected & ~water).sum()) * px_area, 1)
+        float((detected & (graded == 0)).sum()) * px_area, 1)
+    if not st["graded_px"]:
+        st["quality_note_short"] = (
+            "Water found (%.0f m2), but every water body here is too small or "
+            "obscured for Sentinel-2's 10 m pixels to grade - shown grey."
+            % st["detected_water_m2"])
     st["quality_note"] = (
         "Water outlines come from the land-cover model on this host's own "
         "imagery; the grades come from Sentinel-2 at 10 m on %s. The grades "

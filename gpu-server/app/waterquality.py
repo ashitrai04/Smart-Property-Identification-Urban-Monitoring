@@ -107,6 +107,15 @@ GRADES = [
      "note": "very high turbidity or a bloom-level chlorophyll signal"},
 ]
 NODATA = 0          # not water, or no usable reading
+
+# Water the land-cover model found on the imagery that Sentinel-2 cannot read:
+# a pond smaller than a 10 m pixel (100 m2) is mostly roof and road in that
+# pixel, so it fails the water check and gets no grade. Drawn grey rather than
+# left blank, so the map shows where the water is and the key says why it has
+# no grade. Never counted as a grade.
+UNGRADED = {"id": 6, "name": "not graded", "color": "#9CA3AF",
+            "note": "water found on the imagery, but too small or obscured for "
+                    "Sentinel-2's 10 m pixels to grade"}
 NODATA_COLOR = "#00000000"
 
 
@@ -180,13 +189,18 @@ def legend(stats=None):
             "area_m2": (s or {}).get("area_m2", 0.0),
             "share": (s or {}).get("share", 0.0),
         })
+    un = float((stats or {}).get("unreadable_water_m2") or 0.0)
+    if un > 0:
+        rows.append({"id": UNGRADED["id"], "name": UNGRADED["name"],
+                     "color": UNGRADED["color"], "note": UNGRADED["note"],
+                     "area_m2": round(un, 1), "share": 0.0})
     return rows
 
 
 def colormap():
     """id -> RGBA, for writing the class raster's colour table."""
     cm = {NODATA: (0, 0, 0, 0)}
-    for g in GRADES:
+    for g in GRADES + [UNGRADED]:
         h = g["color"].lstrip("#")
         cm[g["id"]] = (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), 255)
     return cm
