@@ -103,6 +103,10 @@ EMPTY_MIN_PIXELS = int(os.environ.get("HC_EMPTY_MIN_PIXELS", "60"))
 # different roofs matched to each other, or a tree that arrived over one.
 # Reported as `implausible` rather than as a 12-storey addition.
 MAX_DELTA_M = float(os.environ.get("HC_MAX_DELTA_M", "20.0"))
+# Whether a standing building measured shorter is reported as a floor loss.
+# Off by default: see classify(). Set HC_REDUCTIONS_CONFIRMED=1 for a pair of
+# surfaces known to resolve tall roofs (a survey-grade DSM on both dates).
+REDUCTIONS_CONFIRMED = os.environ.get("HC_REDUCTIONS_CONFIRMED", "0") == "1"
 
 # WHICH SURVEYS MAY DRIVE A FLOOR VERDICT
 # ---------------------------------------
@@ -167,6 +171,10 @@ def epoch_usable(ep):
 VERDICTS = {
     "vertical-growth": "measured taller on the later date by more than the pair's own noise",
     "vertical-reduction": "measured shorter on the later date by more than the pair's own noise",
+    "reduction-unconfirmed": ("measured shorter on the later date, on a footprint "
+                              "that is still standing - more often a surface "
+                              "that under-reads tall roofs than a floor taken "
+                              "down, so it is a check, not a finding"),
     "height-consistent": "the two dates agree within the pair's own noise",
     "built-up": "no building on the earlier date; this is the height it now stands at",
     "height-removed": "stood this tall on the earlier date and is gone",
@@ -432,6 +440,20 @@ def classify(change_type, h1, q1, h2, q2, calib, px1=None, px2=None):
                               "added%s" % (corrected, _storeys(storeys),
                                            "" if ct != "EXPANDED" else
                                            ", on a footprint that also grew"))
+    elif not REDUCTIONS_CONFIRMED:
+        # A storey taken off a building whose walls are still standing is
+        # rare; a satellite surface reading a tall roof short is not. Measured
+        # on Ongole against the survey-grade 2022 drone heights, the 2026
+        # surface reads 4+ storey buildings at about half their height (7.4 m
+        # for 13.7 m) because it is blurred into the street around them - so
+        # every one of those reads as floors lost. Reported, so it can be
+        # looked at, but never counted as a loss.
+        out["height_verdict"] = "reduction-unconfirmed"
+        out["height_confidence"] = "low"
+        out["height_note"] = ("%.1f m shorter than on the earlier date (about %s), "
+                              "but the footprint is still standing; unconfirmed - "
+                              "a surface that under-reads tall roofs gives the "
+                              "same reading" % (abs(corrected), _storeys(storeys)))
     else:
         out["height_verdict"] = "vertical-reduction"
         out["height_note"] = ("%.1f m shorter than on the earlier date, about %s "
@@ -469,7 +491,8 @@ def summarise(rows, calib, epoch_t1=None, epoch_t2=None, quantised=None):
     grown = [r for r in rows if r.get("height_verdict") == "vertical-growth"]
     lost = [r for r in rows if r.get("height_verdict") == "vertical-reduction"]
     assessed = sum(counts.get(k, 0) for k in
-                   ("vertical-growth", "vertical-reduction", "height-consistent"))
+                   ("vertical-growth", "vertical-reduction",
+                    "reduction-unconfirmed", "height-consistent"))
     floors_added = sum(int(r["floor_delta_est"]) for r in grown
                        if r.get("floor_delta_est"))
     return {

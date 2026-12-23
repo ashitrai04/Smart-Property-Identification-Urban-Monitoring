@@ -3653,6 +3653,26 @@ def _heightchange(job, gdf, t1, t2, year_t1, year_t2):
     wgs = sub.to_crs(4326)
     feats = [{"type": "Feature", "geometry": g.__geo_interface__, "properties": {}}
              for g in wgs.geometry]
+    # The earlier surface is read where the EARLIER image shows the building.
+    # The footprints here sit on the later image; the two dates are offset
+    # (1.2 m on the Ongole pair), and reading the 2017 surface at the 2026
+    # outline puts a strip of street into every roof - the building then
+    # reads shorter in 2017 and "gains a floor" it never gained.
+    feats_t1 = feats
+    if "reg_dx_m" in sub.columns:
+        from shapely import affinity as _aff
+        moved = gpd.GeoSeries(
+            [_aff.translate(g, -float(sx or 0.0), -float(sy or 0.0))
+             for g, sx, sy in zip(sub.geometry, sub["reg_dx_m"], sub["reg_dy_m"])],
+            crs=sub.crs).to_crs(4326)
+        feats_t1 = [{"type": "Feature", "geometry": g.__geo_interface__,
+                     "properties": {}} for g in moved]
+    # And the roof edge is trimmed by at least what the alignment could not
+    # remove, so the leftover offset falls in the trimmed strip.
+    reg = gdf.attrs.get("registration") or {}
+    eb = None
+    if reg.get("residual_m"):
+        eb = round(min(max(0.5, float(reg["residual_m"])), 1.5), 2)
     print("[bldgchange] measuring %d footprints against %s and %s"
           % (len(feats), ep1, ep2), flush=True)
 
@@ -3660,9 +3680,10 @@ def _heightchange(job, gdf, t1, t2, year_t1, year_t2):
     for tag, ep in (("t1", ep1), ("t2", ep2)):
         # A fresh copy per epoch: enrich fills properties in place, and the
         # second call would otherwise overwrite the first epoch's answers.
+        src = feats_t1 if tag == "t1" else feats
         batch = [{"type": "Feature", "geometry": f["geometry"], "properties": {}}
-                 for f in feats]
-        batch, st = H.enrich(batch, epoch=ep)
+                 for f in src]
+        batch, st = H.enrich(batch, epoch=ep, edge_buffer_m=eb)
         if st.get("state") in ("failed", "not_configured", "error"):
             return {}, None, {
                 "state": "unavailable", "epoch_t1": ep1, "epoch_t2": ep2,
@@ -4080,12 +4101,18 @@ def _change_vector(job, t1, t2, params, out_dir, post_filter=None):
             "delta_m2": round(float(r.get("delta_m2") or 0.0), 2),
             "n_t1": int(r.get("n_t1") or 0),
             "n_t2": int(r.get("n_t2") or 0),
+            # How far this building's earlier-date footprint was moved to sit
+            # on the later image. The height pass reads the earlier surface
+            # back at the unmoved position; a reviewer sees the correction.
+            "reg_dx_m": float((r.get("shift_m") or (0.0, 0.0))[0]),
+            "reg_dy_m": float((r.get("shift_m") or (0.0, 0.0))[1]),
         })
     gdf = gpd.GeoDataFrame(rows, geometry="geometry", crs=crs_b) if rows else \
         gpd.GeoDataFrame({"geometry": [], "change_type": [], "area_sqm": [],
                           "match_score": [], "ndvi_t2": [], "epoch": [],
                           "source": []}, geometry="geometry", crs=crs_b)
 
+    gdf.attrs["registration"] = (out.get("stats") or {}).get("registration")
     if post_filter is not None and len(gdf):
         gdf = post_filter(gdf)
     gdf = gdf.reset_index(drop=True)
@@ -4453,6 +4480,8 @@ def _run_buildingchange(job, img, out_dir):
             % res.get("vector_stats", {}).get("shift_m"))
     if res.get("vector_stats"):
         stats["vector"] = res["vector_stats"]
+        if res["vector_stats"].get("registration"):
+            stats["registration"] = res["vector_stats"]["registration"]
         if res["vector_stats"].get("held_back"):
             stats["held_back"] = res["vector_stats"]["held_back"]
     return {"layers": sink.counts, "stats": stats}
