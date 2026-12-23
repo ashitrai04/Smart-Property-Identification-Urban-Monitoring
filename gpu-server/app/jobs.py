@@ -5831,6 +5831,9 @@ def _run_scene3d(job, img, out_dir):
               "open_plots": len(plots)}
     stats = {
         "model": "scene3d", "features": counts, "objects": len(objects),
+        # Chips where the object finder came within 10 of its 200-slot ceiling
+        # (empty = no ceiling was reached, nothing was cut off).
+        "sam_ceiling_chips": list(S3.SATURATED),
         "modelled": n_sam, "scene3d": res3d,
         "gsd": (r1.get("stats") or {}).get("gsd"),
         "note": ("Buildings come from this platform's building delineation and open plots "

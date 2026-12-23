@@ -217,6 +217,12 @@ THING_PROMPTS = {"tree": (4, 400), "car": (4, 30), "truck": (10, 80), "bus": (15
 # exactly, so trees were being dropped). Set either to cap them again.
 MAX_TREES = int(os.environ.get("SCENE3D_MAX_TREES", "0"))
 MAX_VEHICLES = int(os.environ.get("SCENE3D_MAX_VEHICLES", "0"))
+# The object finder has a fixed 200 object slots: at most 200 of one kind per
+# chip (100 m x 100 m at 10 cm). Far above town densities (~25 trees a chip in
+# Repalle), but a chip that comes within 10 of it is recorded here and in the
+# run's stats, so a ceiling hit is reported rather than silently losing objects.
+SAM_SLOTS = 200
+SATURATED = []
 
 
 def things(src, aoi, buildings=(), cancelled=lambda: False, progress=lambda f: None):
@@ -249,6 +255,7 @@ def things(src, aoi, buildings=(), cancelled=lambda: False, progress=lambda f: N
         rows = list(range(0, max(H - THING_CHIP, 0) + THING_STRIDE, THING_STRIDE))
         cols = list(range(0, max(W - THING_CHIP, 0) + THING_STRIDE, THING_STRIDE))
         total, k, found = len(rows) * len(cols), 0, []
+        SATURATED.clear()
         for r0 in rows:
             for c0 in cols:
                 k += 1
@@ -274,6 +281,11 @@ def things(src, aoi, buildings=(), cancelled=lambda: False, progress=lambda f: N
                         st = proc.set_text_prompt(cls, st)
                         ms = st["masks"]
                         sc = st["scores"].detach().cpu().numpy()
+                        if len(sc) >= SAM_SLOTS - 10:
+                            SATURATED.append({"kind": cls, "found": int(len(sc)),
+                                              "chip_xy": [round(bb[0], 1), round(bb[3], 1)]})
+                            print("[scene3d] %s: %d of %d object slots used in one chip - "
+                                  "objects may be missing there" % (cls, len(sc), SAM_SLOTS), flush=True)
                         for j in range(len(sc)):
                             mk = ms[j, 0].detach().cpu().numpy().astype(np.uint8)
                             cs, _ = cv2.findContours(mk, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
