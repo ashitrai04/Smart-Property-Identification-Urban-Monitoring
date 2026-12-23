@@ -1144,6 +1144,12 @@ AREA_TASKS = {
                 "note": "parking lots as polygons, each confirmed by the vehicles "
                         "parked in it and kept off the streets. Needs the drone "
                         "survey: a vehicle has to be visible at 6 cm"},
+    "pothole": {"label": "Road damage (potholes & cracks)", "kind": "vector",
+                "note": "potholes, longitudinal, transverse and alligator cracks "
+                        "and repaired patches on the roads in the area, each a "
+                        "box with its size and confidence; detections off the "
+                        "carriageway are dropped. Needs drone imagery - a "
+                        "pothole is a few pixels wide at satellite resolution"},
     "openplot": {"label": "Open plot detection", "kind": "vector",
                  "note": "vacant and undeveloped plots as separate polygons, each "
                          "with its own boundary and a confidence score"},

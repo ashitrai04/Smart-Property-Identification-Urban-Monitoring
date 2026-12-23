@@ -2360,6 +2360,14 @@ def _run_pothole(job, img, out_dir):
             else (None, None, None)
         ph_date = img.get("captured")
         placed = 0
+        # An area job (Mapping page) passes the drawn polygon: only its
+        # windows are read and only detections inside it are kept. A whole
+        # mosaic job passes none and runs everything, as before.
+        aoi_poly = _aoi_in_crs(params.get("aoi"), src.crs)
+        if aoi_poly is not None and gsd > 0.15:
+            raise ValueError("Road damage needs drone imagery: at %.2f m a pixel, a "
+                             "pothole is only a few pixels wide. Choose a drone "
+                             "image in the Imagery box." % gsd)
 
         road_polys = None
         if road_filter:
@@ -2375,6 +2383,11 @@ def _run_pothole(job, img, out_dir):
                     print(f"[pothole] + {len(own)} road polygons from segmentation job {rj}", flush=True)
 
         windows = [(x, y) for y in _grid(H, win, step) for x in _grid(W, win, step)]
+        if aoi_poly is not None:
+            cells = _aoi_cells(aoi_poly, src.transform, W, H, win, step)
+            if not cells:
+                raise ValueError("the drawn area does not overlap this imagery")
+            windows = [(x, y) for (x, y, _w, _h) in cells]
         # Same tiling as the other runners: the last grid position is shifted
         # back to the raster edge, so a fixed `ov` band there reaches under
         # its neighbour's and a pothole in between is reported twice.
@@ -2428,7 +2441,14 @@ def _run_pothole(job, img, out_dir):
                 size_ok = (0.15 <= size_m <= 4.0) if is_pothole else (0.2 <= size_m <= 25.0)
                 overlap = roads.box_overlap(road, x1, y1, x2, y2) if road is not None else 1.0
                 on_road = int(overlap >= min_overlap and size_ok)
+                if aoi_poly is not None and not on_road:
+                    # An area run draws and counts what it stores, so the
+                    # off-road and wrong-size boxes are only counted here.
+                    off_n += 1
+                    continue
                 ring = _pix_to_map([(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)], wt)
+                if aoi_poly is not None and not aoi_poly.intersects(shapely.Polygon(ring)):
+                    continue
                 geoms.append(shapely.Polygon(ring))
                 props.append({"class_name": name, "label": ph.LABELS.get(name, name), "is_pothole": int(is_pothole),
                               "confidence": round(float(c), 4), "on_road": on_road,
