@@ -4515,6 +4515,8 @@ def run_job(job):
             res = _run_openplot(job, img, out_dir)
         elif job["task"] == "parking":
             res = _run_parking(job, img, out_dir)
+        elif job["task"] == "scene3d":
+            res = _run_scene3d(job, img, out_dir)
         elif job["task"] == "pothole":
             res = _run_pothole(job, img, out_dir)
         elif job["task"] == "refine":
@@ -5455,6 +5457,205 @@ def _run_openplot(job, img, out_dir):
                                 "instead. Every plot says which, in "
                                 "`boundary`.")) if reg_tally else
                                 {"state": "off"}}}
+
+
+class _ProgressSpan:
+    """Map a sub-run's own 0..1 onto a slice of this job's bar.
+
+    For a task called from inside another that has no `progress_span` of its
+    own: without this the bar runs to the end once per sub-run and starts
+    again. One job runs at a time in this process, so swapping the module's
+    progress function for the duration is safe.
+    """
+
+    def __init__(self, jid, lo, hi):
+        self.jid, self.lo, self.hi = jid, lo, hi
+
+    def __enter__(self):
+        g = globals()
+        self.orig = g["_progress"]
+        orig, jid, lo, hi = self.orig, self.jid, self.lo, self.hi
+        g["_progress"] = lambda j, p: orig(j, lo + (hi - lo) * min(max(p, 0.0), 1.0)
+                                           if j == jid else p)
+        return self
+
+    def __exit__(self, *a):
+        globals()["_progress"] = self.orig
+
+
+def _run_scene3d(job, img, out_dir):
+    """3D city model of the drawn area. See scene3d.py.
+
+    Our own detectors find the objects - buildings from the delineation run,
+    trees from the land-use model, vehicles from the parking bundle's vehicle
+    detector - and every one is streamed to the map as it is found. The
+    largest are then rebuilt as 3D models, which the map places on the
+    basemap as they finish; the rest stand in as raised outlines.
+    """
+    import scene3d as S3
+    jid = job["id"]
+    params = job.get("params") or {}
+    max_models = int(params.get("max_models") or S3.MAX_MODELS)
+    work = out_dir / "scene3d"
+    work.mkdir(parents=True, exist_ok=True)
+
+    # 1. Buildings: the delineation run itself, its footprints streamed into
+    # THIS job's feed as finished results, exactly as that task draws them.
+    _phase(jid, "finding buildings")
+    bdir = out_dir / "run_buildings"
+    bdir.mkdir(parents=True, exist_ok=True)
+    r1 = _run_hisup(job, img, bdir, progress_span=(0.0, 0.32), phase="finding buildings",
+                    live={"dir": out_dir, "kind": "final"})
+    if r1 is None:
+        return None
+
+    # 2. Trees: the land-use model limited to its tree class, as water
+    # detection is limited to water.
+    _phase(jid, "finding trees")
+    tdir = out_dir / "run_trees"
+    tdir.mkdir(parents=True, exist_ok=True)
+    j2 = dict(job)
+    j2["params"] = dict(params, only_classes=["tree"], vectorize=["tree"])
+    with _ProgressSpan(jid, 0.32, 0.48):
+        r2 = _run_landcover(j2, img, tdir)
+    if r2 is None:
+        return None
+
+    def _layer(path, name, crs):
+        try:
+            import pyogrio
+            if not path.exists() or name not in list(pyogrio.list_layers(str(path))[:, 0]):
+                return []
+            g = gpd.read_file(str(path), layer=name).to_crs(crs)
+        except Exception as e:                                       # noqa: BLE001
+            print("[scene3d] could not read %s/%s: %s" % (path, name, e), flush=True)
+            return []
+        out = []
+        for x in g.geometry:
+            if x is None or x.is_empty:
+                continue
+            if x.geom_type == "MultiPolygon":
+                out.extend(p for p in x.geoms if not p.is_empty)
+            elif x.geom_type == "Polygon":
+                out.append(x)
+        return out
+
+    with rasterio.open(img["cog_path"]) as src:
+        crs = src.crs
+        aoi = _aoi_in_crs(params.get("aoi"), crs)
+        if aoi is None or aoi.is_empty:
+            raise ValueError("draw an area first")
+        blds = [g for g in _layer(bdir / "results.gpkg", "buildings", crs)
+                if aoi.contains(g.centroid)]
+        canopy = _layer(tdir / "results.gpkg", "tree", crs)
+        _phase(jid, "separating trees")
+        crowns = [c for c in S3.split_crowns(canopy) if aoi.contains(c.centroid)]
+        if blds:
+            from shapely.strtree import STRtree
+            tr = STRtree(blds)
+            crowns = [c for c in crowns
+                      if sum(c.intersection(blds[j]).area for j in tr.query(c)) < 0.6 * c.area]
+        for i in range(0, len(crowns), 200):
+            _live_geoms(out_dir, crowns[i:i + 200], crs, "trees", i // 200, simplify_m=0.1)
+
+        # 3. Vehicles: the parking bundle's vehicle detector, tile by tile.
+        _phase(jid, "finding vehicles")
+        with _ProgressSpan(jid, 0.48, 0.56):
+            veh, veh_why = S3.vehicles(src, aoi, cancelled=lambda: _cancelled(jid),
+                                       progress=lambda f: _progress(jid, f))
+        if veh is None:
+            return None
+        if veh:
+            _live_geoms(out_dir, [p for p, _ in veh], crs, "vehicles", 0)
+
+        sink = _Sink(out_dir / "results.gpkg", crs)
+        if blds:
+            sink.add("buildings", blds, [{"area_m2": round(g.area, 2)} for g in blds])
+        if crowns:
+            sink.add("trees", crowns, [{"area_m2": round(g.area, 2)} for g in crowns])
+        if veh:
+            sink.add("vehicles", [p for p, _ in veh],
+                     [{"area_m2": round(p.area, 2), "score": round(s, 3)} for p, s in veh])
+
+        # 4. Every object, largest buildings first, then vehicles, then
+        # trees; the first `max_models` are rebuilt in 3D.
+        objects = ([{"cls": "building", "geom": g, "score": 1.0}
+                    for g in sorted(blds, key=lambda g: -g.area)]
+                   + [{"cls": "vehicle", "geom": p, "score": s} for p, s in veh]
+                   + [{"cls": "tree", "geom": g, "score": 1.0}
+                      for g in sorted(crowns, key=lambda g: -g.area)])
+        for i, o in enumerate(objects):
+            o["id"] = i
+            o["model"] = i < max_models
+
+        # Real heights where an elevation survey covers this image's date -
+        # on Ongole the 2022 drone DSM/DTM. A model rebuilt from a top-down
+        # photograph reads height poorly (it made two-storey houses 2-3 m
+        # tall), so a measured roof wins wherever there is one.
+        hstat = {"state": "off"}
+        try:
+            import height as H
+            import buildings as B
+            ep = H.epoch_for(_epoch_year(img), B.variant_for(img.get("kind")), require=False)
+            meas = [o for o in objects if o["cls"] in ("building", "tree")][:4000]
+            if ep and meas:
+                _phase(jid, "measuring heights")
+                g4 = gpd.GeoSeries([o["geom"] for o in meas], crs=crs).to_crs(4326)
+                got = 0
+                for i in range(0, len(meas), 400):
+                    batch = [{"type": "Feature", "geometry": g.__geo_interface__, "properties": {}}
+                             for g in g4.iloc[i:i + 400]]
+                    batch, st = H.enrich(batch, epoch=ep)
+                    for o, f in zip(meas[i:i + 400], batch):
+                        p = f.get("properties") or {}
+                        h = p.get("height_m")
+                        if isinstance(h, (int, float)) and p.get("quality") in ("good", "rough") and h > 1.5:
+                            o["h_meas"] = round(float(h), 2)
+                            got += 1
+                hstat = {"state": "ok", "epoch": ep, "measured": got, "of": len(meas)}
+            else:
+                hstat = {"state": "no_survey",
+                         "detail": "no elevation survey covers this image's date; heights "
+                                   "are the 3D model's own reading"}
+        except Exception as e:                                       # noqa: BLE001
+            print("[scene3d] heights skipped: %s: %s" % (type(e).__name__, e), flush=True)
+            hstat = {"state": "unavailable", "detail": str(e)[:200]}
+
+        _phase(jid, "preparing %d objects for 3D" % len(objects))
+        S3.write_crops(src, objects, str(work))
+        _progress(jid, 0.58)
+
+    # 5. The 3D step, in its own environment. Our detectors are dropped first
+    # so the card they were on has room for it.
+    n_models = sum(1 for o in objects if o["model"])
+    free_vram()
+    _phase(jid, "building 3D models")
+    with _ProgressSpan(jid, 0.58, 0.995):
+        res3d = S3.build_models(str(work), n_models, cancelled=lambda: _cancelled(jid),
+                                progress=lambda f: _progress(jid, f))
+    if res3d.get("state") == "cancelled":
+        return None
+
+    counts = {"buildings": len(blds), "trees": len(crowns), "vehicles": len(veh)}
+    stats = {
+        "model": "scene3d", "features": counts, "objects": len(objects),
+        "modelled": n_models, "scene3d": res3d,
+        "gsd": (r1.get("stats") or {}).get("gsd"),
+        "note": ("Every building, tree and vehicle was found by this platform's own "
+                 "detectors; the largest %d were rebuilt as 3D models fitted to their "
+                 "outlines, and the rest stand on the map as raised outlines. Heights "
+                 "come from the 3D model's reading of a top-down photograph, so treat "
+                 "them as approximate." % n_models),
+    }
+    stats["heights"] = hstat
+    if veh_why:
+        stats["vehicles_note"] = veh_why
+    # A drone run is straightened after its last window, so the outlines that
+    # streamed in are the raw ones; `align` is what tells the map to swap in
+    # the saved result, exactly as for building delineation.
+    if (r1.get("stats") or {}).get("align"):
+        stats["align"] = r1["stats"]["align"]
+    return {"layers": sink.counts, "stats": stats}
 
 
 def _run_parking(job, img, out_dir):
