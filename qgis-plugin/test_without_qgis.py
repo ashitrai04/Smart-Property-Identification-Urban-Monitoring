@@ -399,6 +399,9 @@ def main():
     check("no boundary and no extent gives None, so the caller can explain",
           lambda: _eq(alg._aoi({}, None, _Any()), None))
 
+    print("\nimages open in QGIS that the server does not have")
+    _register_checks()
+
     print(f"\nagainst the real server at {server}")
     try:
         h = client.health(server, timeout=8)
@@ -454,14 +457,14 @@ def main():
         check("land cover with no open raster says so instead of offering the server",
               landcover_with_no_layers_says_so)
 
-        def server_models_never_offer_qgis_layers():
+        def server_models_offer_server_then_qgis():
             e = imagery_entries(False, QGIS_RASTERS, SERVER_ROWS)
             data = [d for _, d in e]
             assert data[0] is None, "first entry should be Auto"
-            assert data[1:] == ["img_a", "img_b"], data
-            assert not any(isinstance(d, tuple) for d in data),                 "a QGIS layer leaked into a server-side model's list"
-        check("server-side models offer the server catalogue, never a QGIS layer",
-              server_models_never_offer_qgis_layers)
+            assert data[1:3] == ["img_a", "img_b"], data
+            assert data[3:] == [("qgis", "l1"), ("qgis", "l2")], data
+        check("server-side models offer the server catalogue, then the open QGIS rasters",
+              server_models_offer_server_then_qgis)
 
         # ---- the drawn area against the chosen image -------------------
         # Repalle: a 500 m drone image. An area drawn over the same image
@@ -764,6 +767,160 @@ def main():
     print()
     print(("FAILED: " + ", ".join(FAILS)) if FAILS else "all checks passed")
     return 1 if FAILS else 0
+
+
+def _register_checks():
+    import json as _json
+    import os as _os
+    import tempfile
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from building_delineator import client
+    from building_delineator import register as R
+    from building_delineator.gui.panel import imagery_entries, server_epoch_b_entries
+
+    QGIS = [("l1", "Repalle_ORI_64", 0.03), ("l2", "ongole_2026_sat", 0.30)]
+    ROWS = [{"id": "img_a", "name": "Ongole drone", "kind": "drone", "gsd_m": 0.03,
+             "bounds": [80.03, 15.49, 80.07, 15.53], "district": "Prakasam"}]
+
+    def registered_layer_is_not_listed_twice():
+        e = imagery_entries(False, QGIS, ROWS, hide_layers={"l1"})
+        data = [d for _l, d in e]
+        assert ("qgis", "l1") not in data and ("qgis", "l2") in data, data
+    check("a raster already sent is listed once, as the server's", registered_layer_is_not_listed_twice)
+
+    def compare_box_offers_qgis_except_the_first():
+        e = server_epoch_b_entries(ROWS, None, qgis_rasters=QGIS, exclude_layer="l1")
+        data = [d for _l, d in e]
+        assert data == ["img_a", ("qgis", "l2")], data
+    check("the compare-with box offers open rasters too, never the first choice",
+          compare_box_offers_qgis_except_the_first)
+
+    REP = (80.8330855, 16.0195839, 80.8377817, 16.0241257)    # Repalle, 500 m
+    ONG = (80.04, 15.50, 80.05, 15.51)
+
+    def auto_uses_qgis_only_where_server_has_nothing():
+        q = [("l1", REP, 0.03), ("l2", (80.0, 15.0, 81.0, 16.5), 0.30)]
+        assert R.auto_pick(REP, ROWS, q) == "l1", "finest open raster under the area"
+        assert R.auto_pick(ONG, ROWS, q) is None, "server covers Ongole: it chooses"
+        assert R.auto_pick((70, 10, 70.1, 10.1), ROWS, q) is None, "nothing anywhere"
+    check("Auto reaches for an open raster only where the server has no image",
+          auto_uses_qgis_only_where_server_has_nothing)
+
+    def details_are_inferred():
+        _eq(R.infer_kind(0.03), "drone")
+        _eq(R.infer_kind(0.5), "satellite")
+        _eq(R.infer_year("Repalle_ORI_64", "ongole_2017_sat.tif"), "2017")
+        _eq(R.infer_year("x", mtime=1700000000), "2023")
+        _eq(R.infer_district(ONG, ROWS), "Prakasam")
+        _eq(R.infer_district(REP, ROWS), "other")      # ~60 km+ from Ongole
+    check("kind, year and district are worked out without asking", details_are_inferred)
+
+    def cache_ignores_the_tunnel_address():
+        f = _os.path.abspath(__file__)
+        a = R.cache_key("https://a.trycloudflare.com", f)
+        b = R.cache_key("https://b.trycloudflare.com", f)
+        _eq(a, b)
+        assert R.cache_key(None, f, (1, 2, 3, 4)) != a, "a clip is a different upload"
+        _eq(R.known_id(["img_old", "img_a"], {"img_a"}), "img_a")
+        _eq(R.known_id(["img_gone"], {"img_a"}), None)
+    check("a restart of the tunnel does not send the same image again",
+          cache_ignores_the_tunnel_address)
+
+    # A fake data server speaking the real /upload protocol.
+    state = {"bytes": b"", "status": None, "polls": 0, "tok": "k1"}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, obj):
+            body = _json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _ok(self):
+            if self.headers.get("X-Upload-Token") != state["tok"]:
+                self._send(401, {"detail": "Wrong or missing upload key."})
+                return False
+            return True
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            data = self.rfile.read(n)
+            if not self._ok():
+                return
+            if self.path == "/upload/start":
+                body = _json.loads(data)
+                state.update(size=body["size"], meta=body)
+                if state["status"] == "ready":
+                    return self._send(200, {"name": "n1", "status": "ready", "gpu_id": "img_new"})
+                state["status"] = "uploading"
+                return self._send(200, {"name": "n1", "status": "uploading",
+                                        "bytes": len(state["bytes"]), "chunk_mb": 1})
+            if self.path == "/upload/n1/finish":
+                assert len(state["bytes"]) == state["size"]
+                state["status"] = "registering"
+                return self._send(200, {"name": "n1", "status": "registering"})
+
+        def do_PUT(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            data = self.rfile.read(n)
+            if not self._ok():
+                return
+            off = int(self.path.split("offset=")[1])
+            assert off == len(state["bytes"])
+            state["bytes"] += data
+            return self._send(200, {"bytes": len(state["bytes"])})
+
+        def do_GET(self):
+            state["polls"] += 1
+            if state["polls"] >= 2:
+                state["status"] = "ready"
+                return self._send(200, {"name": "n1", "status": "ready", "gpu_id": "img_new"})
+            return self._send(200, {"name": "n1", "status": "registering", "note": "compressing"})
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = "http://127.0.0.1:%d" % srv.server_port
+    blob = _os.urandom(2_500_000)                        # 3 pieces of 1 MB
+    fd, path = tempfile.mkstemp(suffix=".tif")
+    _os.write(fd, blob)
+    _os.close(fd)
+    try:
+        def uploads_in_pieces_and_returns_the_model_id():
+            seen = []
+            gid = client.register_raster(path, "k1", "drone", "Bapatla", "2026", "Repalle",
+                                         server=url, on_progress=lambda p, m: seen.append(p),
+                                         poll=0.01)
+            _eq(gid, "img_new")
+            assert state["bytes"] == blob, "bytes arrived out of order or short"
+            assert state["meta"]["district"] == "Bapatla", state["meta"]
+            assert max(seen) == 100.0, seen
+        check("an image is sent in pieces and comes back with the models' id",
+              uploads_in_pieces_and_returns_the_model_id)
+
+        def second_send_is_answered_at_once():
+            before = len(state["bytes"])
+            _eq(client.register_raster(path, "k1", "drone", "Bapatla", "2026", "Repalle",
+                                       server=url, poll=0.01), "img_new")
+            _eq(len(state["bytes"]), before)
+        check("the same image sent again is not uploaded twice", second_send_is_answered_at_once)
+
+        def wrong_key_says_401():
+            try:
+                client.register_raster(path, "bad", "drone", "x", "2026", "x", server=url, poll=0.01)
+            except client.ServerError as e:
+                assert "401 from /upload" in str(e), e     # the panel forgets the key on this
+                return
+            raise AssertionError("a wrong key was accepted")
+        check("a wrong upload key is reported so the panel can ask again", wrong_key_says_401)
+    finally:
+        srv.shutdown()
+        _os.remove(path)
 
 
 def _with_no_discovery(client, fn):

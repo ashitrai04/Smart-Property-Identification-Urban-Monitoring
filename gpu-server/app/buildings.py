@@ -1381,7 +1381,7 @@ def area_imagery():
                 b = None
         out.append({"id": r.get("id"), "name": r.get("name"),
                     "kind": r.get("kind"), "gsd_m": r.get("gsd_m"),
-                    "bounds": b})
+                    "bounds": b, "district": r.get("district")})
     # Finest first: the same order _pick_imagery would choose in, so the top
     # entry is what "auto" gives you.
     out.sort(key=lambda r: (r.get("gsd_m") is None, r.get("gsd_m") or 9e9))

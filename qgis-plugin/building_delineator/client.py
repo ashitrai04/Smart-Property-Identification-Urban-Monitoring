@@ -345,3 +345,74 @@ def run_area(aoi_geojson, task="hisup", server=DEFAULT_SERVER,
         if status in ("failed", "cancelled"):
             raise ServerError(st.get("message") or f"job {status}")
         time.sleep(poll)
+
+
+# ── registering an image the server has never seen ────────────────
+#
+# Every model except land cover reads the server's own catalogue, so a raster
+# that is only open in QGIS used to stop the run with "no ingested imagery
+# covers that area". These send it through the data server's own upload - the
+# same one the webapp's "Uploaded imagery" uses - which registers it in BOTH of
+# the server's catalogues (the map's and the models'), so it is on the webapp's
+# map afterwards too, and a second run reuses it instead of sending it again.
+
+def upload_config(server=DEFAULT_SERVER, timeout=15):
+    """Does this server take uploads? {"enabled", "chunk_mb", "max_gb", "free_gb"}."""
+    return _request(server, "/upload/config", timeout=timeout)
+
+
+def register_raster(path, token, kind, district, captured, label,
+                    server=DEFAULT_SERVER, on_progress=None, is_cancelled=None,
+                    poll=4.0, wait_s=6 * 3600):
+    """Upload one GeoTIFF and wait until the models can run on it.
+
+    Returns the model server's imagery id. The upload goes in pieces at the
+    server's own byte offsets, so a dropped connection resumes; the same file
+    sent again (same name, size and details) is answered at once from the
+    server's record instead of being sent twice.
+
+    on_progress(percent, message) and is_cancelled() as in run_area.
+    """
+    size = os.path.getsize(path)
+    hdr = {"X-Upload-Token": token or "", "Content-Type": "application/json"}
+    body = {"file_name": os.path.basename(path), "size": size, "kind": kind,
+            "district": district, "captured": str(captured), "label": label}
+    st = _request(server, "/upload/start", data=json.dumps(body).encode(),
+                  method="POST", timeout=60, headers=hdr)
+    name = st["name"]
+    if st.get("status") == "uploading":
+        off = int(st.get("bytes") or 0)
+        step = int(st.get("chunk_mb") or 32) << 20
+        put_hdr = {"X-Upload-Token": token or "",
+                   "Content-Type": "application/octet-stream"}
+        with open(path, "rb") as fh:
+            while off < size:
+                if is_cancelled and is_cancelled():
+                    raise ServerError("cancelled")
+                fh.seek(off)
+                r = _request(server, "/upload/%s?offset=%d" % (urllib.parse.quote(name), off),
+                             data=fh.read(step), method="PUT", timeout=600, headers=put_hdr)
+                off = int(r.get("resume_from", r.get("bytes", off)))
+                if on_progress:
+                    on_progress(100.0 * off / size,
+                                "sending the image: %.0f of %.0f MB" % (off / 1e6, size / 1e6))
+        st = _request(server, "/upload/%s/finish" % urllib.parse.quote(name),
+                      data=b"", method="POST", timeout=300, headers=hdr)
+    t0 = time.time()
+    while st.get("status") not in ("ready", "failed"):
+        if is_cancelled and is_cancelled():
+            raise ServerError("cancelled")
+        if time.time() - t0 > wait_s:
+            raise ServerError("the server did not finish registering the image")
+        if on_progress:
+            on_progress(100.0, "registering on the server: %s"
+                        % (st.get("note") or st.get("status") or "…"))
+        time.sleep(poll)
+        st = _request(server, "/upload/%s" % urllib.parse.quote(name), timeout=60)
+    if st.get("status") == "failed":
+        raise ServerError("the server could not register the image: %s"
+                          % (st.get("why") or "no reason given"))
+    gid = st.get("gpu_id")
+    if not gid:
+        raise ServerError("the image is on the map but the models have no id for it")
+    return gid

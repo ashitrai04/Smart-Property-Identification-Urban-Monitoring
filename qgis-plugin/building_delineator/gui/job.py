@@ -23,16 +23,66 @@ class AreaJobTask(QgsTask):
     # a result that was never streamed, and to ask the height server about the
     # same run - neither of which it could do while the id lived only here.
     started_job = pyqtSignal(str)
+    # (cache key, model-server imagery id) once a QGIS raster is registered,
+    # so the panel remembers it and the next run does not send it again.
+    registered = pyqtSignal(str, str)
 
-    def __init__(self, server, task, aoi, params, description="Delineating buildings"):
+    def __init__(self, server, task, aoi, params, description="Delineating buildings",
+                 registrations=None):
         super().__init__(description, QgsTask.CanCancel)
         self.server, self.task, self.aoi, self.params = server, task, aoi, params
+        # Rasters open in QGIS that the server has never seen: each is made
+        # into an upload copy, registered, and its id put in params[param].
+        self.registrations = list(registrations or [])
         self.job_id = None
         self.total = 0
         self._error = ""
 
+    def _register(self, r):
+        import os
+        import tempfile
+        from .. import register as R
+        tmp = os.path.join(tempfile.gettempdir(),
+                           "urbanly_upload_%s.tif" % os.urandom(4).hex())
+        try:
+            self.note.emit("Preparing %s for the server%s…"
+                           % (r["label"], " (the drawn area only - the file is large)"
+                              if r.get("clip") else ""))
+            R.make_upload_copy(r["src"], tmp, clip=r.get("clip"), clip_srs=r.get("clip_srs"))
+            self.note.emit("   upload copy %.0f MB" % (os.path.getsize(tmp) / 1e6))
+            last = [-10.0]
+
+            def prog(pct, msg):
+                self.setProgress(min(99.0, pct))
+                if pct - last[0] >= 10 or pct >= 100:
+                    last[0] = pct
+                    self.note.emit("   " + msg)
+            gid = client.register_raster(
+                tmp, r["token"], r["kind"], r["district"], r["captured"], r["label"],
+                server=self.server, on_progress=prog, is_cancelled=self.isCanceled)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        self.registered.emit(r["key"], gid)
+        self.note.emit("   registered - on the server's list and the webapp's map now")
+        return gid
+
     def run(self):
-        """Worker thread: start the job, then poll until it ends."""
+        """Worker thread: register any QGIS raster, start the job, then poll until it ends."""
+        try:
+            for r in self.registrations:
+                self.params[r["param"]] = self._register(r)
+                if self.isCanceled():
+                    return False
+            self.setProgress(0)
+        except client.ServerError as e:
+            self._error = "Could not send the image to the server: %s" % e
+            return False
+        except Exception as e:                       # GDAL, disk
+            self._error = "Could not prepare the image: %s" % e
+            return False
         try:
             job = client.start_area(self.aoi, task=self.task, server=self.server, **self.params)
         except client.ServerError as e:

@@ -23,14 +23,16 @@ from qgis.core import (QgsApplication, QgsCoordinateReferenceSystem, QgsCoordina
                        QgsLineSymbol, QgsProject, QgsVectorLayer)
 from qgis.core import Qgis, QgsMessageLog, QgsRasterLayer, QgsRectangle, QgsWkbTypes
 from qgis.gui import QgsRubberBand
-from qgis.PyQt.QtCore import Qt, QTimer
+from qgis.PyQt.QtCore import QSettings, Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QIcon
 from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
-                                 QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
+                                 QFormLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
+                                 QLineEdit, QMessageBox,
                                  QProgressBar, QPushButton, QSlider, QSpinBox, QTextEdit,
                                  QVBoxLayout, QWidget)
 
 from .. import client
+from .. import register as REG
 from .draw_tool import DrawAOITool
 from .job import AreaJobTask
 
@@ -377,7 +379,10 @@ def raster_unplaced(projection, gcp_count, geotransform):
     return geotransform is None or tuple(geotransform) == (0, 1, 0, 0, 0, 1)
 
 
-def imagery_entries(is_raster, qgis_rasters, server_rows):
+QGIS_SUFFIX = " — open in QGIS (sent to the server on Run)"
+
+
+def imagery_entries(is_raster, qgis_rasters, server_rows, hide_layers=()):
     """What the Imagery box should offer. (label, data) pairs, in order.
 
     Pure so it can be tested without QGIS, which is the whole point: this
@@ -386,11 +391,16 @@ def imagery_entries(is_raster, qgis_rasters, server_rows):
     Land cover runs on an upload, so it offers ONLY rasters open in the
     project - listing the server's catalogue beside them invites picking
     something that is not on screen. Every other model is a server-side job
-    streaming from the server's own COGs; it cannot read a file on this
-    machine, so those offer the server's catalogue and never a QGIS layer.
+    streaming from the server's own COGs. Those offer the server's catalogue
+    first and then every raster open in QGIS that the server does not yet
+    have: picking one sends it to the server (once - it is remembered) and
+    the job then runs on it, instead of failing with "no ingested imagery
+    covers that area".
 
     qgis_rasters: (layer_id, name, pixel_size) tuples.
     server_rows:  the /area/imagery dicts.
+    hide_layers:  QGIS layer ids already registered - the server row above
+                  stands for them, and listing both is the same image twice.
     """
     out = []
     if is_raster:
@@ -401,17 +411,22 @@ def imagery_entries(is_raster, qgis_rasters, server_rows):
             out.append(("No raster layer open in QGIS — add one", None))
         return out
 
-    out.append(("Auto — finest the server has over the area", None))
+    out.append(("Auto — finest over the area (server, else an open QGIS raster)", None))
     for im in server_rows or []:
         gsd = im.get("gsd_m")
         out.append(("%s — %s%s" % (im.get("name") or im.get("id"),
                                     im.get("kind") or "?",
                                     (", %.2f m" % gsd) if gsd else ""),
                     im.get("id")))
+    for lid, name, px in qgis_rasters or []:
+        if lid in (hide_layers or ()):
+            continue
+        out.append(("%s%s" % (name, QGIS_SUFFIX), ("qgis", lid)))
     return out
 
 
-def server_epoch_b_entries(server_rows, exclude_id=None):
+def server_epoch_b_entries(server_rows, exclude_id=None, qgis_rasters=(),
+                           exclude_layer=None, hide_layers=()):
     """What "Compare with" should offer for a SERVER-SIDE change product.
 
     Building change and vegetation change compare two of the server's own
@@ -431,6 +446,12 @@ def server_epoch_b_entries(server_rows, exclude_id=None):
                                    im.get("kind") or "?",
                                    (", %.2f m" % gsd) if gsd else ""),
                     im.get("id")))
+    # Rasters open in QGIS too: either date of a comparison can be an image
+    # the server has never seen, sent to it on Run like the first box's.
+    for lid, name, _px in qgis_rasters or ():
+        if lid == exclude_layer or lid in (hide_layers or ()):
+            continue
+        out.append(("%s%s" % (name, QGIS_SUFFIX), ("qgis", lid)))
     if not out:
         out.append(("The server has only one raster — nothing to compare", None))
     return out
@@ -492,6 +513,21 @@ class DelineatorPanel(QWidget):
         self.aoi_band.setWidth(2)
         self._build()
         QTimer.singleShot(0, self.refresh_models)
+
+        # The Imagery list keeps itself current: a raster added to or removed
+        # from the project shows up at once, and the server's list is re-read
+        # every minute - an image registered from the webapp or another QGIS
+        # appears without pressing Check.
+        self._fill_soon = QTimer(self)
+        self._fill_soon.setSingleShot(True)
+        self._fill_soon.setInterval(300)
+        self._fill_soon.timeout.connect(self._fill_imagery)
+        QgsProject.instance().layersAdded.connect(self._fill_soon.start)
+        QgsProject.instance().layersRemoved.connect(self._fill_soon.start)
+        self._poll_imagery = QTimer(self)
+        self._poll_imagery.setInterval(60000)
+        self._poll_imagery.timeout.connect(self._poll_server_imagery)
+        self._poll_imagery.start()
 
         self.settle_timer = QTimer(self)
         self.settle_timer.timeout.connect(self._settle)
@@ -558,9 +594,11 @@ class DelineatorPanel(QWidget):
         self.imagery = QComboBox()
         self._server_rows = []
         self.imagery.setToolTip(
-            "Which registered raster to run on. “Auto” takes the finest "
-            "one covering the area, which is what every run did before this "
-            "box existed.")
+            "Which raster to run on. The server's own come first, then every "
+            "raster open in QGIS: picking one of those sends it to the server "
+            "on Run (once; it is remembered) and the model runs on it. "
+            "“Auto” takes the finest server image covering the area, or, "
+            "if the server has none there, the raster open in QGIS under it.")
         f.addRow("Imagery", self.imagery)
 
         # The second epoch. Water change needs two images and the question is
@@ -1311,6 +1349,148 @@ class DelineatorPanel(QWidget):
         self.count.setText("change map")
         self._log("Finished — change raster added to the map.")
 
+    # ── rasters open in QGIS that the server does not have ─────────
+    def _registry(self):
+        """{cache key: [model-server imagery ids]} for rasters already sent."""
+        try:
+            reg = json.loads(QSettings().value("urbanly/registered", "{}") or "{}")
+        except ValueError:
+            return {}
+        return {k: (v if isinstance(v, list) else [v]) for k, v in reg.items()}
+
+    def _server_ids(self):
+        return {r.get("id") for r in getattr(self, "_server_rows", [])}
+
+    def _remember(self, key, gid):
+        reg = self._registry()
+        reg[key] = [gid] + [g for g in reg.get(key, []) if g != gid][:4]
+        QSettings().setValue("urbanly/registered", json.dumps(reg))
+        self._refresh_imagery()
+
+    def _layer_src(self, lyr):
+        return lyr.source().split("|")[0]
+
+    def _layer_bounds(self, lyr):
+        """The layer's footprint as (west, south, east, north) in EPSG:4326."""
+        tr = QgsCoordinateTransform(lyr.crs(), QgsCoordinateReferenceSystem("EPSG:4326"),
+                                    QgsProject.instance())
+        r = tr.transformBoundingBox(lyr.extent())
+        return (r.xMinimum(), r.yMinimum(), r.xMaximum(), r.yMaximum())
+
+    def _layer_gsd(self, lyr):
+        px = lyr.rasterUnitsPerPixelX() or 0.0
+        if lyr.crs().isGeographic():
+            c = lyr.extent().center().y()
+            return px * 111320.0 * max(0.1, math.cos(math.radians(c)))
+        return px
+
+    def _known_gid(self, lyr):
+        """The server id this layer was registered under, if the server still has it."""
+        return REG.known_id(self._registry().get(REG.cache_key(self.resolved, self._layer_src(lyr))),
+                            self._server_ids())
+
+    def _hidden_layers(self):
+        return {l.id() for l in self._qgis_rasters() if self._known_gid(l)}
+
+    def _poll_server_imagery(self):
+        if self.task is None and self.resolved and self.isVisible():
+            self._refresh_imagery()
+
+    def _upload_token(self, url):
+        """The server's upload key: asked for once, then remembered.
+
+        Writes to the server need it - its address is public, and an open
+        upload would be free disk for anyone. On the A100 it is in
+        upload.env beside the code; the webapp's Uploaded imagery uses the same.
+        """
+        try:
+            cfg = client.upload_config(url, timeout=15)
+        except client.ServerError as e:
+            QMessageBox.information(
+                self, "This server cannot take new images",
+                "The image is not on the server and this server does not "
+                "accept uploads (%s). Pick an image from the server's list, "
+                "or run on a server that is newer." % e)
+            return None
+        if not cfg.get("enabled"):
+            QMessageBox.information(
+                self, "Uploads are switched off",
+                "The image is not on the server, and uploads are switched off "
+                "there (no upload key is set on the server).")
+            return None
+        tok = (QSettings().value("urbanly/upload_key", "") or "").strip()
+        if tok:
+            return tok
+        tok, ok = QInputDialog.getText(
+            self, "Upload key",
+            "This image is not on the server yet, so it will be sent there "
+            "first.\n\nEnter the server's upload key (asked once, then "
+            "remembered on this computer):", QLineEdit.Password)
+        tok = (tok or "").strip()
+        if not ok or not tok:
+            return None
+        QSettings().setValue("urbanly/upload_key", tok)
+        return tok
+
+    def _registration(self, layer_id, param, url):
+        """(server id, None) if the layer is already on the server, else
+        (None, a registration for the job to carry out), or False if it
+        cannot be sent - having already said why."""
+        lyr = QgsProject.instance().mapLayer(layer_id)
+        if lyr is None:
+            QMessageBox.information(self, "Layer gone", "That QGIS layer is no longer in the project.")
+            return False
+        src = self._layer_src(lyr)
+        bounds = self._layer_bounds(lyr)
+        clip = clip_srs = None
+        try:
+            size = os.path.getsize(src)
+        except OSError:
+            size = 0
+        if size > REG.WHOLE_MAX_BYTES:
+            # Too big to send whole for one run: the drawn area plus a margin.
+            ring = self._aoi_geojson()["geometry"]["coordinates"][0]
+            tr = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4326"),
+                                        lyr.crs(), QgsProject.instance())
+            pts = [tr.transform(QgsPointXY(float(x), float(y))) for x, y in ring]
+            m = REG.CLIP_MARGIN_M
+            if lyr.crs().isGeographic():
+                m = m / 111320.0
+            xs, ys = [p.x() for p in pts], [p.y() for p in pts]
+            clip = (min(xs) - m, max(ys) + m, max(xs) + m, min(ys) - m)
+            clip_srs = lyr.crs().toWkt()
+        key = REG.cache_key(url, src, clip)
+        gid = REG.known_id(self._registry().get(key), self._server_ids())
+        if gid:
+            return gid, None
+        tok = self._upload_token(url)
+        if not tok:
+            return False
+        try:
+            mtime = os.path.getmtime(src)
+        except OSError:
+            mtime = None
+        return None, {
+            "param": param, "src": src, "clip": clip, "clip_srs": clip_srs,
+            "token": tok, "key": key, "bounds": bounds,
+            "kind": REG.infer_kind(self._layer_gsd(lyr)),
+            "district": REG.infer_district(bounds, getattr(self, "_server_rows", [])),
+            "captured": REG.infer_year(lyr.name(), os.path.basename(src), mtime=mtime),
+            "label": lyr.name() + (" (part)" if clip else ""),
+        }
+
+    def _auto_qgis(self):
+        """Auto's fallback: the open raster under the area when the server has none there."""
+        bb = self._aoi_wgs84().boundingBox()
+        aoi = (bb.xMinimum(), bb.yMinimum(), bb.xMaximum(), bb.yMaximum())
+        rasters = []
+        for lyr in self._qgis_rasters():
+            try:
+                rasters.append((lyr.id(), self._layer_bounds(lyr), self._layer_gsd(lyr)))
+            except Exception:
+                continue
+        return REG.auto_pick(aoi, getattr(self, "_server_rows", []), rasters)
+
     def _refresh_imagery(self, url=None):
         """Re-read the server's catalogue, then rebuild the Imagery box."""
         try:
@@ -1349,7 +1529,8 @@ class DelineatorPanel(QWidget):
                 px = 0
             rasters.append((lyr.id(), lyr.name(), px))
         entries = imagery_entries(self._is_upload(), rasters,
-                                  getattr(self, "_server_rows", []))
+                                  getattr(self, "_server_rows", []),
+                                  hide_layers=self._hidden_layers())
         self.imagery.blockSignals(True)
         self.imagery.clear()
         for label, data in entries:
@@ -1382,7 +1563,9 @@ class DelineatorPanel(QWidget):
             # rasters, so the box lists those and not the open project.
             entries = server_epoch_b_entries(
                 getattr(self, "_server_rows", []),
-                chosen if isinstance(chosen, str) else None)
+                chosen if isinstance(chosen, str) else None,
+                qgis_rasters=rasters, exclude_layer=exclude,
+                hide_layers=self._hidden_layers())
         else:
             entries = epoch_b_entries(rasters, exclude)
         for label, data in entries:
@@ -1762,14 +1945,53 @@ class DelineatorPanel(QWidget):
                 self._run_waterchange_on_qgis_layers(chosen_img[1], chosen_b[1], url)
                 return
 
-            if is_qgis:
+            if is_qgis and self._is_upload():
                 # A layer the server has never seen. Clip and upload instead
                 # of queuing an area job, which can only read the server's
                 # own catalogue.
                 self._run_on_qgis_layer(chosen_img[1], url)
                 return
 
+            # Server-side models on an image the server does not have: it is
+            # sent there first (by the job, off the GUI thread) and the run
+            # then reads it like any other. Auto reaches for an open raster
+            # only when nothing on the server covers the area.
+            registrations = []
             aoi = self._aoi_geojson()
+            if chosen_img is None and not self._wants_epochs() and hasattr(self, "imagery"):
+                lid = self._auto_qgis()
+                if lid:
+                    lyr = QgsProject.instance().mapLayer(lid)
+                    self._log("Auto: the server has no image over this area - using "
+                              "%s, open in QGIS" % (lyr.name() if lyr else lid))
+                    chosen_img, is_qgis = ("qgis", lid), True
+            chosen_lid = chosen_img[1] if is_qgis else None
+            if is_qgis:
+                got = self._registration(chosen_img[1], "imagery_id", url)
+                if got is False:
+                    self._reset_run_ui()
+                    return
+                chosen_img, reg = got
+                if reg:
+                    registrations.append(reg)
+                    self._log("Imagery: %s (not on the server yet - it is sent first, "
+                              "filed as %s %s, %s)" % (reg["label"], reg["district"],
+                                                       reg["captured"], reg["kind"]))
+                    where = aoi_vs_image(aoi, reg["bounds"])
+                    if where == "outside":
+                        self._reset_run_ui()
+                        QMessageBox.information(
+                            self, "The area is not over this image",
+                            "The area you drew does not overlap %s." % reg["label"])
+                        return
+                    if where == "partial":
+                        g = self._aoi_wgs84().intersection(
+                            QgsGeometry.fromRect(QgsRectangle(*reg["bounds"])))
+                        if not g.isEmpty():
+                            aoi = {"type": "Feature", "properties": {},
+                                   "geometry": json.loads(g.asJson())}
+                            self._log("   area trimmed to the image's footprint")
+
             if chosen_img:
                 params["imagery_id"] = chosen_img
                 self._log("Imagery: %s" % self.imagery.currentText())
@@ -1817,7 +2039,25 @@ class DelineatorPanel(QWidget):
             # someone looking at a panel that never asked for one.
             if self._needs_server_epoch_b():
                 other = self.imagery_b.currentData()
-                if not other or not chosen_img:
+                if isinstance(other, tuple) and other[0] == "qgis":
+                    if other[1] == chosen_lid:
+                        self._reset_run_ui()
+                        QMessageBox.information(
+                            self, "Same image twice",
+                            "Both boxes name the same raster, so there is nothing "
+                            "to compare.")
+                        return
+                    else:
+                        got = self._registration(other[1], "imagery_id_b", url)
+                        if got is False:
+                            self._reset_run_ui()
+                            return
+                        other, reg_b = got
+                        if reg_b:
+                            registrations.append(reg_b)
+                            other = "pending:b"
+                have_a = chosen_img or any(r["param"] == "imagery_id" for r in registrations)
+                if not other or not have_a:
                     self._reset_run_ui()
                     QMessageBox.information(
                         self, "Two epochs needed",
@@ -1834,10 +2074,13 @@ class DelineatorPanel(QWidget):
                         "Both boxes name the same raster, so there is nothing "
                         "to compare.")
                     return
-                params["imagery_id_b"] = other
+                if other != "pending:b":
+                    params["imagery_id_b"] = other
                 self._log("Compare with: %s" % self.imagery_b.currentText())
 
-            self.task = AreaJobTask(url, self.model.currentData(), aoi, params)
+            self.task = AreaJobTask(url, self.model.currentData(), aoi, params,
+                                    registrations=registrations)
+            self.task.registered.connect(self._remember)
             self.task.started_job.connect(self._job_started)
             self.task.found.connect(self._add_buildings)
             self.task.note.connect(self._log)
@@ -2300,6 +2543,10 @@ class DelineatorPanel(QWidget):
         self.btn_height.setEnabled(True)
 
     def _failed(self, message):
+        if "401 from /upload" in message:
+            # A wrong key is forgotten, so the next run asks again.
+            QSettings().remove("urbanly/upload_key")
+            message += "\n\nThe upload key was not accepted; you will be asked for it again."
         self._log(f"Failed: {message}")
         QMessageBox.warning(self, "The job failed", message)
 
@@ -2488,6 +2735,12 @@ class DelineatorPanel(QWidget):
                 self._log("Could not write the class table: %s" % str(e)[:120])
 
     def unload(self):
+        try:
+            self._poll_imagery.stop()
+            QgsProject.instance().layersAdded.disconnect(self._fill_soon.start)
+            QgsProject.instance().layersRemoved.disconnect(self._fill_soon.start)
+        except Exception:
+            pass
         if self.task:
             self.task.cancel()
         self.aoi_band.reset(QgsWkbTypes.PolygonGeometry)
