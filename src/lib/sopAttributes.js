@@ -618,6 +618,7 @@ export function findingRows(props) {
         push("Height verdict", {
             "vertical-growth": "grew taller",
             "vertical-reduction": "became shorter",
+            "reduction-unconfirmed": "read shorter, unconfirmed",
             "height-consistent": "no height change",
             "built-up": "new, this is its height",
             "height-removed": "this height has gone",

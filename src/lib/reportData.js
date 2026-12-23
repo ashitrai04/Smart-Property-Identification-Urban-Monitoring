@@ -159,6 +159,8 @@ function changeContent({ task, legend, areaM2, hc = null }) {
                    : hc.median_growth_m != null ? ")" : ""));
         }
         if (shrankN) bits.push(`${shrankN} measured shorter`);
+        const uncN = v["reduction-unconfirmed"] || 0;
+        if (uncN) bits.push(`${uncN} read shorter but are still standing (unconfirmed, not counted)`);
         return ` Of ${hc.assessed ?? 0} buildings standing on both dates, `
              + `${bits.join(" and ")} — vertical change a plan-view comparison cannot see.`;
     })();

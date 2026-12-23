@@ -26,6 +26,7 @@ import { runLabel, runWhen } from "./RunsRail";
 import { registerTour, unregisterTour } from "../tour/tourBus";
 import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
 import SendReportPanel from "./SendReportPanel";
+import Scene3DLayer from "./Scene3DLayer";
 import { LAYER_COLOUR as C } from "../lib/layerPalette";
 import { featurePopupHTML, featureTitle } from "../lib/sopAttributes";
 
@@ -167,6 +168,11 @@ const LAYER_COLOURS = {
      * colours for one thing, on one screen.
      */
     buildings: C.buildings,
+    // 3D city model: what its detectors stream in while the run finds them.
+    trees: "#4f8a3c",
+    vehicles: "#5b7fa8",
+    green_cover: "#6aa84f",
+    open_plots: "#c9a56a",
     roads: C.roads,
     road_centrelines: C.road_centrelines,
     water: C.waterbodies,
@@ -545,6 +551,25 @@ function legendTitle(tasks, id) {
  * scatters by 0.3 m, and the difference is invisible in the headline. So the
  * calibration line sits directly under the counts, not behind a disclosure.
  */
+// How the two dates of a change run were lined up. Quiet when it went well;
+// a warning when the images disagree too much to call anything new or gone.
+function RegistrationNote({ reg }) {
+    if (!reg || !reg.state) return null;
+    const warn = reg.state === "poor" || reg.state === "unmeasured";
+    const bits = [];
+    if (reg.state === "good") {
+        bits.push("Dates aligned automatically");
+        if (reg.residual_m != null) bits.push(`leftover ${reg.residual_m} m`);
+        if (reg.twins_merged) bits.push(`${reg.twins_merged} shifted buildings kept as unchanged`);
+    }
+    return (
+        <p className="text-[10px]"
+           style={{ color: warn ? "var(--warn, #F59E0B)" : "var(--text-mute)" }}>
+            {warn ? reg.note : bits.join(" · ")}
+        </p>
+    );
+}
+
 function HeightChangeBlock({ hc }) {
     if (!hc || hc.state === "off") return null;
 
@@ -564,6 +589,9 @@ function HeightChangeBlock({ hc }) {
     const cal = hc.calibration || {};
     const grew = v["vertical-growth"] || 0;
     const shrank = v["vertical-reduction"] || 0;
+    // Shorter on the later date with the walls still standing: shown, but
+    // not as a finding - a blurred surface reads tall roofs short.
+    const shrankUnc = v["reduction-unconfirmed"] || 0;
     const same = v["height-consistent"] || 0;
     const empty = v["earlier-surface-empty"] || 0;
 
@@ -585,6 +613,7 @@ function HeightChangeBlock({ hc }) {
                 <span className="mono">{grew}</span> taller
                 {" · "}<span className="mono">{same}</span> unchanged
                 {shrank > 0 && <>{" · "}<span className="mono">{shrank}</span> shorter</>}
+                {shrankUnc > 0 && <>{" · "}<span className="mono">{shrankUnc}</span> read shorter (unconfirmed)</>}
                 {" "}of <span className="mono">{hc.assessed ?? 0}</span> assessed
             </div>
 
@@ -1800,6 +1829,13 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             } catch { /* answered below */ }
             // A run that failed or is still going has no result to draw yet:
             // say which, rather than that the result has gone missing.
+            // A 3D city model still being built is followed live: its own
+            // panel polls the run and adds each model to the map as it is made.
+            if (jobState && t === "scene3d"
+                && (jobState.status === "queued" || jobState.status === "running")) {
+                setJob({ id, task: "scene3d", status: jobState.status, replay: true });
+                return;
+            }
             if (jobState && jobState.status !== "done") {
                 setErr(jobState.status === "queued" || jobState.status === "running"
                     ? `That run is still going (${Math.round(jobState.percent || 0)}%${jobState.message ? ` - ${jobState.message}` : ""}). It will appear here when it finishes.`
@@ -3120,6 +3156,14 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                 </>
             )}
 
+            {/* ── 3D city model: right under the run's progress, so the 3D view,
+                 the turn-around and the layer switches are in sight from the
+                 first object found to the last model made, and after. ── */}
+            {job?.id && (job.task === "scene3d" || shownTask === "scene3d"
+                         || (task === "scene3d" && !job.task)) && (
+                <Scene3DLayer key={job.id} map={map} jobId={job.id} status={job.status} />
+            )}
+
             {err && (
                 <p className="rounded-md px-2 py-1.5 text-[10px]"
                    style={{ background: "var(--danger-dim)", border: "1px solid var(--danger)", color: "var(--danger)" }}>
@@ -3441,6 +3485,9 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                                onChange={(e) => setOpacity(Number(e.target.value))}
                                className="w-full accent-[var(--accent)]" />
                     </label>
+
+                    {/* ── how well the two dates lined up ── */}
+                    <RegistrationNote reg={job?.stats?.registration} />
 
                     {/* ── height change, for the two-epoch building pass ── */}
                     <HeightChangeBlock hc={job?.stats?.height_change} />
