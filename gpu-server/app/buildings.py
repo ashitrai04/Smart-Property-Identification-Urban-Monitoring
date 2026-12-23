@@ -1724,7 +1724,7 @@ def area_model(jid: str, name: str):
     import re as _re
     from fastapi.responses import FileResponse
     from config import RESULTS
-    if not _re.fullmatch(r"[A-Za-z0-9_]{1,40}", jid) or not _re.fullmatch(r"\d{5}\.glb", name):
+    if not _re.fullmatch(r"[A-Za-z0-9_]{1,40}", jid) or not _re.fullmatch(r"\d{5}(_m)?\.glb", name):
         raise HTTPException(400, "bad model name")
     path = os.path.join(str(RESULTS), jid, "scene3d", "models", name)
     if not os.path.exists(path):

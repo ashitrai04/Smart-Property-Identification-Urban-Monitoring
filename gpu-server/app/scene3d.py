@@ -261,7 +261,7 @@ def write_crops(src, objects, work):
             # The roof photograph, at the image's own resolution: the 3D model
             # reads a 768 px crop, but the roof it is draped with should be as
             # sharp as the survey is.
-            if o["cls"] == "building":
+            if True:                                 # every modelled object wears its own top
                 ntx = int(min(ROOF_TEX_PX, max(256, 2 * hs / gsd)))
                 a = src.read([1, 2, 3], window=from_bounds(*bb, src.transform),
                              out_shape=(3, ntx, ntx), boundless=True, fill_value=0,
@@ -299,22 +299,23 @@ def status(work):
             "failed": sum(1 for n in names if n.endswith(".err"))}
 
 
-def build_models(work, n_models, cancelled=lambda: False, progress=lambda f: None):
-    """Run the workers to completion. -> dict for the job's stats.
+def build_models(work, n_models, cancelled=lambda: False, progress=lambda f: None,
+                 phase=lambda t: None):
+    """Run workers until every object is modelled. -> dict for the job's stats.
 
-    A worker per card with room, sharing the list by index; when they are
-    all done, one more short run applies the colour pass to every model.
-    Cancelling the job kills the workers' process groups and nothing else.
+    The cards are shared, so a lack of room is waited out, never failed:
+    - no card with room: wait, saying so, and start when one frees;
+    - a worker that exits with objects left (it died, or the card filled
+      while it loaded): another is started when there is room;
+    - a second card freeing up mid-run gets a second worker.
+    Workers take objects from one shared list, so none is lost or done twice.
+    When every object is in, one short run applies the colour grade.
     """
     ok, why = available()
     if not ok:
         return {"state": "unavailable", "detail": why}
     if n_models == 0:
         return {"state": "nothing_to_model"}
-    gpus = _free_gpus()
-    if not gpus:
-        return {"state": "no_gpu", "detail": "no graphics card has %d MB free for the 3D "
-                                             "step right now" % GPU_FREE_MB}
     os.makedirs(os.path.join(work, "models"), exist_ok=True)
     py = os.path.join(HOME, "env", "bin", "python")
     repo = os.path.join(HOME, "sam-3d-objects")
@@ -323,43 +324,65 @@ def build_models(work, n_models, cancelled=lambda: False, progress=lambda f: Non
                CUDA_HOME=os.path.join(HOME, "env"),
                PATH=os.path.join(HOME, "env", "bin") + ":" + os.environ.get("PATH", ""))
     env.pop("PYTHONPATH", None)
+    n_launch = 0
 
-    def launch(args, gpu, tag):
-        log = open(os.path.join(work, "worker_%s.log" % tag), "a")
+    def launch(args, gpu):
+        nonlocal n_launch
+        n_launch += 1
+        log = open(os.path.join(work, "worker_%d.log" % n_launch), "a")
         return subprocess.Popen([py, script, work, repo] + args, stdout=log,
                                 stderr=subprocess.STDOUT, start_new_session=True,
                                 env=dict(env, CUDA_VISIBLE_DEVICES=str(gpu)))
 
-    procs = [launch(["build", str(k), str(len(gpus))], g, str(k)) for k, g in enumerate(gpus)]
-    t0 = time.time()
+    def kill(p):
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+        except Exception:
+            pass
+
+    running = {}                                   # gpu -> process
+    t0, waited, last_look = time.time(), 0.0, 0.0
     try:
-        while any(p.poll() is None for p in procs):
+        while True:
             if cancelled():
-                for p in procs:
-                    try:
-                        os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-                    except Exception:
-                        pass
+                for p in running.values():
+                    kill(p)
                 return {"state": "cancelled", **status(work)}
+            running = {g: p for g, p in running.items() if p.poll() is None}
             st = status(work)
+            left = n_models - st["done"] - st["failed"]
             progress(min(0.98, (st["done"] + st["failed"]) / max(n_models, 1)))
+            if left <= 0 and not running:
+                break
+            # More hands while there is work: a card with room and no worker.
+            if left > 0 and len(running) < MAX_WORKERS and time.time() - last_look > 20:
+                last_look = time.time()
+                for g in _free_gpus():
+                    if g not in running and len(running) < MAX_WORKERS and left > len(running):
+                        running[g] = launch(["build"], g)
+            if left > 0 and not running:
+                phase("waiting for a free graphics card - the cards are in use by other work; "
+                      "the run continues by itself when one frees up")
+                waited += 4
+            elif running:
+                phase("building 3D models (%d of %d)" % (st["done"], n_models))
             time.sleep(4)
         st = status(work)
-        # The colour pass, across the whole scene at once so neighbouring
-        # models agree. Fast - no network, just the vertex colours.
         if st["done"]:
-            p = launch(["enhance"], gpus[0], "enhance")
-            p.wait(timeout=600)
-        return {"state": "done", "gpus": len(gpus), "secs": round(time.time() - t0),
-                "enhanced": os.path.exists(os.path.join(work, "models", "enhanced.json")),
-                **status(work)}
+            phase("colour grading the scene")
+            g = (_free_gpus() or [0])[0]
+            p = launch(["enhance"], g)
+            try:
+                p.wait(timeout=900)
+            except subprocess.TimeoutExpired:
+                kill(p)
+        return {"state": "done", "workers_started": n_launch, "secs": round(time.time() - t0),
+                "waited_for_card_s": round(waited),
+                "enhanced": os.path.exists(os.path.join(work, "models", "enhanced.json")), **st}
     finally:
-        for p in procs:
+        for p in running.values():
             if p.poll() is None:
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-                except Exception:
-                    pass
+                kill(p)
 
 
 def scene_payload(work):

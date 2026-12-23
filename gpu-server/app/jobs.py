@@ -5483,6 +5483,36 @@ class _ProgressSpan:
         globals()["_progress"] = self.orig
 
 
+def _patient(jid, label, fn):
+    """Run one step of a 3D city model job, waiting out a full card.
+
+    The cards are shared: someone else's work filling one is not this job
+    failing. Out of memory frees what this process holds, waits - longer
+    each time, up to two minutes - and runs the step again; anything else is
+    a real error and is raised. Cancelling the job ends the wait.
+    """
+    wait = 20
+    while True:
+        try:
+            return fn()
+        except Exception as e:                                       # noqa: BLE001
+            t = (type(e).__name__ + " " + str(e)).lower()
+            if "out of memory" not in t and "outofmemory" not in t:
+                raise
+            if _cancelled(jid):
+                return None
+            free_vram()
+            try:
+                import torch
+                torch.cuda.empty_cache()
+            except Exception:                                        # noqa: BLE001
+                pass
+            _phase(jid, "%s: waiting for room on the graphics card (in use by other work)" % label)
+            print("[scene3d] %s: card full, retrying in %d s" % (label, wait), flush=True)
+            time.sleep(wait)
+            wait = min(120, wait * 2)
+
+
 def _run_scene3d(job, img, out_dir):
     """3D city model of the drawn area. See scene3d.py.
 
@@ -5504,8 +5534,9 @@ def _run_scene3d(job, img, out_dir):
     _phase(jid, "finding buildings")
     bdir = out_dir / "run_buildings"
     bdir.mkdir(parents=True, exist_ok=True)
-    r1 = _run_hisup(job, img, bdir, progress_span=(0.0, 0.32), phase="finding buildings",
-                    live={"dir": out_dir, "kind": "final"})
+    r1 = _patient(jid, "finding buildings", lambda: _run_hisup(
+        job, img, bdir, progress_span=(0.0, 0.32), phase="finding buildings",
+        live={"dir": out_dir, "kind": "final"}))
     if r1 is None:
         return None
 
@@ -5517,7 +5548,7 @@ def _run_scene3d(job, img, out_dir):
     j2 = dict(job)
     j2["params"] = dict(params, only_classes=["tree"], vectorize=["tree"])
     with _ProgressSpan(jid, 0.32, 0.48):
-        r2 = _run_landcover(j2, img, tdir)
+        r2 = _patient(jid, "finding trees", lambda: _run_landcover(j2, img, tdir))
     if r2 is None:
         return None
 
@@ -5561,8 +5592,9 @@ def _run_scene3d(job, img, out_dir):
         # 3. Vehicles: the parking bundle's vehicle detector, tile by tile.
         _phase(jid, "finding vehicles")
         with _ProgressSpan(jid, 0.48, 0.56):
-            veh, veh_why = S3.vehicles(src, aoi, cancelled=lambda: _cancelled(jid),
-                                       progress=lambda f: _progress(jid, f))
+            veh, veh_why = _patient(jid, "finding vehicles", lambda: S3.vehicles(
+                src, aoi, cancelled=lambda: _cancelled(jid),
+                progress=lambda f: _progress(jid, f))) or (None, "")
         if veh is None:
             return None
         if veh:
@@ -5632,7 +5664,8 @@ def _run_scene3d(job, img, out_dir):
     _phase(jid, "building 3D models")
     with _ProgressSpan(jid, 0.58, 0.995):
         res3d = S3.build_models(str(work), n_models, cancelled=lambda: _cancelled(jid),
-                                progress=lambda f: _progress(jid, f))
+                                progress=lambda f: _progress(jid, f),
+                                phase=lambda t: _phase(jid, t))
     if res3d.get("state") == "cancelled":
         return None
 
