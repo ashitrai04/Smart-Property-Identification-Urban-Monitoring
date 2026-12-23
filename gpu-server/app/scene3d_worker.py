@@ -64,14 +64,26 @@ def place(v, f, poly):
     s = math.sqrt(poly.convex_hull.area / max(foot.area, 1e-9))
     c = np.array(poly.centroid.coords[0])
     best = (-1.0, 0, 1)
-    for mir in (1, -1):
-        fm = affinity.scale(affinity.scale(foot, xfact=mir, yfact=-1, origin=(0, 0)), s, s, origin=(0, 0))
-        for th in range(0, 360, 5):
-            g = affinity.rotate(fm, th, origin=(0, 0))
-            g = affinity.translate(g, c[0] - g.centroid.x, c[1] - g.centroid.y)
-            i = g.intersection(poly).area / max(g.union(poly).area, 1e-9)
+
+    def score(fm, th):
+        g = affinity.rotate(fm, th, origin=(0, 0))
+        g = affinity.translate(g, c[0] - g.centroid.x, c[1] - g.centroid.y)
+        return g.intersection(poly).area / max(g.union(poly).area, 1e-9)
+
+    # Coarse every 10 degrees, then every degree around the best: fewer
+    # evaluations than a 5-degree sweep, and a finer angle.
+    fms = {mir: affinity.scale(affinity.scale(foot, xfact=mir, yfact=-1, origin=(0, 0)), s, s,
+                               origin=(0, 0)) for mir in (1, -1)}
+    for mir, fm in fms.items():
+        for th in range(0, 360, 10):
+            i = score(fm, th)
             if i > best[0]:
                 best = (i, th, mir)
+    b_iou, b_th, b_mir = best
+    for th in range(b_th - 6, b_th + 7):
+        i = score(fms[b_mir], th % 360)
+        if i > best[0]:
+            best = (i, th % 360, b_mir)
     iou, th, mir = best
     e = p2[:, 0] * mir * s
     n = -p2[:, 1] * s
@@ -856,22 +868,35 @@ def _is_oom(e):
 
 
 def build():
-    """Model objects from the shared list until none is left.
+    """Model objects from the shared list until it is finished and empty.
+
+    The list grows while the job's other detectors run, so the worker keeps
+    the model loaded and looks again rather than exiting. The GPU and the CPU
+    work in parallel: while the next object is generated, the previous one is
+    fitted, cleaned and saved in a side thread.
 
     The cards are shared with other people. Running out of memory part-way is
-    therefore not a failure of the object: the worker frees what it holds,
-    waits and tries the same object again. Only an error that is not about
-    memory marks an object as not modellable.
+    not a failure of the object: the worker frees what it holds, waits and
+    tries the same object again. Only an error that is not about memory
+    marks an object as not modellable.
     """
     import torch
+    from concurrent.futures import ThreadPoolExecutor
     from shapely.geometry import Polygon
     os.chdir(REPO)
     sys.path.insert(0, os.path.join(REPO, "notebook"))
     from inference import Inference, load_image, load_single_mask
 
-    objs = [o for o in json.load(open(os.path.join(WORK, "objects.json")))["objects"]
-            if o.get("how") == "sam3d"]
-    if not objs:
+    final = os.path.join(WORK, "objects.final")
+
+    def listing():
+        try:
+            return [o for o in json.load(open(os.path.join(WORK, "objects.json")))["objects"]
+                    if o.get("how") == "sam3d"]
+        except (OSError, ValueError):
+            return []
+
+    if not listing() and os.path.exists(final):
         log("WORKER_DONE")
         return
     try:
@@ -881,68 +906,91 @@ def build():
             log("NO_ROOM: the card filled up while loading - the job will start another worker later")
             sys.exit(3)
         raise
-    log("worker ready, %d objects on the list" % len(objs))
-    done, t0 = 0, time.time()
-    for o in objs:
+    log("worker ready")
+    stats = {"done": 0, "t0": time.time()}
+
+    def finish(o, out, t):
+        """CPU half: fit, clean, save. Runs beside the next generation."""
         dst = os.path.join(MODELS, "%05d.glb" % o["id"])
-        if os.path.exists(dst[:-4] + ".json") or os.path.exists(dst[:-4] + ".err"):
-            continue
-        if not _claim(o["id"]):
-            continue
-        d = os.path.join(WORK, "crops", "%05d" % o["id"])
-        t, wait = time.time(), 15
-        while True:
-            try:
-                out = run_model(inf, load_image(os.path.join(d, "image.png")), load_single_mask(d, index=0))
-                v, f, col = lighten(as_mesh(out["glb"]), FACES.get(o["cls"], 3000))
-                poly = Polygon(o["poly"])
-                w, ff, iou, th, h = place(v, f, poly)
-                # The model as it came out: its own shape, texture and
-                # proportions, fitted to the outline - the default look.
-                scene, h = plain_model(w, ff, col)
-                scene.export(dst, file_type="glb")
-                if o["cls"] == "building":
-                    # The "Realistic" switch: straight walls on the outline,
-                    # photographed roof, drawn facades, surveyed height.
-                    real, _ = clean_building(w, ff, col, o, o.get("h_meas"))
-                    real.export(dst[:-4] + "_r.glb", file_type="glb")
-                # The .json is written last: the server counts a model as
-                # made only when both files exist.
-                with open(dst[:-4] + ".json", "w") as fh:
-                    json.dump({"id": o["id"], "cls": o["cls"], "lon": o["lon"], "lat": o["lat"],
-                               "height_m": round(h, 2),
-                               "height_source": "survey" if o.get("h_meas") else "model",
-                               "fit_iou": round(iou, 3), "rot_deg": th,
-                               "faces": int(len(ff)), "secs": round(time.time() - t, 1)}, fh)
-                done += 1
-                if done == 1:
-                    log("first model done, GPU peak %.1f GB" % (torch.cuda.max_memory_allocated() / 2**30))
-                if done % 10 == 0:
-                    log("%d done, %.1f s each" % (done, (time.time() - t0) / done))
-                break
-            except Exception as e:
-                if _is_oom(e):
-                    # Someone else is using the card. Give back what we hold
-                    # and wait - longer each time, up to a minute.
-                    try:
-                        del out
-                    except Exception:
-                        pass
-                    torch.cuda.empty_cache()
-                    log("card full on object %d - waiting %d s and trying again" % (o["id"], wait))
-                    with open(os.path.join(WORK, "waiting.flag"), "w") as fh:
-                        fh.write(str(time.time()))
-                    time.sleep(wait)
-                    wait = min(60, wait * 2)
-                    continue
-                with open(dst[:-4] + ".err", "w") as fh:
-                    fh.write(traceback.format_exc())
-                log("object %d could not be modelled: %s" % (o["id"], e))
-                break
         try:
-            os.remove(os.path.join(MODELS, "%05d.lock" % o["id"]))
-        except OSError:
-            pass
+            v, f, col = lighten(as_mesh(out["glb"]), FACES.get(o["cls"], 3000))
+            w, ff, iou, th, h = place(v, f, Polygon(o["poly"]))
+            scene, h = plain_model(w, ff, col)
+            scene.export(dst, file_type="glb")
+            if o["cls"] == "building":
+                real, _ = clean_building(w, ff, col, o, o.get("h_meas"))
+                real.export(dst[:-4] + "_r.glb", file_type="glb")
+            with open(dst[:-4] + ".json", "w") as fh:
+                json.dump({"id": o["id"], "cls": o["cls"], "lon": o["lon"], "lat": o["lat"],
+                           "height_m": round(h, 2),
+                           "height_source": "survey" if o.get("h_meas") else "model",
+                           "fit_iou": round(iou, 3), "rot_deg": th,
+                           "faces": int(len(ff)), "secs": round(time.time() - t, 1)}, fh)
+            stats["done"] += 1
+            if stats["done"] % 10 == 0:
+                log("%d done, %.1f s each" % (stats["done"], (time.time() - stats["t0"]) / stats["done"]))
+        except Exception as e:
+            with open(dst[:-4] + ".err", "w") as fh:
+                fh.write(traceback.format_exc())
+            log("object %d could not be finished: %s" % (o["id"], e))
+        finally:
+            try:
+                os.remove(os.path.join(MODELS, "%05d.lock" % o["id"]))
+            except OSError:
+                pass
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    pending = None
+    while True:
+        took = False
+        for o in listing():
+            dst = os.path.join(MODELS, "%05d.glb" % o["id"])
+            if os.path.exists(dst[:-4] + ".json") or os.path.exists(dst[:-4] + ".err"):
+                continue
+            if not _claim(o["id"]):
+                continue
+            took = True
+            d = os.path.join(WORK, "crops", "%05d" % o["id"])
+            t, wait = time.time(), 15
+            while True:
+                try:
+                    out = run_model(inf, load_image(os.path.join(d, "image.png")),
+                                    load_single_mask(d, index=0))
+                    break
+                except Exception as e:
+                    if _is_oom(e):
+                        try:
+                            del out
+                        except Exception:
+                            pass
+                        torch.cuda.empty_cache()
+                        log("card full on object %d - waiting %d s and trying again" % (o["id"], wait))
+                        time.sleep(wait)
+                        wait = min(60, wait * 2)
+                        continue
+                    out = None
+                    with open(dst[:-4] + ".err", "w") as fh:
+                        fh.write(traceback.format_exc())
+                    log("object %d could not be modelled: %s" % (o["id"], e))
+                    try:
+                        os.remove(os.path.join(MODELS, "%05d.lock" % o["id"]))
+                    except OSError:
+                        pass
+                    break
+            if out is None:
+                continue
+            if stats["done"] == 0 and pending is None:
+                log("first model generated, GPU peak %.1f GB" % (torch.cuda.max_memory_allocated() / 2**30))
+            if pending is not None:
+                pending.result()                         # at most one object in hand
+            pending = pool.submit(finish, o, out, t)
+        if not took:
+            if os.path.exists(final):
+                break
+            time.sleep(5)                                # the job is still adding objects
+    if pending is not None:
+        pending.result()
+    pool.shutdown(wait=True)
     log("WORKER_DONE")
 
 

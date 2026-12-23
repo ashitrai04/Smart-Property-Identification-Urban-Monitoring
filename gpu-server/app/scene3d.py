@@ -245,9 +245,9 @@ def write_crops(src, objects, work):
                # how it is made: "sam3d" (the 3D model, GPU), "measured" (built
                # from its outline and height, CPU), "fence" (an open plot's)
                "how": o.get("how")}
-        if o.get("how") in ("sam3d", "measured", "ground"):
+        d = os.path.join(work, "crops", "%05d" % o["id"])
+        if o.get("how") in ("sam3d", "measured", "ground") and not os.path.exists(os.path.join(d, "roof.jpg")):
             bb = (cx - hs, cy - hs, cx + hs, cy + hs)
-            d = os.path.join(work, "crops", "%05d" % o["id"])
             os.makedirs(d, exist_ok=True)
             if o.get("how") == "sam3d":
                 # What the 3D model reads: a 768 px crop and the mask.
@@ -274,8 +274,12 @@ def write_crops(src, objects, work):
                 tx = np.clip(tx / max(np.percentile(tx, 99), 1) * 255, 0, 255).astype(np.uint8)
             Image.fromarray(np.ascontiguousarray(tx)).save(os.path.join(d, "roof.jpg"), quality=92)
         out.append(rec)
-    with open(os.path.join(work, "objects.json"), "w") as fh:
+    # Written whole and swapped in, so a worker reading the list while the
+    # job adds to it never sees half of it.
+    tmp = os.path.join(work, "objects.json.tmp")
+    with open(tmp, "w") as fh:
         json.dump({"objects": out}, fh)
+    os.replace(tmp, os.path.join(work, "objects.json"))
     return out
 
 
@@ -302,24 +306,28 @@ def status(work):
             "failed": sum(1 for n in names if n.endswith(".err"))}
 
 
-def build_models(work, n_models, cancelled=lambda: False, progress=lambda f: None,
+def build_models(work, cancelled=lambda: False, progress=lambda f: None,
                  phase=lambda t: None):
-    """Run workers until every object is modelled. -> dict for the job's stats.
+    """Run workers until every listed object is modelled. -> stats dict.
+
+    Started as soon as the buildings are listed, while the job's other
+    detectors are still running; the rest of the objects join the list when
+    they are found and the job writes `objects.final`. Until then this keeps
+    quiet on the job's bar and phase line, which belong to the detectors.
 
     The cards are shared, so a lack of room is waited out, never failed:
-    - no card with room: wait, saying so, and start when one frees;
-    - a worker that exits with objects left (it died, or the card filled
-      while it loaded): another is started when there is room;
-    - a second card freeing up mid-run gets a second worker.
-    Workers take objects from one shared list, so none is lost or done twice.
-    When every object is in, one short run applies the colour grade.
+    no card with room -> wait; a worker that exits with work left -> another
+    when there is room; a second card freeing up -> a second worker. Workers
+    take objects from one shared list, so none is lost or done twice. Fences,
+    ground cover and trees/vehicles past the model limit are built on the
+    CPU in parallel with all of that. Then one colour grade for the scene.
     """
     ok, why = available()
     if not ok:
         return {"state": "unavailable", "detail": why}
-    if n_models == 0:
-        return {"state": "nothing_to_model"}
-    os.makedirs(os.path.join(work, "models"), exist_ok=True)
+    md = os.path.join(work, "models")
+    os.makedirs(md, exist_ok=True)
+    final = os.path.join(work, "objects.final")
     py = os.path.join(HOME, "env", "bin", "python")
     repo = os.path.join(HOME, "sam-3d-objects")
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scene3d_worker.py")
@@ -343,59 +351,63 @@ def build_models(work, n_models, cancelled=lambda: False, progress=lambda f: Non
         except Exception:
             pass
 
-    # Fences, and trees and vehicles past the model limit: built from their
-    # measurements, on the CPU, now.
-    props = launch(["props"], "")
-    objs = json.load(open(os.path.join(work, "objects.json"))).get("objects", [])
-    n_bld = sum(1 for o in objs if o.get("how") == "sam3d")
-
-    def bld_left():
-        md = os.path.join(work, "models")
+    def listing():
+        try:
+            objs = json.load(open(os.path.join(work, "objects.json"))).get("objects", [])
+        except (OSError, ValueError):
+            objs = []
         names = set(os.listdir(md))
-        return sum(1 for o in objs if o.get("how") == "sam3d"
-                   and "%05d.json" % o["id"] not in names and "%05d.err" % o["id"] not in names)
+        done = lambda o: ("%05d.json" % o["id"]) in names or ("%05d.err" % o["id"]) in names
+        sam_left = sum(1 for o in objs if o.get("how") == "sam3d" and not done(o))
+        n_models = sum(1 for o in objs if o.get("model"))
+        return objs, sam_left, n_models
 
-    running = {}                                   # gpu -> process
+    running, props = {}, None
     t0, waited, last_look = time.time(), 0.0, 0.0
     try:
         while True:
             if cancelled():
-                for p in list(running.values()) + [props]:
+                for p in list(running.values()) + ([props] if props else []):
                     kill(p)
                 return {"state": "cancelled", **status(work)}
             running = {g: p for g, p in running.items() if p.poll() is None}
+            is_final = os.path.exists(final)
+            objs, left, n_models = listing()
+            if is_final and props is None:
+                props = launch(["props"], "")           # CPU only
             st = status(work)
-            left = bld_left() if n_bld else 0
-            progress(min(0.98, (st["done"] + st["failed"]) / max(n_models, 1)))
-            if left <= 0 and not running and props.poll() is not None:
+            if is_final:
+                progress(min(0.98, (st["done"] + st["failed"]) / max(n_models, 1)))
+            if is_final and left <= 0 and not running and props is not None and props.poll() is not None:
                 break
-            # More hands while there is work: a card with room and no worker.
             if left > 0 and len(running) < MAX_WORKERS and time.time() - last_look > 20:
                 last_look = time.time()
                 for g in _free_gpus():
                     if g not in running and len(running) < MAX_WORKERS and left > len(running):
                         running[g] = launch(["build"], g)
-            if left > 0 and not running:
-                phase("waiting for a free graphics card for the 3D models - the cards are in use "
-                      "by other work; the run continues by itself when one frees up")
+            if is_final:
+                if left > 0 and not running:
+                    phase("waiting for a free graphics card for the 3D models - the cards are in "
+                          "use by other work; the run continues by itself when one frees up")
+                    waited += 4
+                else:
+                    phase("building 3D models (%d of %d)" % (st["done"], n_models))
+            elif left > 0 and not running:
                 waited += 4
-            elif running or props.poll() is None:
-                phase("building 3D models (%d of %d)" % (st["done"], n_models))
             time.sleep(4)
         st = status(work)
         if st["done"]:
             phase("colour grading the scene")
-            g = (_free_gpus() or [0])[0]
-            p = launch(["enhance"], g)
+            p = launch(["enhance"], "")
             try:
                 p.wait(timeout=900)
             except subprocess.TimeoutExpired:
                 kill(p)
         return {"state": "done", "workers_started": n_launch, "secs": round(time.time() - t0),
                 "waited_for_card_s": round(waited),
-                "enhanced": os.path.exists(os.path.join(work, "models", "enhanced.json")), **st}
+                "enhanced": os.path.exists(os.path.join(md, "enhanced.json")), **st}
     finally:
-        for p in list(running.values()) + [props]:
+        for p in list(running.values()) + ([props] if props else []):
             if p.poll() is None:
                 kill(p)
 
