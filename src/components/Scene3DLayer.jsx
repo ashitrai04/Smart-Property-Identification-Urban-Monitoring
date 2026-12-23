@@ -23,6 +23,12 @@ const SRC_MOD = "s3d-models";
 const L_OBJ = "s3d-objects-extrude";
 const L_MOD = "s3d-models-layer";
 const POLL_MS = 5000;
+// Models are fetched here, a few at a time, and handed to the map by name.
+// Letting the map ask for all of them at once (361 files, ~145 MB) swamped
+// the server's tunnel: about half came back as errors with no CORS header,
+// the browser dropped them, and the scene stayed raised outlines only.
+const MODEL_CONCURRENCY = 4;
+const MODEL_RETRIES = 5;
 // The Mapping panel's own result layers: the flat footprints drawn as the run
 // finds them. Hidden from here when the operator wants only the 3D scene.
 const FOOTPRINT_LAYERS = ["area-model-fill", "area-model-line", "area-model-label",
@@ -70,6 +76,12 @@ export default function Scene3DLayer({ map, jobId, status }) {
     const [show, setShow] = useState({ footprints: true, models: true, outlines: true });
     const spinRef = useRef(0);
     const doneRef = useRef(false);
+    // Models fetched and registered with the map: "id@version" -> map model name.
+    const loadedRef = useRef(new Map());
+    const inflightRef = useRef(new Set());
+    const aliveRef = useRef(true);
+    const blobsRef = useRef([]);
+    const [loadedN, setLoadedN] = useState(0);
 
     // ---- poll the run ------------------------------------------------------
     useEffect(() => {
@@ -103,10 +115,62 @@ export default function Scene3DLayer({ map, jobId, status }) {
         return () => clearTimeout(t);
     }, [jobId, status]);
 
+    // ---- fetch the models, a few at a time ---------------------------------------
+    useEffect(() => {
+        if (!map || !scene || !jobId) return undefined;
+        const v = scene.version || 1;
+        const base = gpuBase();
+        // Not restarted by the 5 s poll: a model already downloading keeps
+        // going, and only new ones are queued.
+        const key = (m) => `${m.id}@${v}`;
+        const todo = (scene.models || []).filter(
+            (m) => !loadedRef.current.has(key(m)) && !inflightRef.current.has(key(m)));
+        if (!todo.length) return undefined;
+        todo.forEach((m) => inflightRef.current.add(key(m)));
+        aliveRef.current = true;
+        let bump = null;
+        const tick = () => {           // redraw at most twice a second, not per model
+            if (bump) return;
+            bump = setTimeout(() => { bump = null; if (aliveRef.current) setLoadedN(loadedRef.current.size); }, 500);
+        };
+        const one = async (m) => {
+            const url = `${base}/area/${jobId}/model/${String(m.id).padStart(5, "0")}.glb?v=${v}`;
+            for (let a = 0; a < MODEL_RETRIES && aliveRef.current; a++) {
+                try {
+                    const r = await fetch(url);
+                    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                    const blob = await r.blob();
+                    if (!aliveRef.current) return;
+                    const href = URL.createObjectURL(blob);
+                    blobsRef.current.push(href);
+                    const name = `s3d-${jobId}-${m.id}-${v}`;
+                    map.addModel(name, href);
+                    loadedRef.current.set(key(m), name);
+                    inflightRef.current.delete(key(m));
+                    tick();
+                    return;
+                } catch {
+                    await new Promise((res) => setTimeout(res, 1500 * (a + 1)));
+                }
+            }
+            inflightRef.current.delete(key(m));   // gave up: a later poll may try it again
+        };
+        (async () => {
+            const queue = [...todo];
+            const worker = async () => { while (aliveRef.current && queue.length) await one(queue.shift()); };
+            await Promise.all(Array.from({ length: MODEL_CONCURRENCY }, worker));
+        })();
+        return undefined;
+    }, [map, scene, jobId]);
+
     // ---- draw ---------------------------------------------------------------
     useEffect(() => {
         if (!map || !scene) return;
-        const modelled = new Set((scene.models || []).map((m) => m.id));
+        const v = scene.version || 1;
+        // Only models that have arrived; the rest stand as raised outlines
+        // until theirs does, so nothing is ever a hole in the scene.
+        const ready = (scene.models || []).filter((m) => loadedRef.current.has(`${m.id}@${v}`));
+        const modelled = new Set(ready.map((m) => m.id));
         const objFC = {
             type: "FeatureCollection",
             features: (scene.objects || [])
@@ -118,16 +182,14 @@ export default function Scene3DLayer({ map, jobId, status }) {
                                   base: o.cls === "tree" ? guessHeight(o) * 0.35 : 0 },
                 })),
         };
-        const v = scene.version || 1;
-        const base = gpuBase();
         const modFC = {
             type: "FeatureCollection",
-            features: (scene.models || []).map((m) => ({
+            features: ready.map((m) => ({
                 type: "Feature",
                 geometry: { type: "Point", coordinates: [m.lon, m.lat] },
                 properties: {
                     id: m.id, cls: m.cls, height_m: m.height_m,
-                    "model-uri": `${base}/area/${jobId}/model/${String(m.id).padStart(5, "0")}.glb?v=${v}`,
+                    "model-uri": loadedRef.current.get(`${m.id}@${v}`),
                 },
             })),
         };
@@ -171,7 +233,7 @@ export default function Scene3DLayer({ map, jobId, status }) {
             }
         };
         if (map.isStyleLoaded()) put(); else map.once("idle", put);
-    }, [map, scene, jobId]);
+    }, [map, scene, jobId, loadedN]);
 
     // ---- click a model or a raised outline: its attributes ----------------------------
     useEffect(() => {
@@ -245,10 +307,18 @@ export default function Scene3DLayer({ map, jobId, status }) {
 
     // ---- remove everything when the run is closed ------------------------------
     useEffect(() => () => {
+        aliveRef.current = false;
         if (!map) return;
         cancelAnimationFrame(spinRef.current);
         for (const l of [L_MOD, L_OBJ]) if (hasLayer(map, l)) map.removeLayer(l);
         for (const s of [SRC_MOD, SRC_OBJ]) if (hasSource(map, s)) map.removeSource(s);
+        for (const name of loadedRef.current.values()) {
+            try { if (map.hasModel(name)) map.removeModel(name); } catch { /* map gone */ }
+        }
+        loadedRef.current.clear();
+        inflightRef.current.clear();
+        for (const href of blobsRef.current) URL.revokeObjectURL(href);
+        blobsRef.current = [];
     }, [map]);
 
     // ---- view controls -------------------------------------------------------------
@@ -285,6 +355,7 @@ export default function Scene3DLayer({ map, jobId, status }) {
     for (const o of objs) by[o.cls] = (by[o.cls] || 0) + 1;
     const toModel = objs.filter((o) => o.model).length;
     const made = (scene.models || []).length;
+    const onMap = Math.min(loadedN, made);
     const measured = objs.filter((o) => o.h_meas).length;
     const running = !["done", "failed", "cancelled"].includes(scene.status);
 
@@ -295,7 +366,7 @@ export default function Scene3DLayer({ map, jobId, status }) {
                     <Box size={11} className="mr-1 inline" /> 3D city model
                 </span>
                 <span className="mono" style={{ color: "var(--text-dim)" }}>
-                    {made} / {toModel || "…"} in 3D
+                    {made} / {toModel || "…"} in 3D{onMap < made ? ` · ${onMap} loaded` : ""}
                 </span>
             </div>
             <div className="text-[10px]" style={{ color: "var(--text-dim)" }}>
