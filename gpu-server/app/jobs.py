@@ -5516,15 +5516,14 @@ def _patient(jid, label, fn):
 def _run_scene3d(job, img, out_dir):
     """3D city model of the drawn area. See scene3d.py.
 
-    Our own detectors find the objects - buildings from the delineation run,
-    open plots from the open plot model, trees and green ground from the
-    land-use model, vehicles from the parking bundle's vehicle detector -
-    and every one is streamed to the map as it is found.
+    Buildings come from this platform's building delineation and open plots
+    from its open plot model; trees, cars, trucks and buses are found by
+    name with the object finder. Every object is streamed to the map as it
+    is found, then rebuilt by the 3D model - its own shape, texture and
+    proportions - fitted to its outline. Each open plot gets a fence.
 
-    The 3D step does not wait for all of that. Buildings are found first;
-    as soon as they are, their heights are measured and the 3D workers start
-    on them while the remaining detectors run. The other objects join the
-    workers' list when they are found, and the step ends when the list is.
+    The 3D step does not wait for the other detectors: it starts on the
+    buildings as soon as they are found, and the rest join its list.
     """
     import threading
     import scene3d as S3
@@ -5556,43 +5555,12 @@ def _run_scene3d(job, img, out_dir):
                 out.append(x)
         return out
 
-    def _heights(objs, crs):
-        """Surveyed height onto each object, where an elevation survey covers
-        this image's date (the 2022 drone DSM/DTM on Ongole)."""
-        try:
-            import height as H
-            import buildings as B
-            ep = H.epoch_for(_epoch_year(img), B.variant_for(img.get("kind")), require=False)
-            meas = [o for o in objs if o["cls"] in ("building", "tree")][:4000]
-            if not ep:
-                return {"state": "no_survey",
-                        "detail": "no elevation survey covers this image's date; heights are "
-                                  "the 3D model's own reading"}
-            if not meas:
-                return {"state": "ok", "epoch": ep, "measured": 0, "of": 0}
-            g4 = gpd.GeoSeries([o["geom"] for o in meas], crs=crs).to_crs(4326)
-            got = 0
-            for i in range(0, len(meas), 400):
-                batch = [{"type": "Feature", "geometry": g.__geo_interface__, "properties": {}}
-                         for g in g4.iloc[i:i + 400]]
-                batch, _st = H.enrich(batch, epoch=ep)
-                for o, f in zip(meas[i:i + 400], batch):
-                    pr = f.get("properties") or {}
-                    h = pr.get("height_m")
-                    if isinstance(h, (int, float)) and pr.get("quality") in ("good", "rough") and h > 1.5:
-                        o["h_meas"] = round(float(h), 2)
-                        got += 1
-            return {"state": "ok", "epoch": ep, "measured": got, "of": len(meas)}
-        except Exception as e:                                       # noqa: BLE001
-            print("[scene3d] heights skipped: %s: %s" % (type(e).__name__, e), flush=True)
-            return {"state": "unavailable", "detail": str(e)[:200]}
-
     # 1. Buildings: the delineation run itself, streamed into THIS job's feed.
     _phase(jid, "finding buildings")
     bdir = out_dir / "run_buildings"
     bdir.mkdir(parents=True, exist_ok=True)
     r1 = _patient(jid, "finding buildings", lambda: _run_hisup(
-        job, img, bdir, progress_span=(0.0, 0.30), phase="finding buildings",
+        job, img, bdir, progress_span=(0.0, 0.35), phase="finding buildings",
         live={"dir": out_dir, "kind": "final"}))
     if r1 is None:
         return None
@@ -5606,7 +5574,7 @@ def _run_scene3d(job, img, out_dir):
         blds = [g for g in _layer(bdir / "results.gpkg", "buildings", crs)
                 if aoi.contains(g.centroid)]
 
-        # 1b. Start the 3D step on the buildings now, while the rest is found.
+        # 1b. The 3D step starts on the buildings now, while the rest is found.
         objects = [{"cls": "building", "geom": g, "score": 1.0}
                    for g in sorted(blds, key=lambda g: -g.area)]
         cap = max_models
@@ -5615,8 +5583,6 @@ def _run_scene3d(job, img, out_dir):
             o["how"] = "sam3d" if cap > 0 else None
             cap -= 1 if cap > 0 else 0
             o["model"] = o["how"] is not None
-        _phase(jid, "measuring building heights")
-        hstat = _heights(objects, crs)
         S3.write_crops(src, objects, str(work))
         free_vram()
 
@@ -5628,110 +5594,65 @@ def _run_scene3d(job, img, out_dir):
         t3d = threading.Thread(target=_run3d, name="scene3d-%s" % jid, daemon=True)
         t3d.start()
 
-        # 2. Open plots first: the open plot model, its own weights and
-        # script. Green ground is cut out of them afterwards, so an open plot
-        # is never also counted as grassland.
+        # 2. Open plots: the open plot model, its own weights and script.
         _phase(jid, "finding open plots (3D buildings are being made meanwhile)")
         odir = out_dir / "run_openplots"
         odir.mkdir(parents=True, exist_ok=True)
-        with _ProgressSpan(jid, 0.30, 0.38):
+        with _ProgressSpan(jid, 0.35, 0.43):
             r4 = _patient(jid, "finding open plots", lambda: _run_openplot(job, img, odir))
         plots = [g for g in _layer(odir / "results.gpkg", "open_plots", crs)
                  if aoi.contains(g.representative_point()) and g.area >= 20] if r4 is not None else []
         if plots:
             _live_geoms(out_dir, plots, crs, "open_plots", 0, simplify_m=0.2)
 
-        # 3. Trees, grassland and fields: one land-use pass. Its smallest
-        # polygon is lowered to 2 m2 for this run, so a small street tree is
-        # not dropped before it can become a crown.
-        _phase(jid, "finding trees and green ground (3D buildings are being made meanwhile)")
-        tdir = out_dir / "run_trees"
-        tdir.mkdir(parents=True, exist_ok=True)
-        j2 = dict(job)
-        j2["params"] = dict(params, only_classes=["tree", "rangeland", "agriculture"],
-                            vectorize=["tree", "rangeland", "agriculture"], min_area_m2=2.0)
-        with _ProgressSpan(jid, 0.38, 0.50):
-            r2 = _patient(jid, "finding trees", lambda: _run_landcover(j2, img, tdir))
-        if r2 is None:
+        # 3. Trees, cars, trucks and buses, found by name.
+        _phase(jid, "finding trees and vehicles (3D buildings are being made meanwhile)")
+        with _ProgressSpan(jid, 0.43, 0.56):
+            found = _patient(jid, "finding trees and vehicles", lambda: S3.things(
+                src, aoi, buildings=blds, cancelled=lambda: _cancelled(jid),
+                progress=lambda f: _progress(jid, f)))
+        if found is None:
             return None
-        canopy = _layer(tdir / "results.gpkg", "tree", crs)
-        crowns = [c for c in S3.split_crowns(canopy) if aoi.contains(c.centroid)]
-        if blds:
-            from shapely.strtree import STRtree
-            tr = STRtree(blds)
-            crowns = [c for c in crowns
-                      if sum(c.intersection(blds[j]).area for j in tr.query(c)) < 0.6 * c.area]
-        plot_union = shapely.ops.unary_union(plots) if plots else None
-        green = []
-        for lname, cls in (("rangeland", "grass"), ("agriculture", "field")):
-            for g in _layer(tdir / "results.gpkg", lname, crs):
-                g = g.intersection(aoi) if not aoi.contains(g) else g
-                if plot_union is not None and g.intersects(plot_union):
-                    g = g.difference(plot_union)
-                for q in (getattr(g, "geoms", None) or [g]):
-                    if q.geom_type == "Polygon" and q.area >= 25:
-                        green.append((cls, q.simplify(0.3)))
-        for i in range(0, len(crowns), 200):
-            _live_geoms(out_dir, crowns[i:i + 200], crs, "trees", i // 200, simplify_m=0.1)
-        if green:
-            _live_geoms(out_dir, [g for _, g in green], crs, "green_cover", 0, simplify_m=0.3)
-
-        # 4. Vehicles: the parking bundle's vehicle detector, tile by tile.
-        _phase(jid, "finding vehicles (3D buildings are being made meanwhile)")
-        with _ProgressSpan(jid, 0.50, 0.56):
-            veh, veh_why = _patient(jid, "finding vehicles", lambda: S3.vehicles(
-                src, aoi, cancelled=lambda: _cancelled(jid),
-                progress=lambda f: _progress(jid, f))) or (None, "")
-        if veh is None:
-            return None
-        if veh:
-            _live_geoms(out_dir, [p for p, _ in veh], crs, "vehicles", 0)
+        trees = [g for c, g, _ in found if c == "tree"]
+        vehs = [(c, g, sc) for c, g, sc in found if c != "tree"]
+        for i in range(0, len(trees), 200):
+            _live_geoms(out_dir, trees[i:i + 200], crs, "trees", i // 200, simplify_m=0.1)
+        if vehs:
+            _live_geoms(out_dir, [g for _, g, _ in vehs], crs, "vehicles", 0)
 
         sink = _Sink(out_dir / "results.gpkg", crs)
         if blds:
             sink.add("buildings", blds, [{"area_m2": round(g.area, 2)} for g in blds])
-        if crowns:
-            sink.add("trees", crowns, [{"area_m2": round(g.area, 2)} for g in crowns])
-        if veh:
-            sink.add("vehicles", [p for p, _ in veh],
-                     [{"area_m2": round(p.area, 2), "score": round(s, 3)} for p, s in veh])
+        if trees:
+            sink.add("trees", trees, [{"area_m2": round(g.area, 2)} for g in trees])
+        if vehs:
+            sink.add("vehicles", [g for _, g, _ in vehs],
+                     [{"kind": c, "area_m2": round(g.area, 2), "score": round(sc, 3)}
+                      for c, g, sc in vehs])
         if plots:
             sink.add("open_plots", plots, [{"area_m2": round(g.area, 1)} for g in plots])
-        if green:
-            sink.add("green_cover", [g for _, g in green],
-                     [{"cover": c, "area_m2": round(g.area, 1)} for c, g in green])
 
-        # 5. Everything else joins the workers' list. Within the model limit
-        # vehicles then trees are rebuilt by the 3D model; past it they are
-        # built from their measurements. Open plots are fenced; green ground
-        # becomes ground cover.
-        rest = ([{"cls": "vehicle", "geom": p, "score": s} for p, s in veh]
-                + [{"cls": "tree", "geom": g, "score": 1.0}
-                   for g in sorted(crowns, key=lambda g: -g.area)]
-                + [{"cls": "openplot", "geom": g, "score": 1.0} for g in plots]
-                + [{"cls": c, "geom": g, "score": 1.0} for c, g in green])
+        # 4. The rest joins the 3D step's list: vehicles then trees within
+        # the model limit; each open plot gets a fence.
+        rest = ([{"cls": c, "geom": g, "score": sc} for c, g, sc in vehs]
+                + [{"cls": "tree", "geom": g, "score": 1.0} for g in trees]
+                + [{"cls": "openplot", "geom": g, "score": 1.0} for g in plots])
         for k, o in enumerate(rest):
             o["id"] = len(objects) + k
             if o["cls"] == "openplot":
                 o["how"] = "fence"
-            elif o["cls"] in ("grass", "field"):
-                o["how"] = "ground"
             elif cap > 0:
                 o["how"] = "sam3d"
                 cap -= 1
             else:
-                o["how"] = "measured"
-            o["model"] = True
-        _phase(jid, "measuring tree heights")
-        h2 = _heights(rest, crs)
-        if hstat.get("state") == "ok" and h2.get("state") == "ok":
-            hstat = dict(hstat, measured=hstat["measured"] + h2["measured"], of=hstat["of"] + h2["of"])
+                o["how"] = None
+            o["model"] = o["how"] is not None
         objects += rest
         S3.write_crops(src, objects, str(work))
         final_flag.write_text(str(len(objects)))
         _progress(jid, 0.58)
 
-    # 6. The 3D step finishes the list it was given, then grades the colours.
+    # 5. The 3D step finishes the list it was given.
     while t3d.is_alive():
         t3d.join(timeout=5)
         if _cancelled(jid):
@@ -5740,28 +5661,23 @@ def _run_scene3d(job, img, out_dir):
     if res3d.get("state") == "cancelled":
         return None
 
-    n_models = sum(1 for o in objects if o.get("model"))
     n_sam = sum(1 for o in objects if o.get("how") == "sam3d")
-    counts = {"buildings": len(blds), "trees": len(crowns), "vehicles": len(veh),
-              "open_plots": len(plots),
-              "grassland": sum(1 for c, _ in green if c == "grass"),
-              "fields": sum(1 for c, _ in green if c == "field")}
+    counts = {"buildings": len(blds), "trees": len(trees),
+              "cars": sum(1 for c, _, _ in vehs if c == "car"),
+              "trucks": sum(1 for c, _, _ in vehs if c == "truck"),
+              "buses": sum(1 for c, _, _ in vehs if c == "bus"),
+              "open_plots": len(plots)}
     stats = {
         "model": "scene3d", "features": counts, "objects": len(objects),
-        "modelled": n_models, "scene3d": res3d,
+        "modelled": n_sam, "scene3d": res3d,
         "gsd": (r1.get("stats") or {}).get("gsd"),
-        "note": ("Every building, tree, vehicle and open plot was found by this "
-                 "platform's own detectors. %d objects were rebuilt as 3D models fitted to "
-                 "their outlines; trees and vehicles past that were built from their "
-                 "measurements, and each open plot has a fence along its boundary. Heights "
-                 "come from the 3D model's reading of a top-down photograph (the Realistic "
-                 "view uses the elevation survey where one covers the date), so treat them "
-                 "as approximate; the Realistic view's windows are drawn, not observed."
-                 % n_sam),
-        "heights": hstat,
+        "note": ("Buildings come from this platform's building delineation and open plots "
+                 "from its open plot model; trees and vehicles were found by name. %d objects "
+                 "were rebuilt as 3D models fitted to their outlines, each open plot has a "
+                 "fence, and anything past the model limit stands as a raised outline. Heights "
+                 "come from the 3D model's reading of a top-down photograph, so treat them as "
+                 "approximate." % n_sam),
     }
-    if veh_why:
-        stats["vehicles_note"] = veh_why
     if (r1.get("stats") or {}).get("align"):
         stats["align"] = r1["stats"]["align"]
     return {"layers": sink.counts, "stats": stats}

@@ -1235,16 +1235,16 @@ AREA_TASKS = {
                 "table is the reliable reading; the pins are prompts to "
                 "check."},
     "scene3d": {"label": "3D city model", "kind": "vector",
-                "note": "The drawn area rebuilt in 3D on the basemap. This "
-                        "platform's own detectors find every building, tree, "
-                        "vehicle and open plot - each drawn on the map as it is "
-                        "found - and they are then rebuilt as 3D models fitted to "
-                        "their outlines, appearing one by one; every open plot gets "
-                        "a fence along its boundary. Switch to 3D view to tilt and rotate. Best on "
-                        "the drone survey; vehicles need it. Heights are read from "
-                        "a top-down photograph, so treat them as approximate. "
-                        "About 10 s per model - keep the area to a few hundred "
-                        "metres for a run of under half an hour."},
+                "note": "The drawn area rebuilt in 3D on the basemap. Buildings come "
+                        "from this platform's building delineation and open plots "
+                        "from its open plot model; trees, cars, trucks and buses are "
+                        "found by name. Each is drawn on the map as it is found, then "
+                        "rebuilt as a 3D model fitted to its outline, appearing one by "
+                        "one; every open plot gets a fence along its boundary. Switch "
+                        "to 3D view to tilt and turn around. Best on the drone survey. "
+                        "Heights are read from a top-down photograph, so treat them as "
+                        "approximate. About 10 s per model - keep the area to a few "
+                        "hundred metres for a run of under half an hour."},
     "vegchange": {"label": "Vegetation change (2 epochs)", "kind": "raster",
                   "needs": ["imagery_id", "imagery_id_b"],
                   "note": "Green cover gained and lost between two dates - tree, "

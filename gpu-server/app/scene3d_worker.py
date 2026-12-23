@@ -29,7 +29,7 @@ WORK, REPO, MODE = sys.argv[1], sys.argv[2], sys.argv[3]
 MODELS = os.path.join(WORK, "models")
 # Faces kept per model: enough for a roof's stair room and tank, light enough
 # that a few hundred models render smoothly in a browser.
-FACES = {"building": 20000, "tree": 6000, "vehicle": 3000}
+FACES = {"building": 20000, "tree": 6000, "car": 3000, "truck": 4000, "bus": 4000}
 
 
 def log(*a):
@@ -917,13 +917,9 @@ def build():
             w, ff, iou, th, h = place(v, f, Polygon(o["poly"]))
             scene, h = plain_model(w, ff, col)
             scene.export(dst, file_type="glb")
-            if o["cls"] == "building":
-                real, _ = clean_building(w, ff, col, o, o.get("h_meas"))
-                real.export(dst[:-4] + "_r.glb", file_type="glb")
             with open(dst[:-4] + ".json", "w") as fh:
                 json.dump({"id": o["id"], "cls": o["cls"], "lon": o["lon"], "lat": o["lat"],
                            "height_m": round(h, 2),
-                           "height_source": "survey" if o.get("h_meas") else "model",
                            "fit_iou": round(iou, 3), "rot_deg": th,
                            "faces": int(len(ff)), "secs": round(time.time() - t, 1)}, fh)
             stats["done"] += 1

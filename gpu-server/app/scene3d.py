@@ -202,6 +202,120 @@ def vehicles(src, aoi, cancelled=lambda: False, progress=lambda f: None):
     return keep, ""
 
 
+# --- trees and vehicles found by name ------------------------------------------
+#
+# The object finder (the one the satellite building pass already ships) is
+# asked for each kind by name over the drawn area, read at 10 cm in chips
+# with a 30 m overlap; a mask cut by an inner chip edge is left to the
+# neighbouring chip that holds it whole. Loaded for this step and freed after.
+THING_RES = 0.10
+THING_CHIP, THING_STRIDE = 1008, 700
+THING_PROMPTS = {"tree": (4, 400), "car": (4, 30), "truck": (10, 80), "bus": (15, 80)}
+MAX_TREES, MAX_VEHICLES = 600, 300
+
+
+def things(src, aoi, buildings=(), cancelled=lambda: False, progress=lambda f: None):
+    """-> [(cls, polygon in src CRS, score)] or None if cancelled."""
+    import cv2
+    import torch
+    import safetensors.torch
+    from PIL import Image
+    from rasterio.enums import Resampling
+    from rasterio.transform import Affine
+    from rasterio.windows import from_bounds
+    from shapely.geometry import Polygon
+    from shapely.strtree import STRtree
+    import bldgchange_arch as BA
+    from sam3.model.sam3_image_processor import Sam3Processor
+    from sam3.model_builder import build_sam3_image_model
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    m = build_sam3_image_model(load_from_HF=False, device="cpu", enable_inst_interactivity=False,
+                               bpe_path=BA.BPE_VOCAB if os.path.exists(BA.BPE_VOCAB) else None)
+    sd = safetensors.torch.load_file(BA.SAM3_WEIGHTS, device="cpu")
+    m.load_state_dict({k.replace("detector.", ""): v for k, v in sd.items() if "detector" in k}, strict=False)
+    del sd
+    m = m.to(dev).eval()
+    proc = Sam3Processor(m, resolution=1008, device=dev, confidence_threshold=0.30)
+    try:
+        x0, y0, x1, y1 = aoi.bounds
+        W = int((x1 - x0) / THING_RES)
+        H = int((y1 - y0) / THING_RES)
+        rows = list(range(0, max(H - THING_CHIP, 0) + THING_STRIDE, THING_STRIDE))
+        cols = list(range(0, max(W - THING_CHIP, 0) + THING_STRIDE, THING_STRIDE))
+        total, k, found = len(rows) * len(cols), 0, []
+        for r0 in rows:
+            for c0 in cols:
+                k += 1
+                if cancelled():
+                    return None
+                bx0 = x0 + c0 * THING_RES
+                by1 = y1 - r0 * THING_RES
+                bb = (bx0, by1 - THING_CHIP * THING_RES, bx0 + THING_CHIP * THING_RES, by1)
+                a = src.read([1, 2, 3], window=from_bounds(*bb, src.transform),
+                             out_shape=(3, THING_CHIP, THING_CHIP), boundless=True, fill_value=0,
+                             resampling=Resampling.average)
+                if a.max() == 0:
+                    continue
+                rgb = np.moveaxis(a, 0, -1)
+                if rgb.dtype != np.uint8:
+                    rgb = np.clip(rgb / max(np.percentile(rgb, 99), 1) * 255, 0, 255).astype(np.uint8)
+                tr = Affine(THING_RES, 0, bb[0], 0, -THING_RES, bb[3])
+                with torch.no_grad():
+                    st = proc.set_image(Image.fromarray(np.ascontiguousarray(rgb)))
+                    for cls, (amin, amax) in THING_PROMPTS.items():
+                        if hasattr(proc, "reset_all_prompts"):
+                            proc.reset_all_prompts(st)
+                        st = proc.set_text_prompt(cls, st)
+                        ms = st["masks"]
+                        sc = st["scores"].detach().cpu().numpy()
+                        for j in range(len(sc)):
+                            mk = ms[j, 0].detach().cpu().numpy().astype(np.uint8)
+                            cs, _ = cv2.findContours(mk, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                            if not cs:
+                                continue
+                            cc = max(cs, key=cv2.contourArea)
+                            if len(cc) < 4:
+                                continue
+                            bx, by, bw, bh = cv2.boundingRect(cc)
+                            if ((bx <= 2 and c0 > 0) or (by <= 2 and r0 > 0) or
+                                    (bx + bw >= THING_CHIP - 2 and c0 + THING_CHIP < W) or
+                                    (by + bh >= THING_CHIP - 2 and r0 + THING_CHIP < H)):
+                                continue
+                            pts = [tr * (float(q[0][0]) + .5, float(q[0][1]) + .5) for q in cc]
+                            pg = Polygon(pts).buffer(0).simplify(0.15)
+                            if pg.geom_type == "MultiPolygon":
+                                pg = max(pg.geoms, key=lambda g: g.area)
+                            if pg.is_empty or pg.geom_type != "Polygon" or not (amin <= pg.area <= amax):
+                                continue
+                            if not aoi.contains(pg.centroid):
+                                continue
+                            found.append((cls, pg, float(sc[j])))
+                progress(k / max(total, 1))
+    finally:
+        del proc, m
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+    # One object per thing, across chip overlaps and across the kinds; what
+    # mostly lies on a building is part of that building's model.
+    found.sort(key=lambda t: -t[2])
+    btree = STRtree(list(buildings)) if buildings else None
+    keep = []
+    for cls, g, scr in found:
+        if btree is not None:
+            on_b = sum(g.intersection(buildings[j]).area for j in btree.query(g))
+            if on_b > 0.5 * g.area:
+                continue
+        if any(q.intersects(g) and q.intersection(g).area / min(q.area, g.area) > 0.6 for _, q, _ in keep):
+            continue
+        keep.append((cls, g, scr))
+    trees = sorted([t for t in keep if t[0] == "tree"], key=lambda t: -t[1].area)[:MAX_TREES]
+    veh = [t for t in keep if t[0] != "tree"][:MAX_VEHICLES]
+    return veh + trees
+
+
 # --- crops for the 3D step -----------------------------------------------------
 
 def write_crops(src, objects, work):
@@ -397,13 +511,6 @@ def build_models(work, cancelled=lambda: False, progress=lambda f: None,
                 waited += 4
             time.sleep(4)
         st = status(work)
-        if st["done"]:
-            phase("colour grading the scene")
-            p = launch(["enhance"], "")
-            try:
-                p.wait(timeout=900)
-            except subprocess.TimeoutExpired:
-                kill(p)
         return {"state": "done", "workers_started": n_launch, "secs": round(time.time() - t0),
                 "waited_for_card_s": round(waited),
                 "enhanced": os.path.exists(os.path.join(md, "enhanced.json")), **st}
