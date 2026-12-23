@@ -2179,7 +2179,10 @@ def _run_roadnet(job, img, out_dir, version=None, *, params_override=None,
             # runs side roads on until they meet it, and takes widths away from
             # the swollen junction surface. Same weights, same earlier stages.
             # On any failure the render above is kept: it is a usable result.
-            if len(L) and params.get("junctions", True) not in (False, 0, "false", "off"):
+            # OFF unless asked for (junctions: true): the operator found the
+            # roads without it better on 2026-12-23, so the default is the
+            # earlier render and this is a choice beside it.
+            if len(L) and params.get("junctions", False) in (True, 1, "true", "on"):
                 try:
                     import fix_junctions as _FJ
                     C, P = _FJ.fix_junctions(

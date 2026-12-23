@@ -254,8 +254,10 @@ const LAYER_NOTES = {
  * and corridor measured 0.783. All four return centrelines.
  */
 const ROAD_REG = [
-    { id: "neat", label: "Neat — drawn from the measured network",
+    { id: "neat", label: "Version 1 — neat, drawn from the measured network",
       note: "one width per road, flat ends, straight-sided junctions" },
+    { id: "neat_junctions", label: "Version 2 — neat + junction clean-up",
+      note: "main roads drawn straight through junctions, side roads run on to meet them" },
     { id: "smooth", label: "Smooth — follow the road edge",
       note: "regularizes the mask; keeps true width at junctions and laybys" },
     { id: "corridor", label: "Corridor — centreline + width",
@@ -263,6 +265,14 @@ const ROAD_REG = [
     { id: "none", label: "Raw — no regularization",
       note: "the mask as the model drew it, stair-steps and all" },
 ];
+
+// "neat_junctions" is the neat render plus the road package's junction step,
+// which the server runs only when asked (junctions: true).
+const roadParams = (id) => ({
+    reg_mode: id === "neat_junctions" ? "neat" : id,
+    regularize: id !== "none",
+    junctions: id === "neat_junctions",
+});
 
 const QUALITY = [
     { id: "fast", label: "Fast — single pass",
@@ -2396,7 +2406,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
             } else if (imageryId) {
                 body.imagery_id = imageryId;
             }
-            if (t.id === "roadnet") { body.reg_mode = roadReg; body.regularize = roadReg !== "none"; }
+            if (t.id === "roadnet") { Object.assign(body, roadParams(roadReg)); }
             Object.assign(body, methodParams(t.id, method));
             if ((t.picks || []).includes("epoch_a")) { body.epoch_a = epochA; body.epoch_b = epochB || "sat26"; }
             if ((t.picks || []).includes("date")) {
@@ -2600,9 +2610,7 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                     ...methodParams(task, method),
                     // Only meaningful to the road model; the server hands each
                     // task the parameters it knows and ignores the rest.
-                    ...(isRoad
-                        ? { reg_mode: roadReg, regularize: roadReg !== "none" }
-                        : {}),
+                    ...(isRoad ? roadParams(roadReg) : {}),
                 }),
             });
             // Checked BEFORE parsing: an error body is not always JSON.
