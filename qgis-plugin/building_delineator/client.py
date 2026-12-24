@@ -416,3 +416,63 @@ def register_raster(path, token, kind, district, captured, label,
     if not gid:
         raise ServerError("the image is on the map but the models have no id for it")
     return gid
+
+
+# ── 3D city model package ──────────────────────────────────────────────────
+def export3d_start(jid, server=DEFAULT_SERVER, timeout=60):
+    """Ask the server to pack a finished 3D city model run for QGIS (or say it
+    is packed already). {"state": building|uploading|ready|failed, ...}"""
+    return _request(server, f"/area/{jid}/export3d", data=b"", method="POST", timeout=timeout)
+
+
+def export3d_state(jid, server=DEFAULT_SERVER, timeout=60):
+    """{"state", "bytes", and "url" - a Cloudflare download link - when there}"""
+    return _request(server, f"/area/{jid}/export3d", timeout=timeout)
+
+
+def download(url, dest, on_progress=None, is_cancelled=None, timeout=TIMEOUT,
+             chunk=4 << 20):
+    """Stream `url` to `dest` (through dest + ".part"). on_progress(done, total)."""
+    part = dest + ".part"
+    req = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as fh:
+            total = int(resp.headers.get("content-length") or 0)
+            done = 0
+            while True:
+                if is_cancelled and is_cancelled():
+                    raise ServerError("cancelled")
+                b = resp.read(chunk)
+                if not b:
+                    break
+                fh.write(b)
+                done += len(b)
+                if on_progress:
+                    on_progress(done, total)
+        if total and done != total:
+            raise ServerError("the download stopped at %d of %d bytes" % (done, total))
+        os.replace(part, dest)
+        return dest
+    except urllib.error.HTTPError as e:
+        raise ServerError(f"{e.code} downloading the package") from None
+    except urllib.error.URLError as e:
+        raise ServerError(f"cannot download the package: {e.reason}") from None
+    finally:
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+
+
+def safe_unzip(zip_path, out_dir):
+    """Unpack, refusing any member that would land outside `out_dir`."""
+    import zipfile
+    root = os.path.realpath(out_dir)
+    with zipfile.ZipFile(zip_path) as z:
+        for m in z.infolist():
+            target = os.path.realpath(os.path.join(root, m.filename))
+            if target != root and not target.startswith(root + os.sep):
+                raise ServerError("the package holds an unsafe path: %s" % m.filename)
+        z.extractall(root)
+    return out_dir

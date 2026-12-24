@@ -34,7 +34,7 @@ from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDial
 from .. import client
 from .. import register as REG
 from .draw_tool import DrawAOITool
-from .job import AreaJobTask
+from .job import AreaJobTask, City3DTask
 
 WGS84 = QgsCoordinateReferenceSystem("EPSG:4326")
 ICON = os.path.join(os.path.dirname(os.path.dirname(__file__)), "icon.svg")
@@ -319,6 +319,12 @@ def run_entries(rows):
         out.append((" · ".join(bits), r))
     out.sort(key=lambda e: -(e[1].get("when") or 0))
     return out
+
+
+def is_3d_run(row):
+    """A finished 3D city model run - opened as a QGIS package, not as a layer."""
+    return bool(row) and (str(row.get("task") or "") == "scene3d"
+                          or "3d city" in str(row.get("taskLabel") or "").lower())
 
 
 def run_title(row):
@@ -757,6 +763,17 @@ class DelineatorPanel(QWidget):
         row.addWidget(self.btn_runs)
         row.addWidget(self.btn_open, 1)
         pl.addLayout(row)
+        # A 3D city model run opens as its own QGIS project: the models, the
+        # objects and the imagery, with a 3D view already open on them.
+        self.btn_open3d = QPushButton("Open 3D in QGIS")
+        self.btn_open3d.setToolTip(
+            "For a 3D city model run: packs it on the server if needed, downloads "
+            "and unpacks it (Documents/Urbanly 3D), then opens it here with the "
+            "3D view showing the models. Replaces the current project.")
+        self.btn_open3d.clicked.connect(self.open_3d_run)
+        self.btn_open3d.setEnabled(False)
+        pl.addWidget(self.btn_open3d)
+        self.runs.currentIndexChanged.connect(self._runs_pick)
         v.addWidget(past)
 
         self.log = QTextEdit()
@@ -2382,6 +2399,69 @@ class DelineatorPanel(QWidget):
             self.runs.addItem(label, row)
         if not entries:
             self.runs.addItem("no finished runs on this server", None)
+
+    def _runs_pick(self, *_):
+        row = self.runs.currentData()
+        is3d = is_3d_run(row)
+        self.btn_open3d.setEnabled(is3d and not getattr(self, "_city3d_task", None))
+
+    def open_3d_run(self):
+        """Fetch a 3D city model run's QGIS package and open it, 3D view and all."""
+        row = self.runs.currentData()
+        if not is_3d_run(row) or not self.resolved:
+            return
+        prj = QgsProject.instance()
+        if prj.isDirty() and QMessageBox.question(
+                self, "Open the 3D city model",
+                "This opens the 3D city model as its own project, closing the one "
+                "open now. Its unsaved changes will be lost.\n\nContinue?") != QMessageBox.Yes:
+            return
+        from qgis.PyQt.QtCore import QStandardPaths
+        docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) or os.path.expanduser("~")
+        out = os.path.join(docs, "Urbanly 3D", re.sub(r"[^A-Za-z0-9_]", "_", row["jobId"]))
+        self._log("3D city model: %s → %s" % (run_title(row), out))
+        task = City3DTask(self.resolved, row["jobId"], out)
+        self._city3d_task = task
+        self.btn_open3d.setEnabled(False)
+        self.bar.setValue(0)
+        self.bar.setVisible(True)
+        task.note.connect(self._log)
+        task.progressChanged.connect(lambda p: self.bar.setValue(int(p)))
+        task.ready.connect(self._open_city3d)
+        task.failed.connect(lambda e: self._log("Could not fetch the 3D city model: %s" % e))
+        task.taskCompleted.connect(self._city3d_over)
+        task.taskTerminated.connect(self._city3d_over)
+        QgsApplication.taskManager().addTask(task)
+
+    def _city3d_over(self):
+        self._city3d_task = None
+        if not self.task:
+            self.bar.setVisible(False)
+        self._runs_pick()
+
+    def _open_city3d(self, qgz):
+        """Open the unpacked project with its macro off - ready() does the same
+        work here, so nobody is asked whether to trust the project's code."""
+        from qgis.core import QgsSettings
+        from .. import city3d_view
+        st = QgsSettings()
+        key = "qgis/enablePythonEmbedded"
+        had = st.contains(key)
+        old = st.value(key)
+        st.setValue(key, "Never")
+        try:
+            ok = self.iface.addProject(qgz)
+        finally:
+            if had:
+                st.setValue(key, old)
+            else:
+                st.remove(key)
+        if ok is False:
+            self._log("QGIS could not open %s" % qgz)
+            return
+        city3d_view.ready(QgsProject.instance(), self.iface)
+        self._log("Opened the 3D city model - the 3D view opens in a moment. "
+                  "The files are in %s" % os.path.dirname(qgz))
 
     def open_run(self):
         """Load a finished run onto the map, as if this panel had just run it."""

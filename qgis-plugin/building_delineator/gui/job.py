@@ -150,3 +150,90 @@ class AreaJobTask(QgsTask):
     def finished(self, ok):
         if not ok and self._error:
             self.failed.emit(self._error)
+
+
+class City3DTask(QgsTask):
+    """Fetch a 3D city model run as a ready QGIS package, off the GUI thread.
+
+    Asks the server to pack the run (a no-op when it is packed already), waits
+    for it, downloads it - from Cloudflare when the server put it there, else
+    through the server - and unpacks it into `out_dir`. A package already
+    unpacked there at the same size is not fetched again. The panel opens the
+    project when `ready` arrives.
+    """
+    note = pyqtSignal(str)
+    failed = pyqtSignal(str)
+    ready = pyqtSignal(str)          # path of city3d.qgz
+
+    def __init__(self, server, jid, out_dir, description="Fetching the 3D city model"):
+        super().__init__(description, QgsTask.CanCancel)
+        self.server, self.jid, self.out_dir = server, jid, out_dir
+        self._error, self._qgz = "", ""
+
+    def run(self):
+        import os
+        import time
+        try:
+            st = client.export3d_start(self.jid, server=self.server)
+            t0, said = time.time(), ""
+            while st.get("state") in ("building", "uploading"):
+                if self.isCanceled():
+                    return False
+                msg = {"building": "Packing the models for QGIS on the server…",
+                       "uploading": "Putting the package on the download store…"}[st["state"]]
+                if msg != said:
+                    self.note.emit(msg)
+                    said = msg
+                if time.time() - t0 > 3600:
+                    raise client.ServerError("the server took over an hour to pack it")
+                time.sleep(5)
+                st = client.export3d_state(self.jid, server=self.server)
+            if st.get("state") != "ready":
+                raise client.ServerError(st.get("why") or "the server could not pack this run (%s)"
+                                         % st.get("state"))
+            size = int(st.get("bytes") or 0)
+            qgz = os.path.join(self.out_dir, "city3d.qgz")
+            mark = os.path.join(self.out_dir, ".urbanly_package")
+            try:
+                same = os.path.exists(qgz) and open(mark).read().strip() == str(size)
+            except OSError:
+                same = False
+            if same:
+                self.note.emit("Already downloaded - opening it.")
+                self._qgz = qgz
+                return True
+            os.makedirs(self.out_dir, exist_ok=True)
+            zpath = os.path.join(self.out_dir, "package.zip")
+            url = st.get("url") or (self.server.rstrip("/") + "/area/%s/export3d?download=1" % self.jid)
+            self.note.emit("Downloading %.0f MB%s…" % (size / 1e6, " from Cloudflare" if st.get("url") else ""))
+            last = [-10]
+
+            def prog(done, total):
+                pct = 100.0 * done / (total or size or 1)
+                self.setProgress(min(95.0, pct * 0.95))
+                if pct - last[0] >= 10:
+                    last[0] = pct
+                    self.note.emit("   %.0f%% of %.0f MB" % (pct, (total or size) / 1e6))
+            client.download(url, zpath, on_progress=prog, is_cancelled=self.isCanceled)
+            self.note.emit("Unpacking…")
+            client.safe_unzip(zpath, self.out_dir)
+            os.remove(zpath)
+            with open(mark, "w") as fh:
+                fh.write(str(size))
+            if not os.path.exists(qgz):
+                raise client.ServerError("the package has no city3d.qgz")
+            self.setProgress(100)
+            self._qgz = qgz
+            return True
+        except client.ServerError as e:
+            self._error = str(e)
+            return False
+        except Exception as e:                                       # noqa: BLE001
+            self._error = "%s: %s" % (e.__class__.__name__, e)
+            return False
+
+    def finished(self, ok):
+        if ok and self._qgz:
+            self.ready.emit(self._qgz)
+        elif not self.isCanceled():
+            self.failed.emit(self._error or "stopped")

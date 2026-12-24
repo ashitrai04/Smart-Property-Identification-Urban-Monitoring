@@ -1893,50 +1893,122 @@
       <SelectionColorRedPart type="int">255</SelectionColorRedPart>
     </Gui>
     <Macros>
-      <pythonCode type="QString">from qgis.core import QgsProject, QgsTiledSceneLayer
+      <pythonCode type="QString"># ---- shared with the project macro: keep the two copies the same ----------
 import os
+
+URBANLY_3D_VIEW = "Urbanly 3D"
+
+
+def _iface():
+    try:
+        from qgis.utils import iface
+        return iface
+    except Exception:                                                # noqa: BLE001
+        return None
+
+
+def add_models_layer(prj=None):
+    """The "3D models" layer, pointed at this project's folder. Returns it."""
+    from qgis.core import QgsProject, QgsTiledSceneLayer
+    prj = prj or QgsProject.instance()
+    here = os.path.dirname(prj.fileName()).replace("\\", "/")
+    ts = here + "/scene_3dtiles/tileset.json"
+    if not os.path.exists(ts):
+        return None
+    src = "url=file:///" + ts
+    old = prj.mapLayersByName("3D models")
+    lyr = old[0] if old else None
+    if lyr is not None and lyr.source() != src:
+        lyr.setDataSource(src, "3D models", "cesiumtiles")
+    if lyr is None:
+        lyr = QgsTiledSceneLayer(src, "3D models", "cesiumtiles")
+        if not lyr.isValid():
+            return None
+        prj.addMapLayer(lyr, False)
+        prj.layerTreeRoot().insertLayer(0, lyr)
+    if lyr.renderer3D() is None:
+        # A layer added from code has no 3D renderer, and a 3D view then
+        # draws nothing for it; the Data Source Manager adds one by default.
+        try:
+            from qgis._3d import QgsTiledSceneLayer3DRenderer
+            lyr.setRenderer3D(QgsTiledSceneLayer3DRenderer())
+        except Exception:                                            # noqa: BLE001
+            pass
+    return lyr
+
+
+def _area(prj, crs):
+    """The run's area in `crs`: the buildings, else the 3D models."""
+    from qgis.core import QgsCoordinateTransform
+    for name in ("Buildings", "3D models", "Imagery"):
+        for lyr in prj.mapLayersByName(name):
+            ext = lyr.extent()
+            if ext.isEmpty() or not ext.isFinite():
+                continue
+            try:
+                return QgsCoordinateTransform(lyr.crs(), crs, prj).transformBoundingBox(ext)
+            except Exception:                                        # noqa: BLE001
+                continue
+    return None
+
+
+def frame_2d(prj=None, iface=None):
+    from qgis.core import QgsProject
+    prj, iface = prj or QgsProject.instance(), iface or _iface()
+    if not iface:
+        return
+    ext = _area(prj, iface.mapCanvas().mapSettings().destinationCrs())
+    if ext is not None:
+        iface.mapCanvas().setExtent(ext.buffered(30))
+        iface.mapCanvas().refresh()
+
+
+def open_3d(prj=None, iface=None):
+    """A 3D map view of the models, at an angle. None if one is open already."""
+    from qgis.core import QgsProject, QgsVector3D
+    from qgis.PyQt.QtCore import QTimer
+    prj, iface = prj or QgsProject.instance(), iface or _iface()
+    if not iface or not hasattr(iface, "createNewMapCanvas3D"):
+        return None
+    try:
+        if iface.mapCanvases3D():
+            return None
+    except Exception:                                                # noqa: BLE001
+        pass
+    canvas = iface.createNewMapCanvas3D(URBANLY_3D_VIEW)
+    if canvas is None:
+        return None
+
+    def aim():
+        try:
+            ext = _area(prj, canvas.mapSettings().crs())
+            if ext is None:
+                return
+            c = ext.center()
+            d = max(ext.width(), ext.height(), 120.0)
+            canvas.cameraController().setLookingAtMapPoint(
+                QgsVector3D(c.x(), c.y(), 0.0), d * 0.85, 50.0, 0.0)
+        except Exception:                                            # noqa: BLE001
+            pass
+    aim()
+    QTimer.singleShot(1500, aim)       # again once the scene has set itself up
+    return canvas
+
+
+def ready(prj=None, iface=None, delay_ms=1200):
+    """Everything above, the 3D view once the project has finished loading."""
+    from qgis.core import QgsProject
+    from qgis.PyQt.QtCore import QTimer
+    prj, iface = prj or QgsProject.instance(), iface or _iface()
+    add_models_layer(prj)
+    frame_2d(prj, iface)
+    QTimer.singleShot(delay_ms, lambda: open_3d(prj, iface))
 
 
 def openProject():
-    # The 3D models are Cesium 3D Tiles, which QGIS stores by absolute path
-    # only. Point them at the folder this project was opened from, wherever
-    # the package was unzipped.
-    prj = QgsProject.instance()
-    here = os.path.dirname(prj.fileName()).replace("\\", "/")
-    ts = here + "/scene_3dtiles/tileset.json"
-    if os.path.exists(ts):
-        old = prj.mapLayersByName("3D models")
-        if old:
-            if old[0].source() != "url=file:///" + ts:
-                old[0].setDataSource("url=file:///" + ts, "3D models", "cesiumtiles")
-            if old[0].renderer3D() is None:
-                try:
-                    from qgis._3d import QgsTiledSceneLayer3DRenderer
-                    old[0].setRenderer3D(QgsTiledSceneLayer3DRenderer())
-                except Exception:
-                    pass
-        else:
-            lyr = QgsTiledSceneLayer("url=file:///" + ts, "3D models", "cesiumtiles")
-            if lyr.isValid():
-                # A layer added from a script has no 3D renderer, and the 3D
-                # view then draws nothing for it; the menus add one by default.
-                try:
-                    from qgis._3d import QgsTiledSceneLayer3DRenderer
-                    lyr.setRenderer3D(QgsTiledSceneLayer3DRenderer())
-                except Exception:
-                    pass
-                prj.addMapLayer(lyr, False)
-                prj.layerTreeRoot().insertLayer(0, lyr)
-    try:
-        from qgis.utils import iface
-        b = prj.mapLayersByName("Buildings")
-        if iface and b:
-            from qgis.core import QgsCoordinateTransform
-            tr = QgsCoordinateTransform(b[0].crs(), iface.mapCanvas().mapSettings().destinationCrs(), prj)
-            iface.mapCanvas().setExtent(tr.transformBoundingBox(b[0].extent()).buffered(30))
-            iface.mapCanvas().refresh()
-    except Exception:
-        pass
+    # Runs when city3d.qgz is opened with macros allowed: the 3D models layer
+    # from this folder, the buildings framed, and a 3D view opened.
+    ready()
 
 
 def saveProject():

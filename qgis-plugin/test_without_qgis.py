@@ -401,6 +401,7 @@ def main():
 
     print("\nimages open in QGIS that the server does not have")
     _register_checks()
+    _city3d_checks()
 
     print(f"\nagainst the real server at {server}")
     try:
@@ -935,6 +936,107 @@ def _with_no_discovery(client, fn):
         return fn()
     finally:
         client.DISCOVERY = old
+
+
+def _city3d_checks():
+    import io
+    import json as _json
+    import os as _os
+    import tempfile
+    import threading
+    import zipfile
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from building_delineator import client
+    from building_delineator.gui.panel import is_3d_run
+    from building_delineator.gui.job import City3DTask
+
+    def picks_3d_runs():
+        assert is_3d_run({"jobId": "j", "task": "scene3d"})
+        assert is_3d_run({"jobId": "j", "task": "x", "taskLabel": "3D city model"})
+        assert not is_3d_run({"jobId": "j", "task": "hisup"})
+        assert not is_3d_run(None)
+    check("Open 3D in QGIS is offered for 3D city model runs only", picks_3d_runs)
+
+    def zip_bytes(names):
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w") as z:
+            for n in names:
+                z.writestr(n, "x" * 10)
+        return b.getvalue()
+
+    def unzip_refuses_escape():
+        d = tempfile.mkdtemp()
+        zp = _os.path.join(d, "bad.zip")
+        open(zp, "wb").write(zip_bytes(["ok.txt", "../evil.txt"]))
+        try:
+            client.safe_unzip(zp, _os.path.join(d, "out"))
+            raise AssertionError("unpacked a path outside the folder")
+        except client.ServerError:
+            pass
+        assert not _os.path.exists(_os.path.join(d, "evil.txt"))
+    check("a package cannot write outside its own folder", unzip_refuses_escape)
+
+    PKG = zip_bytes(["city3d.qgz", "scene_3dtiles/tileset.json", "objects.gpkg"])
+    calls = {"post": 0, "get": 0, "dl": 0}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, obj):
+            b = _json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_POST(self):
+            calls["post"] += 1
+            self._json({"state": "building"})
+
+        def do_GET(self):
+            if "download=1" in self.path:
+                calls["dl"] += 1
+                self.send_response(200)
+                self.send_header("content-length", str(len(PKG)))
+                self.end_headers()
+                self.wfile.write(PKG)
+                return
+            calls["get"] += 1
+            self._json({"state": "uploading"} if calls["get"] < 2 else {"state": "ready", "bytes": len(PKG)})
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = "http://127.0.0.1:%d" % srv.server_port
+    out = _os.path.join(tempfile.mkdtemp(), "job_x")
+    import time as _t
+    sleep = _t.sleep
+    _t.sleep = lambda s: None
+    try:
+        def fetches_and_unpacks():
+            t = City3DTask(url, "job_x", out)
+            t.isCanceled = lambda: False          # the QGIS stub answers truthy
+            t.setProgress = lambda p: None
+            assert t.run() is True, t._error
+            _eq(t._qgz, _os.path.join(out, "city3d.qgz"))
+            assert _os.path.exists(_os.path.join(out, "scene_3dtiles", "tileset.json"))
+            assert not _os.path.exists(_os.path.join(out, "package.zip")), "the zip is removed"
+            _eq(calls["dl"], 1)
+        check("Open 3D in QGIS packs, waits, downloads and unpacks the run", fetches_and_unpacks)
+
+        def second_open_does_not_download_again():
+            calls["get"] = 5
+            t = City3DTask(url, "job_x", out)
+            t.isCanceled = lambda: False          # the QGIS stub answers truthy
+            t.setProgress = lambda p: None
+            assert t.run() is True, t._error
+            _eq(calls["dl"], 1)
+        check("opening the same 3D run again reuses the unpacked package",
+              second_open_does_not_download_again)
+    finally:
+        _t.sleep = sleep
+        srv.shutdown()
 
 
 def _eq(got, want):
