@@ -1928,6 +1928,17 @@ def area_export3d_start(jid: str):
     st = _EXPORTS.get(jid)
     if st and st.get("state") in ("building", "uploading"):
         return st
+    # A package made with an older QGIS project template is rebuilt, so a fix
+    # to the project (2026-12-24: the 3D layer had no 3D renderer) reaches it.
+    try:
+        import scene3d_export as _X
+        if os.path.exists(_export_path(jid)) and \
+                os.path.getmtime(_export_path(jid)) < os.path.getmtime(_X.TEMPLATE):
+            for f in (_export_path(jid), _export_path(jid) + ".r2.json"):
+                if os.path.exists(f):
+                    os.remove(f)
+    except Exception:                                                # noqa: BLE001
+        pass
     if os.path.exists(_export_path(jid)):
         if not os.path.exists(_export_path(jid) + ".r2.json"):
             # Built before R2 was set up (or the upload failed): upload now.
