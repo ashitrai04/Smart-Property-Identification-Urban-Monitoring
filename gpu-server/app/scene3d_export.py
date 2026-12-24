@@ -76,15 +76,21 @@ def _load(work):
 # --- colours QGIS can show -------------------------------------------------
 # QGIS (3.44 checked, src/3d/qgsgltf3dutils.cpp) reads POSITION, NORMAL,
 # TEXCOORD_0 and the material of a glTF primitive, never COLOR_0. The trees,
-# vehicles and model parts carry their colour per vertex, so in QGIS they came
-# out plain white. For the package only, each such primitive is split into up
-# to QGIS_COLOURS primitives of one material colour each. They reuse the same
-# vertex data (only new index lists are added), so a file grows by its index
-# size at most, and QGIS lights them as ordinary coloured surfaces.
-QGIS_COLOURS = 16
+# vehicles and model surfaces carry their colour per vertex, so in QGIS they
+# came out plain white. For the package only, each such primitive becomes one
+# textured primitive: every triangle gets its own exact colour from a small
+# palette image (read with nearest filtering), so roofs keep their tarps,
+# stains and tiles as the webapp shows them. QGIS draws textures unlit, so the
+# sun's shading is baked into the colour. Triangles stop sharing vertices,
+# which triples the raw size, but that data deflates to less than the
+# original - the package zip compresses the models.
+# (Tried first: 16 material colours per model. Within ~1% on average, but
+# small distinct patches - a blue tarp - were averaged away; looked grey.)
 _GL_DT = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16,
           5125: np.uint32, 5126: np.float32}
 _GL_N = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
+_SUN = np.array([0.35, 0.85, 0.40]) / np.linalg.norm([0.35, 0.85, 0.40])  # model frame: x east, y up, z south
+_PALETTE_BITS = 6                      # 64 levels a channel
 
 
 def _accessor(j, binb, i):
@@ -104,35 +110,44 @@ def _accessor(j, binb, i):
     return out
 
 
-def _palette(cols, k, seed=0):
-    """Weighted k-means on face colours -> (centres (k,3), label per face)."""
-    q = np.round(cols * 31).astype(np.int32)
-    key = (q[:, 0] << 10) | (q[:, 1] << 5) | q[:, 2]
-    uniq, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
-    pts = np.stack([(uniq >> 10) & 31, (uniq >> 5) & 31, uniq & 31], 1) / 31.0
-    w = cnt.astype(np.float64)
-    k = min(k, len(pts))
-    rng = np.random.default_rng(seed)
-    cen = [pts[np.argmax(w)]]
-    for _ in range(1, k):                                   # k-means++ start
-        d = np.min(((pts[:, None, :] - np.array(cen)[None]) ** 2).sum(-1), 1) * w
-        if d.sum() <= 0:
-            break
-        cen.append(pts[rng.choice(len(pts), p=d / d.sum())])
-    cen = np.array(cen)
-    for _ in range(10):
-        lab = np.argmin(((pts[:, None, :] - cen[None]) ** 2).sum(-1), 1)
-        for c in range(len(cen)):
-            m = lab == c
-            if m.any():
-                cen[c] = (pts[m] * w[m, None]).sum(0) / w[m].sum()
-    lab = np.argmin(((pts[:, None, :] - cen[None]) ** 2).sum(-1), 1)
-    return cen, lab[inv]
+def _png(rgb):
+    """A minimal RGB PNG writer: no imaging library needed on the server."""
+    import struct
+    import zlib
+    h, w, _ = rgb.shape
+    raw = b"".join(b"\0" + rgb[y].tobytes() for y in range(h))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
-def qgis_colours_glb(src, dst, k=QGIS_COLOURS):
-    """Copy the glb at `src` to `dst`, its vertex colours turned into material
-    colours QGIS can show. Returns how many primitives were converted."""
+def _textured(pos, col, faces, bits=_PALETTE_BITS):
+    """-> (positions per corner, uv per corner, palette image) for one primitive."""
+    fc = col[faces].mean(1)
+    v = pos[faces]
+    n = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
+    n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-12
+    fc = fc * (0.68 + 0.42 * np.abs(n @ _SUN))[:, None]   # two-sided: winding is not reliable
+    m = (1 << bits) - 1
+    q = np.clip(np.round(fc.clip(0, 1) * m), 0, m).astype(np.int64)
+    key = (q[:, 0] << (2 * bits)) | (q[:, 1] << bits) | q[:, 2]
+    uniq, inv = np.unique(key, return_inverse=True)
+    inv = inv.ravel()
+    W = 256
+    H = max(1, -(-len(uniq) // W))
+    pal = np.zeros((H * W, 3), np.uint8)
+    pal[:len(uniq)] = (np.stack([(uniq >> (2 * bits)) & m, (uniq >> bits) & m, uniq & m], 1)
+                       * 255.0 / m).round().astype(np.uint8)
+    uv = np.stack([((inv % W) + 0.5) / W, ((inv // W) + 0.5) / H], 1)
+    return (v.reshape(-1, 3).astype(np.float32), np.repeat(uv, 3, axis=0).astype(np.float32),
+            _png(pal.reshape(H, W, 3)))
+
+
+def qgis_colours_glb(src, dst):
+    """Copy the glb at `src` to `dst`, its vertex colours turned into a texture
+    QGIS can show. Returns how many primitives were converted."""
     import struct
     b = open(src, "rb").read()
     if b[:4] != b"glTF":
@@ -146,9 +161,12 @@ def qgis_colours_glb(src, dst, k=QGIS_COLOURS):
         blen, btype = struct.unpack_from("<II", b, p)
         if btype == 0x004E4942:
             binb = b[p + 8:p + 8 + blen]
-    mats = j.get("materials") or []
-    extra, done = bytearray(), 0
-    base = (len(binb) + 3) & ~3
+    views = []                       # (bytes, target, stride): the old views, then new ones
+    for bv in j.get("bufferViews", []):
+        o = bv.get("byteOffset", 0)
+        views.append((binb[o:o + bv["byteLength"]], bv.get("target"), bv.get("byteStride")))
+    acc, mats = j.setdefault("accessors", []), j.setdefault("materials", [])
+    done = 0
     for mesh in j.get("meshes", []):
         new_prims = []
         for prim in mesh.get("primitives", []):
@@ -160,59 +178,87 @@ def qgis_colours_glb(src, dst, k=QGIS_COLOURS):
                 new_prims.append(prim)
                 continue
             try:
+                pos = _accessor(j, binb, at["POSITION"]).astype(np.float32)
                 col = _accessor(j, binb, at["COLOR_0"])[:, :3].astype(np.float32)
-                nv = len(col)
                 idx = (_accessor(j, binb, prim["indices"]).ravel().astype(np.int64)
-                       if prim.get("indices") is not None else np.arange(nv))
+                       if prim.get("indices") is not None else np.arange(len(pos)))
                 faces = idx[: len(idx) // 3 * 3].reshape(-1, 3)
                 if not len(faces):
-                    new_prims.append(prim)
-                    continue
-                cen, lab = _palette(col[faces].mean(1).clip(0, 1), k)
+                    raise ValueError("no triangles")
+                P, UV, img = _textured(pos, col, faces)
             except Exception:                               # noqa: BLE001
                 new_prims.append(prim)
                 continue
-            for c in range(len(cen)):
-                f = faces[lab == c]
-                if not len(f):
-                    continue
-                small = nv < 65536
-                arr = f.astype(np.uint16 if small else np.uint32).ravel()
-                while (base + len(extra)) % 4:
-                    extra += b"\0"
-                j.setdefault("bufferViews", []).append(
-                    {"buffer": 0, "byteOffset": base + len(extra), "byteLength": arr.nbytes,
-                     "target": 34963})
-                extra += arr.tobytes()
-                j["accessors"].append({"bufferView": len(j["bufferViews"]) - 1,
-                                       "componentType": 5123 if small else 5125,
-                                       "count": int(arr.size), "type": "SCALAR",
-                                       "min": [int(arr.min())], "max": [int(arr.max())]})
-                mats.append({"pbrMetallicRoughness": {
-                    "baseColorFactor": [float(cen[c][0]), float(cen[c][1]), float(cen[c][2]), 1.0],
-                    "metallicFactor": 0.0, "roughnessFactor": 1.0}, "doubleSided": True})
-                attrs = {kk: v for kk, v in at.items() if kk != "COLOR_0"}
-                new_prims.append({"attributes": attrs, "indices": len(j["accessors"]) - 1,
-                                  "material": len(mats) - 1, "mode": 4})
+            views += [(P.tobytes(), 34962, None), (UV.tobytes(), 34962, None), (img, None, None)]
+            acc.append({"bufferView": len(views) - 3, "componentType": 5126, "count": len(P),
+                        "type": "VEC3", "min": P.min(0).tolist(), "max": P.max(0).tolist()})
+            acc.append({"bufferView": len(views) - 2, "componentType": 5126, "count": len(UV),
+                        "type": "VEC2"})
+            j.setdefault("images", []).append({"bufferView": len(views) - 1, "mimeType": "image/png"})
+            j.setdefault("samplers", []).append({"magFilter": 9728, "minFilter": 9728,
+                                                 "wrapS": 33071, "wrapT": 33071})   # nearest, clamp
+            j.setdefault("textures", []).append({"source": len(j["images"]) - 1,
+                                                 "sampler": len(j["samplers"]) - 1})
+            mats.append({"pbrMetallicRoughness": {"baseColorTexture": {"index": len(j["textures"]) - 1},
+                                                  "metallicFactor": 0.0, "roughnessFactor": 1.0},
+                         "doubleSided": True})
+            new_prims.append({"attributes": {"POSITION": len(acc) - 2, "TEXCOORD_0": len(acc) - 1},
+                              "material": len(mats) - 1, "mode": 4})
             done += 1
         mesh["primitives"] = new_prims
     if not done:
         shutil.copy2(src, dst)
         return 0
-    j["materials"] = mats
-    newbin = binb + b"\0" * (base - len(binb)) + bytes(extra)
-    newbin += b"\0" * ((-len(newbin)) % 4)
-    if j.get("buffers"):
-        j["buffers"][0]["byteLength"] = len(newbin)
-    else:
-        j["buffers"] = [{"byteLength": len(newbin)}]
+    # Keep only what a primitive or an image still uses, packed afresh.
+    refd = set()
+    for mesh in j.get("meshes", []):
+        for prim in mesh["primitives"]:
+            refd.update(prim["attributes"].values())
+            if prim.get("indices") is not None:
+                refd.add(prim["indices"])
+    amap, nacc = {}, []
+    for i, a in enumerate(acc):
+        if i in refd:
+            amap[i] = len(nacc)
+            nacc.append(a)
+    for mesh in j.get("meshes", []):
+        for prim in mesh["primitives"]:
+            prim["attributes"] = {k: amap[v] for k, v in prim["attributes"].items()}
+            if prim.get("indices") is not None:
+                prim["indices"] = amap[prim["indices"]]
+    used = {a["bufferView"] for a in nacc if "bufferView" in a} | \
+        {im["bufferView"] for im in j.get("images", []) if "bufferView" in im}
+    vmap, nviews, out = {}, [], bytearray()
+    for i in sorted(used):
+        data, target, stride = views[i]
+        while len(out) % 4:
+            out += b"\0"
+        bv = {"buffer": 0, "byteOffset": len(out), "byteLength": len(data)}
+        if target:
+            bv["target"] = target
+        if stride:
+            bv["byteStride"] = stride
+        vmap[i] = len(nviews)
+        nviews.append(bv)
+        out += data
+    for a in nacc:
+        if "bufferView" in a:
+            a["bufferView"] = vmap[a["bufferView"]]
+    for im in j.get("images", []):
+        if "bufferView" in im:
+            im["bufferView"] = vmap[im["bufferView"]]
+    j["accessors"], j["bufferViews"] = nacc, nviews
+    while len(out) % 4:
+        out += b"\0"
+    j["buffers"] = [{"byteLength": len(out)}]
     js = json.dumps(j, separators=(",", ":")).encode("utf-8")
     js += b" " * ((-len(js)) % 4)
-    total = 12 + 8 + len(js) + 8 + len(newbin)
     with open(dst, "wb") as fh:
-        fh.write(struct.pack("<4sII", b"glTF", 2, total))
-        fh.write(struct.pack("<II", len(js), 0x4E4F534A)); fh.write(js)
-        fh.write(struct.pack("<II", len(newbin), 0x004E4942)); fh.write(newbin)
+        fh.write(struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(js) + 8 + len(out)))
+        fh.write(struct.pack("<II", len(js), 0x4E4F534A))
+        fh.write(js)
+        fh.write(struct.pack("<II", len(out), 0x004E4942))
+        fh.write(out)
     return done
 
 
@@ -433,11 +479,15 @@ def build(work, out_zip, title, results_gpkg=None, image_path=None, with_scene_g
             fh.write(README.format(title=title, n_models=n,
                                    counts=", ".join("%d %s" % (v, k) for k, v in counts.items())))
         part = out_zip + ".part"
-        with zipfile.ZipFile(part, "w", zipfile.ZIP_STORED) as z:   # glb and JPEG are compressed already
+        with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
             for root, _d, files in os.walk(tmp):
                 for f in files:
                     p = os.path.join(root, f)
-                    z.write(p, os.path.relpath(p, tmp))
+                    # The models deflate to a third; the image (JPEG) and the
+                    # project (a zip itself) would not shrink, so they are stored.
+                    kind = zipfile.ZIP_STORED if f.endswith((".tif", ".qgz", ".png", ".jpg")) \
+                        else zipfile.ZIP_DEFLATED
+                    z.write(p, os.path.relpath(p, tmp), compress_type=kind)
         os.replace(part, out_zip)
         return {"models": n, "layers": counts, "project": has_project,
                 "bytes": os.path.getsize(out_zip), "bounds": bounds}

@@ -85,14 +85,17 @@ def frame_2d(prj=None, iface=None):
 
 
 def look_like_the_webapp(canvas, prj):
-    """Set the 3D view up the way the webapp shows the city: the models on the
-    full-detail image only (no outline fills draped on the ground), a sun with
-    shadows and a soft fill light so no side goes black, a sky background."""
+    """Set the 3D view up the way the webapp shows the city: the models and the
+    open plots on the full-detail image (no other outline fills draped on the
+    ground), a sun with shadows and a soft fill light, a sky background. The
+    models' colours are textures with the shading baked in, as QGIS draws
+    textures unlit; the lights shade anything else."""
     from qgis.core import QgsReadWriteContext
     from qgis.PyQt.QtGui import QColor
     from qgis.PyQt.QtXml import QDomDocument
     s = canvas.mapSettings()
-    keep = [l for l in s.layers() if l.name() in ("3D models", "Imagery")]
+    # As the webapp's 3D view: the models, the open plots' tan fill, the image.
+    keep = [l for l in s.layers() if l.name() in ("3D models", "Open Plots", "Imagery")]
     if keep:
         s.setLayers(keep)
     try:
