@@ -1932,8 +1932,9 @@ def area_export3d_start(jid: str):
     # to the project (2026-12-24: the 3D layer had no 3D renderer) reaches it.
     try:
         import scene3d_export as _X
-        if os.path.exists(_export_path(jid)) and \
-                os.path.getmtime(_export_path(jid)) < os.path.getmtime(_X.TEMPLATE):
+        # ... and so is one older than the exporter (2026-12-24: QGIS colours).
+        newest = max(os.path.getmtime(_X.TEMPLATE), os.path.getmtime(_X.__file__))
+        if os.path.exists(_export_path(jid)) and os.path.getmtime(_export_path(jid)) < newest:
             for f in (_export_path(jid), _export_path(jid) + ".r2.json"):
                 if os.path.exists(f):
                     os.remove(f)
