@@ -5828,6 +5828,13 @@ def _run_scene3d(job, img, out_dir):
     if res3d.get("state") == "cancelled":
         return None
 
+    # The models go to the R2 bucket now, so the map loads them from Cloudflare
+    # rather than through the tunnel (in the background; the run is done).
+    try:
+        import buildings as _B
+        threading.Thread(target=_B.models_to_r2, args=(jid,), daemon=True).start()
+    except Exception:                                                # noqa: BLE001
+        pass
     n_sam = sum(1 for o in objects if o.get("how") == "sam3d")
     counts = {"buildings": len(blds), "trees": len(trees),
               "cars": sum(1 for c, _, _ in vehs if c == "car"),

@@ -1720,7 +1720,105 @@ def area_scene3d(jid: str):
     j = dict(row)
     out = S3.scene_payload(os.path.join(str(RESULTS), jid, "scene3d"))
     out.update(id=jid, status=j.get("status"))
+    _model_links(jid, out)
+    if out.get("model_store") == "uploading":
+        try:
+            from main import r2
+            r2()
+        except Exception:                                            # noqa: BLE001
+            out.pop("model_store", None)          # no R2 on this host: nothing to wait for
     return out
+
+
+# ── 3D models served from the R2 bucket ────────────────────────────────
+# A full run is thousands of models (Repalle: 2,724, ~650 MB); pulled through
+# the quick tunnel they take a quarter of an hour. Each finished run's models
+# are copied to R2 under models3d/<job>/, and the scene payload carries a
+# presigned link per model, so the map loads them from Cloudflare directly.
+MODELS_KEEP = 3          # runs whose models stay in the bucket (with 2 exports, ~4.5 GB)
+_MODELS_UP = {}          # jid -> "uploading" | "failed"
+
+
+def _models_marker(jid):
+    from config import RESULTS
+    return os.path.join(str(RESULTS), jid, "scene3d", "models.r2.json")
+
+
+def models_to_r2(jid):
+    """Copy a finished run's models to R2 (idempotent), then keep only the
+    newest MODELS_KEEP runs' models there."""
+    import glob as _glob
+    from concurrent.futures import ThreadPoolExecutor
+    from config import RESULTS
+    if os.path.exists(_models_marker(jid)) or _MODELS_UP.get(jid) == "uploading":
+        return
+    try:
+        from main import r2, R2_BUCKET
+        c = r2()
+    except Exception:                                                # noqa: BLE001
+        return                                    # no R2 here: the tunnel serves them
+    _MODELS_UP[jid] = "uploading"
+    try:
+        md = os.path.join(str(RESULTS), jid, "scene3d", "models")
+        names = sorted(f for f in os.listdir(md) if f.endswith(".glb"))
+        prefix = "models3d/%s/" % jid
+
+        def put(f):
+            c.upload_file(os.path.join(md, f), R2_BUCKET, prefix + f, ExtraArgs={
+                "ContentType": "model/gltf-binary", "CacheControl": "public, max-age=86400"})
+        with ThreadPoolExecutor(16) as ex:
+            list(ex.map(put, names))
+        import scene3d as S3
+        ver = S3.scene_payload(os.path.join(str(RESULTS), jid, "scene3d")).get("version", 1)
+        with open(_models_marker(jid), "w") as fh:
+            json.dump({"prefix": prefix, "n": len(names), "version": ver, "at": time.time()}, fh)
+        _MODELS_UP.pop(jid, None)
+        print("[scene3d] %d models of %s now load from R2" % (len(names), jid), flush=True)
+        # Keep the bucket small: older runs' models go (they fall back to the tunnel).
+        marks = sorted(_glob.glob(os.path.join(str(RESULTS), "*", "scene3d", "models.r2.json")),
+                       key=lambda m: json.load(open(m)).get("at", 0), reverse=True)
+        for m in marks[MODELS_KEEP:]:
+            old = json.load(open(m)).get("prefix")
+            while old:
+                objs = c.list_objects_v2(Bucket=R2_BUCKET, Prefix=old).get("Contents", [])
+                if not objs:
+                    break
+                c.delete_objects(Bucket=R2_BUCKET, Delete={"Objects": [{"Key": o["Key"]} for o in objs]})
+            os.remove(m)
+            print("[scene3d] removed older run's models from R2: %s" % old, flush=True)
+    except Exception as e:                                           # noqa: BLE001
+        _MODELS_UP[jid] = "failed"
+        print("[scene3d] copying models to R2 failed, the tunnel serves them: %s" % e, flush=True)
+
+
+def _model_links(jid, payload):
+    """Presigned R2 links per model id, or why there are none yet."""
+    if payload.get("status") != "done":
+        return
+    mk = _models_marker(jid)
+    if os.path.exists(mk):
+        try:
+            meta = json.load(open(mk))
+            if meta.get("version", 1) != payload.get("version", 1):
+                os.remove(mk)                     # models were replaced: copy again
+            else:
+                from main import r2, R2_BUCKET
+                c = r2()
+                payload["model_urls"] = {
+                    str(m["id"]): c.generate_presigned_url(
+                        "get_object", Params={"Bucket": R2_BUCKET,
+                                              "Key": "%s%05d.glb" % (meta["prefix"], m["id"])},
+                        ExpiresIn=12 * 3600)
+                    for m in payload.get("models") or []}
+                payload["model_store"] = "r2"
+                return
+        except Exception:                                            # noqa: BLE001
+            return
+    if _MODELS_UP.get(jid) == "failed":
+        return
+    payload["model_store"] = "uploading"
+    if _MODELS_UP.get(jid) != "uploading":
+        threading.Thread(target=models_to_r2, args=(jid,), name="models-r2-" + jid, daemon=True).start()
 
 
 @area_router.get("/{jid}/model/{name}")

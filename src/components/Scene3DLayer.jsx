@@ -27,7 +27,9 @@ const POLL_MS = 5000;
 // Letting the map ask for all of them at once (361 files, ~145 MB) swamped
 // the server's tunnel: about half came back as errors with no CORS header,
 // the browser dropped them, and the scene stayed raised outlines only.
-const MODEL_CONCURRENCY = 4;
+// From the R2 bucket (Cloudflare) many at once; through the tunnel fewer.
+const MODEL_CONCURRENCY_R2 = 12;
+const MODEL_CONCURRENCY = 8;
 const MODEL_RETRIES = 5;
 // The Mapping panel's own result layers: the flat footprints drawn as the run
 // finds them. Hidden from here when the operator wants only the 3D scene.
@@ -79,6 +81,11 @@ export default function Scene3DLayer({ map, jobId, status }) {
     // Models fetched and registered with the map: "id@version" -> map model name.
     const loadedRef = useRef(new Map());
     const inflightRef = useRef(new Set());
+    // Presigned R2 links per model id, refreshed with every scene read; and
+    // whether R2 answers this browser at all (no CORS rule on the bucket ->
+    // it is dropped for the session and the tunnel serves the rest).
+    const urlsRef = useRef({});
+    const r2okRef = useRef(true);
     const aliveRef = useRef(true);
     const blobsRef = useRef([]);
     const [loadedN, setLoadedN] = useState(0);
@@ -121,8 +128,12 @@ export default function Scene3DLayer({ map, jobId, status }) {
                 const r = await gpuOnlyFetch(`/area/${jobId}/scene3d`);
                 if (r.ok && !gone) {
                     const d = await r.json();
+                    urlsRef.current = d.model_urls || {};
                     setScene(d);
-                    if (["done", "failed", "cancelled"].includes(d.status)) doneRef.current = true;
+                    // Finished, unless its models are still being copied to
+                    // the bucket - then keep reading until the links arrive.
+                    if (["done", "failed", "cancelled"].includes(d.status) && d.model_store !== "uploading")
+                        doneRef.current = true;
                 }
             } catch { /* the next tick tries again */ }
         };
@@ -137,7 +148,11 @@ export default function Scene3DLayer({ map, jobId, status }) {
         const t = setTimeout(async () => {
             try {
                 const r = await gpuOnlyFetch(`/area/${jobId}/scene3d`);
-                if (r.ok) setScene(await r.json());
+                if (r.ok) {
+                    const d = await r.json();
+                    urlsRef.current = d.model_urls || {};
+                    setScene(d);
+                }
             } catch { /* keep what is drawn */ }
         }, 1500);
         return () => clearTimeout(t);
@@ -162,10 +177,20 @@ export default function Scene3DLayer({ map, jobId, status }) {
             bump = setTimeout(() => { bump = null; if (aliveRef.current) setLoadedN(loadedRef.current.size); }, 500);
         };
         const one = async (m) => {
-            const url = `${base}/area/${jobId}/model/${String(m.id).padStart(5, "0")}.glb?v=${v}`;
+            const tunnel = `${base}/area/${jobId}/model/${String(m.id).padStart(5, "0")}.glb?v=${v}`;
             for (let a = 0; a < MODEL_RETRIES && aliveRef.current; a++) {
+                const fromR2 = r2okRef.current && urlsRef.current[m.id];
+                const url = fromR2 || tunnel;
                 try {
-                    const r = await fetch(url);
+                    let r;
+                    try {
+                        r = await fetch(url);
+                    } catch (e) {
+                        // A refused cross-site read throws here: R2 has no
+                        // CORS rule for this site. Use the tunnel from now on.
+                        if (fromR2) { r2okRef.current = false; a -= 1; continue; }
+                        throw e;
+                    }
                     if (!r.ok) throw new Error(`HTTP ${r.status}`);
                     const blob = await r.blob();
                     if (!aliveRef.current) return;
@@ -186,7 +211,9 @@ export default function Scene3DLayer({ map, jobId, status }) {
         (async () => {
             const queue = [...todo];
             const worker = async () => { while (aliveRef.current && queue.length) await one(queue.shift()); };
-            await Promise.all(Array.from({ length: MODEL_CONCURRENCY }, worker));
+            const n = Object.keys(urlsRef.current).length && r2okRef.current
+                ? MODEL_CONCURRENCY_R2 : MODEL_CONCURRENCY;
+            await Promise.all(Array.from({ length: n }, worker));
         })();
         return undefined;
     }, [map, scene, jobId]);
