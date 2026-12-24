@@ -91,7 +91,8 @@ export default function Scene3DLayer({ map, jobId, status }) {
             let r = await gpuOnlyFetch(`/area/${jobId}/export3d`, { method: "POST" });
             let d = await r.json();
             if (!r.ok) { setExp({ state: "failed", why: d?.detail || `HTTP ${r.status}` }); return; }
-            for (let i = 0; i < 400 && d.state === "building"; i++) {
+            for (let i = 0; i < 1200 && (d.state === "building" || d.state === "uploading"); i++) {
+                setExp(d);
                 await new Promise((res) => setTimeout(res, 3000));
                 r = await gpuOnlyFetch(`/area/${jobId}/export3d`);
                 d = await r.json();
@@ -99,7 +100,9 @@ export default function Scene3DLayer({ map, jobId, status }) {
             setExp(d);
             if (d.state === "ready") {
                 const a = document.createElement("a");
-                a.href = `${gpuBase()}/area/${jobId}/export3d?download=1`;
+                // From the R2 bucket when the server put it there - straight
+                // from Cloudflare, not through the server's tunnel.
+                a.href = d.url || `${gpuBase()}/area/${jobId}/export3d?download=1`;
                 a.download = `city3d_${jobId}.zip`;
                 document.body.appendChild(a); a.click(); a.remove();
             }
@@ -439,12 +442,14 @@ export default function Scene3DLayer({ map, jobId, status }) {
             </div>
             {scene.status === "done" && made > 0 && (
                 <div className="space-y-1">
-                    <button type="button" onClick={exportRun} disabled={exp?.state === "building"}
+                    <button type="button" onClick={exportRun} disabled={exp?.state === "building" || exp?.state === "uploading"}
                             className="w-full rounded-md border px-2 py-1 text-[10px]"
                             style={{ borderColor: "var(--line)", color: "var(--text-primary)" }}
                             title="A zip to share: open city3d.qgz in QGIS 3.34 or newer, then View > 3D Map Views > New 3D Map View. Also holds the GeoPackage, the imagery and one scene.glb for 3D Viewer or PowerPoint.">
                         <Download size={10} className="mr-1 inline" />
-                        {exp?.state === "building" ? "Packing for QGIS… (a minute or two)" : "Export for QGIS (3D package)"}
+                        {exp?.state === "building" ? "Packing for QGIS… (a few minutes for a big run)"
+                            : exp?.state === "uploading" ? "Uploading to cloud storage…"
+                                : "Export for QGIS (3D package)"}
                     </button>
                     {exp?.state === "ready" && (
                         <p className="text-[10px]" style={{ color: "var(--text-dim)" }}>

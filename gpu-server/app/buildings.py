@@ -1747,6 +1747,56 @@ def _export_path(jid):
     return os.path.join(str(RESULTS), jid, "city3d_%s.zip" % jid)
 
 
+EXPORT_KEEP_DAYS = 7     # packages in the bucket are deleted after this
+
+
+def _export_to_r2(jid, path):
+    """Put the package in the R2 bucket, so the browser downloads it from
+    Cloudflare directly - a 1.3 GB zip through the quick tunnel is slow and
+    breaks. Returns the object key, or None when R2 is not set up here."""
+    try:
+        from main import r2, R2_BUCKET
+        c = r2()
+    except Exception as e:                                           # noqa: BLE001
+        print("[export3d] no R2 here, the zip is served through the tunnel: %s" % e, flush=True)
+        return None
+    key = "exports/city3d_%s.zip" % jid
+    c.upload_file(path, R2_BUCKET, key, ExtraArgs={
+        "ContentType": "application/zip",
+        "ContentDisposition": 'attachment; filename="city3d_%s.zip"' % jid})
+    with open(path + ".r2.json", "w") as fh:
+        json.dump({"key": key, "at": time.time()}, fh)
+    try:                                   # keep the bucket small: old packages go
+        cutoff = time.time() - EXPORT_KEEP_DAYS * 86400
+        for o in c.list_objects_v2(Bucket=R2_BUCKET, Prefix="exports/").get("Contents", []):
+            if o["Key"] != key and o["LastModified"].timestamp() < cutoff:
+                c.delete_object(Bucket=R2_BUCKET, Key=o["Key"])
+    except Exception:                                                # noqa: BLE001
+        pass
+    return key
+
+
+def _export_state(jid):
+    """ready (+ a download link from R2 when it is there) / building / failed / none."""
+    p = _export_path(jid)
+    if os.path.exists(p):
+        out = {"state": "ready", "bytes": os.path.getsize(p)}
+        meta = p + ".r2.json"
+        if os.path.exists(meta):
+            try:
+                from main import r2, R2_BUCKET
+                key = json.load(open(meta))["key"]
+                out["url"] = r2().generate_presigned_url(
+                    "get_object", Params={"Bucket": R2_BUCKET, "Key": key}, ExpiresIn=6 * 3600)
+            except Exception:                                        # noqa: BLE001
+                pass
+        st = _EXPORTS.get(jid) or {}
+        if st.get("state") == "uploading":
+            return st
+        return out
+    return _EXPORTS.get(jid) or {"state": "none"}
+
+
 @area_router.post("/{jid}/export3d")
 @router.post("/area/{jid}/export3d")
 def area_export3d_start(jid: str):
@@ -1765,11 +1815,22 @@ def area_export3d_start(jid: str):
     j = dict(row)
     if j.get("status") != "done":
         raise HTTPException(409, "the run has not finished yet - export it when it is done")
-    if os.path.exists(_export_path(jid)):
-        return {"state": "ready", "bytes": os.path.getsize(_export_path(jid))}
     st = _EXPORTS.get(jid)
-    if st and st.get("state") == "building":
+    if st and st.get("state") in ("building", "uploading"):
         return st
+    if os.path.exists(_export_path(jid)):
+        if not os.path.exists(_export_path(jid) + ".r2.json"):
+            # Built before R2 was set up (or the upload failed): upload now.
+            _EXPORTS[jid] = {"state": "uploading"}
+
+            def up():
+                try:
+                    _export_to_r2(jid, _export_path(jid))
+                finally:
+                    _EXPORTS.pop(jid, None)
+            threading.Thread(target=up, name="export3d-up-" + jid, daemon=True).start()
+            return _EXPORTS.get(jid) or _export_state(jid)
+        return _export_state(jid)
     _EXPORTS[jid] = {"state": "building"}
 
     def run():
@@ -1781,7 +1842,12 @@ def area_export3d_start(jid: str):
                           img.get("name") or "3D city model",
                           results_gpkg=os.path.join(str(RESULTS), jid, "results.gpkg"),
                           image_path=img.get("cog_path"))
-            _EXPORTS[jid] = {"state": "ready", "bytes": res["bytes"]}
+            _EXPORTS[jid] = {"state": "uploading", "bytes": res["bytes"]}
+            try:
+                _export_to_r2(jid, _export_path(jid))
+            except Exception as e:                                   # noqa: BLE001
+                print("[export3d] R2 upload failed, serving through the tunnel: %s" % e, flush=True)
+            _EXPORTS.pop(jid, None)
         except Exception as e:                                       # noqa: BLE001
             _EXPORTS[jid] = {"state": "failed", "why": str(e)[:300]}
     threading.Thread(target=run, name="export3d-" + jid, daemon=True).start()
@@ -1797,11 +1863,9 @@ def area_export3d_get(jid: str, download: int = 0):
     if not _re.fullmatch(r"[A-Za-z0-9_]{1,40}", jid):
         raise HTTPException(400, "bad job id")
     p = _export_path(jid)
-    if os.path.exists(p):
-        if download:
-            return FileResponse(p, media_type="application/zip", filename="city3d_%s.zip" % jid)
-        return {"state": "ready", "bytes": os.path.getsize(p)}
-    return _EXPORTS.get(jid) or {"state": "none"}
+    if download and os.path.exists(p):
+        return FileResponse(p, media_type="application/zip", filename="city3d_%s.zip" % jid)
+    return _export_state(jid)
 
 
 @area_router.get("/{jid}/result.geojson")
