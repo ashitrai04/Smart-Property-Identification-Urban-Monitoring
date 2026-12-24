@@ -1747,7 +1747,9 @@ def _export_path(jid):
     return os.path.join(str(RESULTS), jid, "city3d_%s.zip" % jid)
 
 
-EXPORT_KEEP_DAYS = 7     # packages in the bucket are deleted after this
+# At most this many 3D packages stay in the R2 bucket; each upload deletes the
+# oldest beyond it. A full run packs to ~1.3 GB and the free tier is 10 GB.
+EXPORT_KEEP = 2
 
 
 def _export_to_r2(jid, path):
@@ -1766,13 +1768,15 @@ def _export_to_r2(jid, path):
         "ContentDisposition": 'attachment; filename="city3d_%s.zip"' % jid})
     with open(path + ".r2.json", "w") as fh:
         json.dump({"key": key, "at": time.time()}, fh)
-    try:                                   # keep the bucket small: old packages go
-        cutoff = time.time() - EXPORT_KEEP_DAYS * 86400
-        for o in c.list_objects_v2(Bucket=R2_BUCKET, Prefix="exports/").get("Contents", []):
-            if o["Key"] != key and o["LastModified"].timestamp() < cutoff:
-                c.delete_object(Bucket=R2_BUCKET, Key=o["Key"])
-    except Exception:                                                # noqa: BLE001
-        pass
+    try:                                   # keep only the newest EXPORT_KEEP packages
+        objs = c.list_objects_v2(Bucket=R2_BUCKET, Prefix="exports/").get("Contents", [])
+        others = [o["Key"] for o in sorted(objs, key=lambda o: o["LastModified"], reverse=True)
+                  if o["Key"] != key]
+        for old in others[max(EXPORT_KEEP - 1, 0):]:     # the new one + the newest others
+            c.delete_object(Bucket=R2_BUCKET, Key=old)
+            print("[export3d] removed old package from the bucket: %s" % old, flush=True)
+    except Exception as e:                                           # noqa: BLE001
+        print("[export3d] could not tidy the bucket: %s" % e, flush=True)
     return key
 
 
@@ -1786,8 +1790,16 @@ def _export_state(jid):
             try:
                 from main import r2, R2_BUCKET
                 key = json.load(open(meta))["key"]
-                out["url"] = r2().generate_presigned_url(
-                    "get_object", Params={"Bucket": R2_BUCKET, "Key": key}, ExpiresIn=6 * 3600)
+                try:
+                    r2().head_object(Bucket=R2_BUCKET, Key=key)
+                except Exception:                                    # noqa: BLE001
+                    # Removed from the bucket to make room: forget it, so the
+                    # next click uploads it again rather than giving a dead link.
+                    os.remove(meta)
+                    key = None
+                if key:
+                    out["url"] = r2().generate_presigned_url(
+                        "get_object", Params={"Bucket": R2_BUCKET, "Key": key}, ExpiresIn=6 * 3600)
             except Exception:                                        # noqa: BLE001
                 pass
         st = _EXPORTS.get(jid) or {}
