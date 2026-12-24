@@ -84,6 +84,58 @@ def frame_2d(prj=None, iface=None):
         iface.mapCanvas().refresh()
 
 
+def look_like_the_webapp(canvas, prj):
+    """Set the 3D view up the way the webapp shows the city: the models on the
+    full-detail image only (no outline fills draped on the ground), a sun with
+    shadows and a soft fill light so no side goes black, a sky background."""
+    from qgis.core import QgsReadWriteContext
+    from qgis.PyQt.QtGui import QColor
+    from qgis.PyQt.QtXml import QDomDocument
+    s = canvas.mapSettings()
+    keep = [l for l in s.layers() if l.name() in ("3D models", "Imagery")]
+    if keep:
+        s.setLayers(keep)
+    try:
+        from qgis._3d import QgsDirectionalLightSettings
+        from qgis.core import QgsVector3D
+        sun = QgsDirectionalLightSettings()
+        # QGIS 3.44's 3D world is z-up: a light shines down when z < 0.
+        sun.setDirection(QgsVector3D(-0.32, 0.27, -0.91))    # QGIS's own default sun
+        sun.setIntensity(1.1)
+        fill = QgsDirectionalLightSettings()
+        fill.setDirection(QgsVector3D(0.45, -0.4, -0.55))     # soft light on the shaded sides
+        fill.setIntensity(0.45)
+        s.setLightSources([sun, fill])
+    except Exception:                                                # noqa: BLE001
+        pass
+    try:                                                     # a sharper image on the ground
+        ts = s.terrainSettings().clone()
+        ts.setMapTileResolution(1024)
+        ts.setMaximumScreenError(1.0)
+        s.setTerrainSettings(ts)
+    except Exception:                                                # noqa: BLE001
+        pass
+    s.setBackgroundColor(QColor(201, 220, 238))
+    # Shadows have no Python setter in QGIS 3.44 (setShadowSettings is not
+    # exposed), but the settings read them back from their own XML.
+    try:
+        ctx = QgsReadWriteContext()
+        ctx.setPathResolver(prj.pathResolver())
+        doc = QDomDocument()
+        el = s.writeXml(doc, ctx)
+        sh = el.firstChildElement("shadow-rendering")
+        if not sh.isNull():
+            sh.setAttribute("shadow-rendering-enabled", "1")
+            sh.setAttribute("selected-directional-light", "0")
+            sh.setAttribute("max-shadow-rendering-distance", "1500")
+            sh.setAttribute("shadow-map-resolution", "4096")
+            s.readXml(el, ctx)
+            s.resolveReferences(prj)
+            s.shadowSettingsChanged.emit()
+    except Exception:                                                # noqa: BLE001
+        pass
+
+
 def open_3d(prj=None, iface=None):
     """A 3D map view of the models, at an angle. None if one is open already."""
     from qgis.core import QgsProject, QgsVector3D
@@ -99,6 +151,10 @@ def open_3d(prj=None, iface=None):
     canvas = iface.createNewMapCanvas3D(URBANLY_3D_VIEW)
     if canvas is None:
         return None
+    try:
+        look_like_the_webapp(canvas, prj)
+    except Exception:                                                # noqa: BLE001
+        pass
 
     def aim():
         try:

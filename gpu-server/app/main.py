@@ -161,6 +161,33 @@ def _gpu_call(fn, *a, **k):
 
 
 # ── R2 (same bucket and key scheme as the HF Space, so either backend can read an upload) ──
+def _load_r2_file():
+    """Fill in missing R2_* settings from a private keys file, so a server has
+    them however it was started. On a shared machine the servers are restarted
+    by more than one launcher (a notebook supervisor, the per-card fan-out that
+    copies a running server's environment), and one started without the keys
+    passed every later one the same gap: exports silently stayed off R2.
+    Looked for at $R2_ENV_FILE, then r2.env beside the repo, then in gpu-server/.
+    Never part of the repo."""
+    from pathlib import Path
+    here = Path(__file__).resolve()
+    for f in (os.environ.get("R2_ENV_FILE"), here.parents[3] / "r2.env", here.parents[1] / "r2.env"):
+        try:
+            if not f or not Path(f).is_file():
+                continue
+            for line in Path(f).read_text().splitlines():
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    k = k.replace("export ", "").strip()
+                    if k.startswith("R2_") and not os.environ.get(k):
+                        os.environ[k] = v.strip().strip('"').strip("'")
+            return
+        except (OSError, IndexError):
+            continue
+
+
+_load_r2_file()
 R2_ACCOUNT = os.environ.get("R2_ACCOUNT_ID", "").replace("https://", "").replace(".r2.cloudflarestorage.com", "").replace("/", "").strip()
 R2_KEY = os.environ.get("R2_ACCESS_KEY_ID")
 R2_SECRET = os.environ.get("R2_SECRET_ACCESS_KEY")

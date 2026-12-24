@@ -295,8 +295,9 @@ def write_gpkg(objs, models, results_gpkg, out_path):
     return counts
 
 
-def write_imagery(image_path, bounds, out_path, max_res=0.10):
-    """The image under the area, at no finer than `max_res` m (JPEG GeoTIFF)."""
+def write_imagery(image_path, bounds, out_path, max_res=0.03):
+    """The image under the area, at no finer than `max_res` m (JPEG GeoTIFF).
+    3 cm keeps a drone image at full detail, as the webapp shows it."""
     import rasterio
     from rasterio.warp import transform_bounds
     from rasterio.windows import from_bounds
