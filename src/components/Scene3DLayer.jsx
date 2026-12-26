@@ -366,8 +366,15 @@ export default function Scene3DLayer({ map, jobId, status, aoi }) {
         if (!map) return;
         let cancelled = false;
 
+        // The AOI arrives as the panel's own state - an ARRAY of features -
+        // not a FeatureCollection. It was first wired to a ref read during
+        // render, and a ref assigned inside an effect never re-renders the
+        // child, so the prop stayed null and the mask was never added at
+        // all: the toggle was on and nothing dimmed. Both shapes are
+        // accepted now so neither spelling can break it again.
+        const feats = Array.isArray(aoi) ? aoi : (aoi?.features || []);
         const rings = [];
-        for (const f of (aoi?.features || [])) {
+        for (const f of feats) {
             const g = f?.geometry;
             if (!g) continue;
             // A drawn area is a Polygon; an uploaded boundary is often a
