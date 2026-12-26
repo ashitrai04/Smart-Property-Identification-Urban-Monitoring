@@ -18,6 +18,20 @@ import { getSourceSafe, hasLayer, hasSource } from "../lib/mapSafe";
  * produced it.
  */
 
+// The spotlight: everything OUTSIDE the drawn area, dimmed.
+//
+// One polygon whose outer ring is the whole world and whose holes are the
+// AOI rings - so the fill covers the map everywhere except the area of
+// interest. A mask drawn the other way round (fill the AOI, hope the rest
+// shows through) cannot work: a fill paints where its geometry is, and
+// "not here" is not a geometry Mapbox has.
+const SRC_DIM = "s3d-dim";
+const L_DIM = "s3d-dim-fill";
+// Just inside the antimeridian and the poles. Exactly +-180/+-90 makes a
+// ring that some projections fold onto itself, which renders as nothing at
+// all - a mask that silently does not appear.
+const WORLD = [[-179.9, -89.9], [179.9, -89.9], [179.9, 89.9], [-179.9, 89.9], [-179.9, -89.9]];
+
 const SRC_OBJ = "s3d-objects";
 const SRC_MOD = "s3d-models";
 const L_OBJ = "s3d-objects-extrude";
@@ -71,11 +85,15 @@ function guessHeight(o) {
     return Math.min(12, 3.2 * (1 + Math.floor(Math.sqrt(o.area_m2 || 30) / 9)));
 }
 
-export default function Scene3DLayer({ map, jobId, status }) {
+export default function Scene3DLayer({ map, jobId, status, aoi }) {
     const [scene, setScene] = useState(null);
     const [tilted, setTilted] = useState(false);
     const [spinning, setSpinning] = useState(false);
-    const [show, setShow] = useState({ footprints: true, models: true, outlines: true });
+    const [show, setShow] = useState({ footprints: true, models: true, outlines: true,
+                                       // On by default for a 3D run: the point of
+                                       // generating a model of one block is to look
+                                       // at that block.
+                                       spotlight: true });
     const spinRef = useRef(0);
     const doneRef = useRef(false);
     // Models fetched and registered with the map: "id@version" -> map model name.
@@ -338,6 +356,70 @@ export default function Scene3DLayer({ map, jobId, status }) {
         return () => map.off("click", onClick);
     }, [map, scene, show.footprints, show.outlines]);
 
+    // ---- spotlight: dim the map outside the drawn area --------------------------------
+    //
+    // Added UNDER the scene's own layers, not over them: a dim drawn on top
+    // would grey the buildings it is meant to show off. `beforeId` puts it
+    // below the first 3D layer that exists, and below nothing when neither
+    // is up yet, which is the state during the first seconds of a run.
+    useEffect(() => {
+        if (!map) return;
+        let cancelled = false;
+
+        const rings = [];
+        for (const f of (aoi?.features || [])) {
+            const g = f?.geometry;
+            if (!g) continue;
+            // A drawn area is a Polygon; an uploaded boundary is often a
+            // MultiPolygon. Every ring of either becomes a hole.
+            if (g.type === "Polygon") rings.push(...(g.coordinates || []));
+            else if (g.type === "MultiPolygon") {
+                for (const poly of (g.coordinates || [])) rings.push(...poly);
+            }
+        }
+
+        const draw = () => {
+            if (cancelled || !map.isStyleLoaded?.()) return;
+            const wanted = show.spotlight && rings.length > 0;
+            if (!wanted) {
+                if (hasLayer(map, L_DIM)) map.removeLayer(L_DIM);
+                if (hasSource(map, SRC_DIM)) map.removeSource(SRC_DIM);
+                return;
+            }
+            const data = {
+                type: "Feature", properties: {},
+                geometry: { type: "Polygon", coordinates: [WORLD, ...rings] },
+            };
+            const src = getSourceSafe(map, SRC_DIM);
+            if (src) { src.setData(data); return; }
+            map.addSource(SRC_DIM, { type: "geojson", data });
+            const under = hasLayer(map, L_OBJ) ? L_OBJ
+                : hasLayer(map, L_MOD) ? L_MOD : undefined;
+            map.addLayer({
+                id: L_DIM, type: "fill", source: SRC_DIM,
+                paint: {
+                    "fill-color": "#05070a",
+                    // Dark enough that the eye goes straight to the area,
+                    // light enough that the surrounding streets still read -
+                    // an operator checking a boundary needs to see what is
+                    // just outside it.
+                    "fill-opacity": 0.72,
+                },
+            }, under);
+        };
+
+        draw();
+        // The panel and the scene both rebuild layers as a run streams in,
+        // and a style reload drops anything added by hand.
+        map.on("styledata", draw);
+        return () => {
+            cancelled = true;
+            map.off("styledata", draw);
+            if (hasLayer(map, L_DIM)) map.removeLayer(L_DIM);
+            if (hasSource(map, SRC_DIM)) map.removeSource(SRC_DIM);
+        };
+    }, [map, aoi, show.spotlight, scene]);
+
     // ---- what is shown: footprints, 3D models, raised outlines ------------------------
     useEffect(() => {
         if (!map) return;
@@ -457,7 +539,8 @@ export default function Scene3DLayer({ map, jobId, status }) {
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px]"
                  style={{ color: "var(--text-dim)" }}>
                 <span>Show:</span>
-                {[["footprints", "Footprints"], ["models", "3D models"], ["outlines", "Raised outlines"]]
+                {[["footprints", "Footprints"], ["models", "3D models"], ["outlines", "Raised outlines"],
+                  ["spotlight", "Dim outside area"]]
                     .map(([k, label]) => (
                         <label key={k} className="flex cursor-pointer items-center gap-1">
                             <input type="checkbox" checked={show[k]}

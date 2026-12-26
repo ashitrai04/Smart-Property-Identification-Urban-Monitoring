@@ -3196,7 +3196,8 @@ export default function AreaModelPanel({ map, aoiFeatures }) {
                  first object found to the last model made, and after. ── */}
             {job?.id && (job.task === "scene3d" || shownTask === "scene3d"
                          || (task === "scene3d" && !job.task)) && (
-                <Scene3DLayer key={job.id} map={map} jobId={job.id} status={job.status} />
+                <Scene3DLayer key={job.id} map={map} jobId={job.id} status={job.status}
+                              aoi={aoiRef.current} />
             )}
 
             {err && (
