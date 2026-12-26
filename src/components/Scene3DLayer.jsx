@@ -385,6 +385,35 @@ export default function Scene3DLayer({ map, jobId, status, aoi }) {
             }
         }
 
+        // No AOI? Use what the scene itself covers.
+        //
+        // A run REPLAYED from Recent runs draws its objects but does not put
+        // the boundary back in the panel - the panel says "draw an area
+        // first" while 2,724 objects sit on the map. The mask then had
+        // nothing to cut a hole in and drew nothing, which looked exactly
+        // like the feature being broken. The objects' own extent is the
+        // honest answer to "what is this run about", and for a fresh run the
+        // AOI above is used instead because it is the thing actually drawn.
+        if (!rings.length && (scene?.objects || []).length) {
+            let w = 180, s_ = 90, e = -180, n = -90;
+            for (const o of scene.objects) {
+                for (const c of (o.ring || [])) {
+                    if (!Array.isArray(c) || c.length < 2) continue;
+                    if (c[0] < w) w = c[0];
+                    if (c[0] > e) e = c[0];
+                    if (c[1] < s_) s_ = c[1];
+                    if (c[1] > n) n = c[1];
+                }
+            }
+            if (e > w && n > s_) {
+                // A little air, so a building on the edge is not clipped by
+                // the very mask meant to show it off. ~40 m.
+                const pad = 0.0004;
+                rings.push([[w - pad, s_ - pad], [e + pad, s_ - pad],
+                            [e + pad, n + pad], [w - pad, n + pad], [w - pad, s_ - pad]]);
+            }
+        }
+
         const draw = () => {
             if (cancelled || !map.isStyleLoaded?.()) return;
             const wanted = show.spotlight && rings.length > 0;
