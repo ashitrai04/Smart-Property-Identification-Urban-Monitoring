@@ -1,7 +1,7 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { Play, Pause, ChevronRight, Compass, MapPin, Upload as UploadIcon, BarChart2, Layers, Database, Waves, Droplets } from "lucide-react";
+import { Play, Pause, ChevronRight, Compass, Fish, MapPin, Upload as UploadIcon, BarChart2, Layers, Database, Waves, Droplets } from "lucide-react";
 import { callTour, fetchFile, sleep, waitForEl } from "../tour/tourBus";
 import { ROADS_STEPS, RoadsHero } from "../tour/roadsTour";
 import { WATER_STEPS, WaterHero } from "../tour/waterTour";
@@ -10,6 +10,7 @@ import { WATER_STEPS, WaterHero } from "../tour/waterTour";
 import { available as waterAvailable, sections as waterSections } from "../tour/waterStory";
 import { DRAINS_STEPS, DrainsHero } from "../tour/drainsTour";
 import { PLATFORM_STEPS, loadBaked, loadLegends } from "../tour/platformSteps";
+import { INLAND_STEPS, InlandWaterHero } from "../tour/inlandWaterTour";
 import "./PlatformTour.css";
 
 // Set a React-controlled <select>/<input> the way a real user would —
@@ -59,9 +60,17 @@ async function waitUntil(fn, timeout = 30000, interval = 400) {
 // `drains` still points at the old one until /tour/water is baked - the
 // published UF-04 link uses that name, and a tour whose data is missing is
 // worse than an outdated one. Flip it to WATER_STEPS with the bake.
+/*
+ * `inland` is the Inland Water walkthrough. Unlike the others it bakes
+ * nothing: every step drives the live page against live Sentinel-2 data, so
+ * there is no /tour directory to publish and no way for its narration to go
+ * stale against the data it describes.
+ */
 const TOURS = { platform: PLATFORM_STEPS, roads: ROADS_STEPS,
-                water: WATER_STEPS, drains: DRAINS_STEPS };
-const HEROES = { roads: RoadsHero, water: WaterHero, drains: DrainsHero };
+                water: WATER_STEPS, drains: DRAINS_STEPS,
+                inland: INLAND_STEPS };
+const HEROES = { roads: RoadsHero, water: WaterHero, drains: DrainsHero,
+                 inland: InlandWaterHero };
 
 /** The hero card set belonging to this tour. */
 function HeroFor({ tour, kind }) {
@@ -89,6 +98,25 @@ function TourWelcome({ onStart, onDismiss, tour, onSwitch, waterReady, waterHas 
                     <div className="tour-welcome-feature"><Droplets size={13} /> Depth and storage</div>
                     <div className="tour-welcome-feature"><Layers size={13} /> Encroachment, measured</div>
                     <div className="tour-welcome-feature"><Compass size={13} /> 2017 → 2026 change</div>
+                </div>
+                <div className="tour-welcome-actions">
+                    <button className="tour-btn-dismiss" onClick={() => onSwitch("platform")}>Platform tour instead</button>
+                    <button className="tour-btn-start" onClick={onStart}><Play size={15} /> Start the walkthrough</button>
+                </div>
+            </div>
+        </div>
+    );
+    if (tour === "inland") return (
+        <div className="tour-welcome">
+            <div className="tour-welcome-card">
+                <div className="tour-welcome-icon"><Fish size={26} /></div>
+                <div className="tour-welcome-title">Inland Water — Productivity &amp; Quality</div>
+                <div className="tour-welcome-subtitle">A guided tour of the Inland Water section over <strong>Ahmedabad district</strong>, where <strong>1,678 standing water bodies</strong> are mapped. It explains what every colour, panel and number on that screen represents — then measures <strong>Kankaria Lake</strong> live from Sentinel-2, shows why <strong>Pariag Reservoir</strong> at 12% of its mapped area is the argument for measuring repeatedly, and ends with a stocking shortlist. Every figure is live data, not a recording. About 5 minutes.</div>
+                <div className="tour-welcome-features">
+                    <div className="tour-welcome-feature"><Droplets size={13} /> What each colour means</div>
+                    <div className="tour-welcome-feature"><Layers size={13} /> One lake, end to end</div>
+                    <div className="tour-welcome-feature"><Fish size={13} /> Two routes to fish yield</div>
+                    <div className="tour-welcome-feature"><BarChart2 size={13} /> Siting shortlist</div>
                 </div>
                 <div className="tour-welcome-actions">
                     <button className="tour-btn-dismiss" onClick={() => onSwitch("platform")}>Platform tour instead</button>
@@ -128,17 +156,18 @@ function TourWelcome({ onStart, onDismiss, tour, onSwitch, waterReady, waterHas 
                     <button className="tour-btn-dismiss" onClick={onDismiss}>Explore on my own</button>
                     <button className="tour-btn-dismiss" onClick={() => onSwitch("roads")}>AI for Roads</button>
                     {/*
-                      * Only offered once its data is actually published. The
-                      * site is a single-page app, so an unbaked /tour/water
-                      * answers 200 with index.html, the first step's JSON
-                      * parse throws, and the walkthrough stops dead with
-                      * nothing on screen to say why. Probing the bake is both
-                      * the fix and self-healing: the button returns the
-                      * moment the files are there, with no code change.
+                      * Inland Water replaces the old "AI for Water Bodies"
+                      * entry here.
+                      *
+                      * That one depended on a bake under /tour/water, so it
+                      * was offered only when those files happened to be
+                      * published and vanished from the menu when they were
+                      * not. This walkthrough bakes nothing — it drives the
+                      * live page against live Sentinel-2 data — so it is
+                      * always available and can never go stale against the
+                      * data it describes.
                       */}
-                    {waterReady && (
-                        <button className="tour-btn-dismiss" onClick={() => onSwitch("water")}>AI for Water Bodies</button>
-                    )}
+                    <button className="tour-btn-dismiss" onClick={() => onSwitch("inland")}>Inland Water</button>
                     <button className="tour-btn-start" onClick={onStart}><Play size={15} /> Start the Tour</button>
                 </div>
             </div>
@@ -274,11 +303,28 @@ export default function PlatformTour() {
      * switches nobody is reading during a result - rather than the first that
      * happens to fit.
      */
-    const posTT = useCallback((rect, keepClear) => {
+    const posTT = useCallback((rect, keepClear, dock) => {
         const el = ttRef.current;
         const tw = el?.offsetWidth || 410;
         const th = el?.offsetHeight || 250;
         const m = 14, vw = window.innerWidth, vh = window.innerHeight;
+
+        /*
+         * An explicit berth, for pages where scoring cannot win.
+         *
+         * The scorer picks the least-bad spot among positions relative to
+         * the target. On a workspace with a rail on the left and a panel on
+         * the right, every such spot lands in the middle — which on a map
+         * page is precisely the thing the viewer is supposed to be looking
+         * at. A step that knows where its page keeps its furniture can say
+         * so, and nothing that omits `dock` changes behaviour.
+         */
+        if (dock) {
+            const y = dock.startsWith("bottom") ? Math.max(76, vh - th - m) : 76;
+            const x = dock.endsWith("right") ? Math.max(m, vw - tw - m) : m;
+            setTp({ x, y });
+            return;
+        }
         const fit = (c) => ({
             x: Math.min(Math.max(c.x, m), Math.max(m, vw - tw - m)),
             y: Math.min(Math.max(c.y, m), Math.max(m, vh - th - m)),
@@ -329,10 +375,10 @@ export default function PlatformTour() {
     }, []);
 
     // Spotlight an element + glide the cursor to it. Returns its rect.
-    const focus = useCallback(async (sel, { moveCursor = true, pad = 8, keepClear = null } = {}) => {
+    const focus = useCallback(async (sel, { moveCursor = true, pad = 8, keepClear = null, dock = null } = {}) => {
         const clear = keepClearRect(keepClear);
         const el = await waitForEl(sel, 4000);
-        if (!el) { setSr(null); posTT(null, clear); return null; }
+        if (!el) { setSr(null); posTT(null, clear, dock); return null; }
         const r0 = el.getBoundingClientRect();
         if (r0.top < 60 || r0.bottom > window.innerHeight - 20) {
             el.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -340,7 +386,7 @@ export default function PlatformTour() {
         }
         const r = el.getBoundingClientRect();
         const s = { top: r.top - pad, left: r.left - pad, width: r.width + pad * 2, height: r.height + pad * 2 };
-        setSr(s); posTT(s, clear);
+        setSr(s); posTT(s, clear, dock);
         if (moveCursor) { setCur({ x: r.left + r.width / 2, y: r.top + r.height / 2 }); await sleep(480); } // glide time
         return r;
     }, [posTT, keepClearRect]);
@@ -382,8 +428,8 @@ export default function PlatformTour() {
             if (s.route) await goRoute(s.route);
             if (cancelled) return;
             setXr(null);
-            if (s.target) await focus(s.target, { keepClear: s.keepClear });
-            else { setSr(null); posTT(null, keepClearRect(s.keepClear)); }
+            if (s.target) await focus(s.target, { keepClear: s.keepClear, dock: s.dock });
+            else { setSr(null); posTT(null, keepClearRect(s.keepClear), s.dock); }
             setTtVis(true);
             await sleep(1100);                        // brief pause before acting
             if (cancelled) return;
@@ -395,7 +441,7 @@ export default function PlatformTour() {
                 // Without it, glancing at a control inside the Area of
                 // Interest panel re-placed the card "to the left of that
                 // panel" - which is the middle of the map, over the result.
-                if (item.sel) r = await focus(item.sel, { pad: 6, keepClear: s.keepClear });
+                if (item.sel) r = await focus(item.sel, { pad: 6, keepClear: s.keepClear, dock: s.dock });
                 if (cancelled) return;
                 if (!item.silent && (item.click || item.select !== undefined || item.input !== undefined || item.run)) await press(r);
                 const el = item.sel ? document.querySelector(item.sel) : null;
@@ -421,7 +467,7 @@ export default function PlatformTour() {
             // Re-anchor on the outcome: by now the result is drawn, so the
             // card is placed against what is actually on screen rather than
             // against the empty map it started from.
-            if (s.postTarget || s.target) await focus(s.postTarget || s.target, { keepClear: s.keepClear });
+            if (s.postTarget || s.target) await focus(s.postTarget || s.target, { keepClear: s.keepClear, dock: s.dock });
             // The class key lives at the bottom of a scrolling panel and is
             // routinely below the fold, so outlining it where it sits lights
             // a box half off the screen. Bring it into view, then measure.

@@ -12,6 +12,8 @@ the webapp can use this box first and fall back to Hugging Face when it is down:
   GET  /pothole/health · POST /pothole/detect      YOLO road damage      (form: file, mode, conf)
   GET  /landcover/health · /landcover/legend · POST /landcover/predict
                                        DINOv3 + UPerNet, 9-class land cover  (form: file, gsd)
+  GET  /inland-water/reliability · /inland-water/inventory/{district} · POST /inland-water/observe
+                                       inland-water productivity & quality from Sentinel-2 (no GPU)
 
 Server-only (heavy imagery pipeline):
   GET  /imagery                        catalog (drone / satellite COGs)
@@ -118,6 +120,16 @@ try:
 except Exception as _e:                                  # pragma: no cover
     print("[startup] classchange unavailable:", _e, flush=True)
 app.include_router(height.router)
+# Inland-water productivity and water quality. Same guard as classchange: it
+# reaches Overpass and Copernicus and keeps its own SQLite store, none of
+# which should be able to stop the inference endpoints coming up.
+IW_READY = False
+try:
+    import inlandwater
+    app.include_router(inlandwater.router)
+    IW_READY = True
+except Exception as _e:                                  # pragma: no cover
+    print("[startup] inland-water unavailable:", _e, flush=True)
 
 print(f"[startup] device={seg.DEVICE} batch={seg.SEG_BATCH} fp16={seg.SEG_FP16} max_dim={seg.MAX_DIM} "
       f"gpu={gpu.device_info()}", flush=True)
@@ -269,8 +281,9 @@ def health():
         "perf": perf.describe(),
         "classes": seg.CLASS_NAMES, "weights": seg.LOAD_INFO, "r2": bool(R2_ACCOUNT and R2_KEY),
         "max_dim": seg.MAX_DIM,
-        "capabilities": ["predict", "predict-fusion", "change-detection", "pothole",
-                         "hisup", "roadnet", "landcover", "waterchange", "imagery", "jobs"],
+        "capabilities": (["predict", "predict-fusion", "change-detection", "pothole",
+                          "hisup", "roadnet", "landcover", "waterchange", "imagery", "jobs"]
+                         + (["inland-water"] if IW_READY else [])),
         "landcover": {"present": os.path.exists(landcover.WEIGHTS),
                       "weights": os.path.basename(landcover.WEIGHTS),
                       "loaded": landcover.LOAD_INFO.get("loaded", False),

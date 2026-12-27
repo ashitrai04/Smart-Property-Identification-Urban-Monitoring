@@ -3,6 +3,7 @@ import { Routes, Route, useLocation } from "react-router-dom";
 import { AnimatePresence } from "framer-motion";
 import BootOverlay from "./components/BootOverlay";
 import CommandBar from "./components/CommandBar";
+import RouteErrorBoundary from "./components/RouteErrorBoundary";
 
 
 
@@ -22,6 +23,7 @@ const DataLogs = lazy(() => import("./pages/DataLogs"));
 const DSS = lazy(() => import("./pages/DSS"));
 const NSV = lazy(() => import("./pages/NSV"));
 const Twin = lazy(() => import("./pages/Twin"));
+const InlandWater = lazy(() => import("./pages/InlandWater"));
 const Admin = lazy(() => import("./pages/Admin"));
 
 function RouteFallback() {
@@ -41,7 +43,7 @@ function bootSeen() {
 
 function App() {
     const location = useLocation();
-    const isFullWidth = location.pathname.startsWith("/mapping") || location.pathname.startsWith("/dss") || location.pathname.startsWith("/nsv") || location.pathname.startsWith("/twin");
+    const isFullWidth = location.pathname.startsWith("/mapping") || location.pathname.startsWith("/dss") || location.pathname.startsWith("/nsv") || location.pathname.startsWith("/twin") || location.pathname.startsWith("/inland-water");
     const [booted, setBooted] = useState(bootSeen);
     const handleBootComplete = useCallback(() => {
         try { sessionStorage.setItem(BOOT_KEY, "1"); } catch { /* ignore */ }
@@ -60,18 +62,22 @@ function App() {
                 {/* Keyed by route so each workspace eases in on arrival. */}
                 {isFullWidth ? (
                     <main id="main" key={location.pathname} className="app-main-fullscreen anim-fade-up">
+                        <RouteErrorBoundary routeKey={location.pathname}>
                         <Suspense fallback={<RouteFallback />}>
                         <Routes>
                             <Route path="/mapping" element={<Mapping />} />
                             <Route path="/dss" element={<DSS />} />
                             <Route path="/nsv" element={<NSV />} />
                             <Route path="/twin" element={<Twin />} />
+                            <Route path="/inland-water" element={<InlandWater />} />
                         </Routes>
                         </Suspense>
+                        </RouteErrorBoundary>
                     </main>
                 ) : (
                     <main id="main" key={location.pathname} className="app-main-content">
                         <section className="content-container anim-fade-up">
+                            <RouteErrorBoundary routeKey={location.pathname}>
                             <Suspense fallback={<RouteFallback />}>
                             <Routes>
                                 <Route path="/" element={<Home />} />
@@ -80,6 +86,7 @@ function App() {
                                 <Route path="/admin" element={<Admin />} />
                             </Routes>
                             </Suspense>
+                            </RouteErrorBoundary>
                         </section>
                     </main>
                 )}

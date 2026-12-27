@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { motion } from "framer-motion";
-import { BarChart2, Box, Video, ChevronDown, Compass, Database, Globe, Layers, LayoutDashboard, Map as MapIcon, Moon, Mountain, Satellite, Shield, Sun, Upload } from "lucide-react";
+import { BarChart2, Box, Video, ChevronDown, Compass, Database, Fish, Globe, Layers, LayoutDashboard, Map as MapIcon, Moon, Mountain, Satellite, Shield, Sun, Upload } from "lucide-react";
 import { API_BASE } from "../utils/apiBase";
 import { Button, Pill } from "./ui";
 import GpuNodesMenu from "./GpuNodesMenu";
@@ -67,6 +67,9 @@ const NAV_ITEMS = [
     { path: "/datalogs", label: "Data logs", icon: Database },
     { path: "/dss", label: "Reports", icon: BarChart2 },
     { path: "/nsv", label: "Highway NSV", icon: Video },
+    // Its own section rather than a layer in Mapping: the unit of work is a
+    // water body on a date, not an AOI, and the whole feature is one map.
+    { path: "/inland-water", label: "Inland Water", icon: Fish },
     { path: "/twin", label: "3D Twin", icon: Box },
     { path: "/admin", label: "Admin", icon: Shield },
 ];
@@ -174,7 +177,8 @@ export default function CommandBar() {
                 })}
             </nav>
 
-            {location.pathname.startsWith("/mapping") && (
+            {(location.pathname.startsWith("/mapping")
+              || location.pathname.startsWith("/inland-water")) && (
                 <>
                     <div className="mx-1 h-5 w-px shrink-0" style={{ background: "var(--line)" }} />
                     <BaseMapMenu tight={tiny} />
