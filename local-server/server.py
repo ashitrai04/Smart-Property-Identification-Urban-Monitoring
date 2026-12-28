@@ -66,7 +66,7 @@ TWIN_DIR = Path(os.environ.get(
 # here and nowhere else gets a 404, which is exactly what happened to /height.
 GPU_PREFIXES = ("/hisup/", "/roadnet/", "/landcover/", "/waterchange/",
                 "/area", "/pothole/", "/predict", "/change-detection",
-                "/r2/", "/height")
+                "/r2/", "/height", "/inland-water/")
 # A four-resolution pass over a large image is minutes, not seconds.
 GPU_TIMEOUT = float(os.environ.get("GPU_PROXY_TIMEOUT", "900"))
 
@@ -829,6 +829,12 @@ async def _area_routes(request: Request, rest: str = ""):
 # route here the call 404s inside this process and never reaches the model
 # server, which the webapp reads as "the model does not exist".
 @app.api_route("/classchange/{rest:path}", methods=["GET", "POST", "OPTIONS"])
+# Inland water: the whole section - inventory, retrieval, suitability, the
+# field form and the floater readings - lives on the model server. Same story
+# as every prefix above, and it is the reason the webapp's Inland Water page
+# showed "Not Found" for the water-body list: the call 404'd in this process
+# and never reached the model server at all.
+@app.api_route("/inland-water/{rest:path}", methods=["GET", "POST", "OPTIONS"])
 async def _proxy_prefixed(request: Request, rest: str = ""):
     return await _proxy(request, request.url.path)
 
