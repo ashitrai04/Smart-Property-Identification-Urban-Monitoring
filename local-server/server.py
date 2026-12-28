@@ -45,6 +45,12 @@ DATA_DIR = Path(os.environ.get("GEO_DATA_DIR", r"D:\GEO_SERVE"))
 # back "Not Found". One public address that serves both removes the race
 # instead of ordering around it.
 GPU_SERVER = os.environ.get("GPU_SERVER_URL", "http://127.0.0.1:8800").rstrip("/")
+# The inland-water module needs no GPU, no weights and no model code: it is
+# Sentinel-2 retrieval, a SQLite store and arithmetic. So it can be served by
+# its own process on another port while the model servers are busy with long
+# jobs that must not be restarted - which is the case this was added for.
+# Unset, inland water goes to the model server like every other prefix.
+IW_SERVER = os.environ.get("INLAND_WATER_URL", "").rstrip("/") or GPU_SERVER
 
 # The 3D digital twin, served from this machine at /twin.
 #
@@ -662,7 +668,7 @@ def health():
     }
 
 
-async def _proxy(request, path):
+async def _proxy(request, path, upstream=None):
     """Forward a model request to the GPU server and stream the reply back.
 
     Streamed rather than buffered in both directions: an upload can be 200 MB
@@ -670,7 +676,7 @@ async def _proxy(request, path):
     on a machine that is already running a 1.2 GB model.
     """
     import httpx
-    url = f"{GPU_SERVER}{path}"
+    url = f"{upstream or GPU_SERVER}{path}"
     if request.url.query:
         url += f"?{request.url.query}"
     # Host would point at this server, and hop-by-hop headers must not be
@@ -829,14 +835,22 @@ async def _area_routes(request: Request, rest: str = ""):
 # route here the call 404s inside this process and never reaches the model
 # server, which the webapp reads as "the model does not exist".
 @app.api_route("/classchange/{rest:path}", methods=["GET", "POST", "OPTIONS"])
+async def _proxy_prefixed(request: Request, rest: str = ""):
+    return await _proxy(request, request.url.path)
+
+
 # Inland water: the whole section - inventory, retrieval, suitability, the
 # field form and the floater readings - lives on the model server. Same story
 # as every prefix above, and it is the reason the webapp's Inland Water page
 # showed "Not Found" for the water-body list: the call 404'd in this process
 # and never reached the model server at all.
+#
+# Its own handler rather than one more decorator on the stack above, so that
+# it can aim at IW_SERVER: see the note there on serving it from a spare port
+# while the model servers are mid-job.
 @app.api_route("/inland-water/{rest:path}", methods=["GET", "POST", "OPTIONS"])
-async def _proxy_prefixed(request: Request, rest: str = ""):
-    return await _proxy(request, request.url.path)
+async def _proxy_inland_water(request: Request, rest: str = ""):
+    return await _proxy(request, request.url.path, upstream=IW_SERVER)
 
 
 # A model job's raster outputs. These must be proxied, NOT answered here: the
