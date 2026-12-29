@@ -8,6 +8,14 @@ datasets/
 __pycache__/
 .vercel
 .env*
+# `.env*` matches .env and .env.local but NOT config.env, r2.env or
+# upload.env - those END with .env, they do not start with it. This is a
+# public repo and those files hold the HF token, the R2 keys and the
+# Copernicus secret, so one `git add -A` on a serving node would publish
+# them. Match by suffix too. `*.env.example` is unaffected: it does not
+# end in .env.
+*.env
+!*.env.example
 
 # GPU server bundle: weights + runtime data stay out of git
 gpu-server/weights/*.pth
