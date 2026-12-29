@@ -1460,6 +1460,12 @@ async def area_start(payload: dict = Body(...)):
               # only) or "sam3" (the previous path), for comparing
               # the two on the same ground.
               "sat_detector", "sat_lo", "sat_core",
+              # Which detector draws DRONE footprints: "v4" is the
+              # fine-tuned package, anything else leaves the default.
+              # The rest are its own thresholds, overridable for a
+              # comparison but never changed silently.
+              "drone_detector", "v4_full_conf", "v4_zoom_conf",
+              "v4_unmerge_conf", "v4_min_px", "v4_exg_max",
               # Which land-cover classes survive into the result. Water
               # detection is this set to ["water"].
               "only_classes",

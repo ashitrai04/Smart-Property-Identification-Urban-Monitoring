@@ -1243,7 +1243,24 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
               and str(params.get("sat_detector") or "").strip().lower() in ("v2", "seamless"))
     if sat_v2:
         use_suite = False
+    # Drone Version 4: the fine-tuned detector alone, chosen per run with
+    # drone_detector "v4". It is not a checkpoint swap like the satellite
+    # pair - it arrives with its own tiling (1008 px clips on a 896 px
+    # step), its own five-crop zoom rescue, its own CAD regulariser and its
+    # own strict zero-overlap resolution. So neither the pairing nor the
+    # seamless HiSup path applies to it, and both are switched off rather
+    # than left to run and be overwritten.
+    #
+    # Measured by the package on 48 strictly unseen Ongole drone clips
+    # (3,594 ground-truth buildings): F1@50 0.7544, P 0.6972, R 0.8219.
+    # On its 16-clip dense subset it scores 0.7707 against 0.5601 for the
+    # paired segmenter and 0.6775 for the detector without fine-tuning.
+    drone_v4 = (hisup_variant == "drone"
+                and str(params.get("drone_detector") or "").strip().lower() == "v4")
+    if drone_v4:
+        use_suite = False
     seamless = ((hisup_variant == "drone" or sat_v2) and not use_suite
+                and not drone_v4
                 and str(params.get("tiling") or "seamless").lower() != "chips")
     seam_stride = 128 if len(scales) > 1 else None
     suite_backend = params.get("suite_backend") or "sam3"
@@ -1596,6 +1613,22 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                         return []
                     return (B._vote(passes, 0.5, min_votes)[0]
                             if len(passes) > 1 else passes[0])
+                if drone_v4:
+                    # The package's whole pipeline for this window. It
+                    # returns [(Polygon, score)] in this window's pixel
+                    # frame - the same contract B._to_shapely produces -
+                    # so it joins the common path here and nothing
+                    # downstream needs to know which detector drew it.
+                    import dronebuildings_v4 as V4
+                    sh = V4.extract_buildings(
+                        rgb, gsd,
+                        full_conf=params.get("v4_full_conf"),
+                        zoom_conf=params.get("v4_zoom_conf"),
+                        unmerge_conf=params.get("v4_unmerge_conf"),
+                        min_px=params.get("v4_min_px"),
+                        exg_max=params.get("v4_exg_max"))
+                    scored.extend(sh)
+                    return B._dedup(sh)
                 if seamless and sat_v2:
                     # Its own swept operating point: the drone thresholds
                     # (and the panel's seed confidence, swept for drone)

@@ -300,6 +300,8 @@ const METHODS_BY_KIND = {
           note: "the default for drone imagery" },
         { id: "v3", label: "Version 3 — paired segmenter",
           note: "separates touching roofs better; slower" },
+        { id: "v4", label: "Version 4 — trained on this city",
+          note: "fine-tuned on Ongole drone imagery: finds more buildings (recall 0.82 against 0.72), rejects trees, and never draws two outlines over each other. Measured on 3,594 buildings the model had never seen. Slower than Standard." },
     ],
     satellite: [
         { id: "standard", label: "Standard — paired segmenter",
@@ -331,12 +333,17 @@ const imageMeets = (im, features) => {
 const methodParams = (task, method) =>
     (task === "scene3d"
         ? (method === "v2" ? { sat_detector: "v2" }
-            : method === "v3" ? { hisup_only: false } : { hisup_only: true })
+            : method === "v4" ? { drone_detector: "v4" }
+                : method === "v3" ? { hisup_only: false } : { hisup_only: true })
         : task !== "hisup" ? {}
             : method === "v3" ? { hisup_only: false }
-                : method === "v2" ? { sat_detector: "v2" } : {});
+                : method === "v4" ? { drone_detector: "v4" }
+                    : method === "v2" ? { sat_detector: "v2" } : {});
 const methodSuffix = (task, method) =>
-    (task !== "hisup" && task !== "scene3d" ? "" : method === "v3" ? " (version 3)" : method === "v2" ? " (v2)" : "");
+    (task !== "hisup" && task !== "scene3d" ? ""
+        : method === "v3" ? " (version 3)"
+            : method === "v4" ? " (version 4)"
+                : method === "v2" ? " (v2)" : "");
 
 // How long a building shows its raw outline before the regularized one
 // replaces it. Long enough to see the shape snap square, short enough that a
