@@ -168,9 +168,20 @@ def main():
     print("file  :", a.gpkg)
     print("layer :", a.layer or "(first)")
     print("crs   :", gdf.crs)
-    if gdf.crs is not None and gdf.crs.is_geographic:
-        print("  ! geographic CRS - areas are in square degrees, so --min-area "
-              "is meaningless here. Reproject to a metric CRS first.")
+    # A finished run is written in EPSG:4326, where .area is square degrees -
+    # so every threshold here (min-area, slivers, the overlap share) would be
+    # measured in the wrong unit, and a sliver check in square degrees passes
+    # everything. Measure in metres instead, and say so.
+    native = gdf.crs
+    if native is not None and native.is_geographic:
+        metric = gdf.estimate_utm_crs()
+        gdf = gdf.to_crs(metric)
+        print("      geographic, so measured in", metric.to_string(),
+              "- areas below are square metres")
+        if a.fix:
+            print("      --fix output will be written in that CRS, not",
+                  native.to_string(), "(repairing in degrees would move "
+                  "corners by metres)")
 
     before = audit(gdf, Polygon, MultiPolygon, STRtree, a.min_area, a.overlap,
                    a.overlap_bad, a.dup_iou)
