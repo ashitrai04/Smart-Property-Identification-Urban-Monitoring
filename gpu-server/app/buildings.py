@@ -1657,6 +1657,51 @@ def area_cancel(jid: str):
     return {"id": jid, "status": "cancelled"}
 
 
+@area_router.delete("/{jid}")
+@router.delete("/area/{jid}")
+def area_delete(jid: str):
+    """Delete a run and its results from this node, for good.
+
+    Deleting in the webapp used only to drop the run from the Recent runs
+    list; the job row and its GeoPackage stayed here, so the disk never came
+    back and the run was still in /area/tasks. This removes both.
+
+    A job still queued or running is cancelled and left alone: the runner
+    holds its result directory open between windows, and removing the row
+    underneath it would have the worker write into a directory that no
+    longer has an owner. Cancel, wait for it to stop, then delete.
+    """
+    import shutil
+    import db
+    from config import RESULTS
+    row = db.get_job(jid)
+    if not row:
+        raise HTTPException(404, "no such job")
+    row = dict(row)
+    if row.get("status") in ("queued", "running"):
+        db.update_job(jid, status="cancelled")
+        raise HTTPException(409, "that run is still going - it has been "
+                                 "cancelled, delete it once it has stopped")
+    # Only ever inside RESULTS, and only this job's own directory: the id
+    # comes off the wire, and a result_dir recorded by an older version of
+    # this server is not to be trusted with shutil.rmtree.
+    root = os.path.realpath(str(RESULTS))
+    freed, removed = 0, None
+    d = os.path.realpath(os.path.join(root, jid))
+    if os.path.commonpath([root, d]) == root and os.path.isdir(d):
+        for base, _, files in os.walk(d):
+            for f in files:
+                try:
+                    freed += os.path.getsize(os.path.join(base, f))
+                except OSError:
+                    pass
+        shutil.rmtree(d, ignore_errors=True)
+        removed = d
+    db.delete_job(jid)
+    return {"deleted": jid, "results_removed": removed,
+            "bytes_freed": freed}
+
+
 @area_router.post("/{jid}/resume")
 @router.post("/area/{jid}/resume")
 def area_resume(jid: str):

@@ -168,6 +168,12 @@ def get_job(jid):
     return _row(conn().execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone())
 
 
+def delete_job(jid):
+    """Forget a job. The caller removes its result directory."""
+    conn().execute("DELETE FROM jobs WHERE id=?", (jid,))
+    conn().commit()
+
+
 def list_jobs(imagery_id=None):
     if imagery_id:
         rows = conn().execute("SELECT * FROM jobs WHERE imagery_id=? ORDER BY created DESC", (imagery_id,))

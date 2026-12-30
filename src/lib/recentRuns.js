@@ -103,7 +103,9 @@ async function call(base, path, init) {
     if (!r.ok) {
         let why = `HTTP ${r.status}`;
         try { why = (await r.json()).detail || why; } catch { /* not JSON */ }
-        throw new Error(why);
+        const e = new Error(why);
+        e.status = r.status;          // callers branch on it - 409 is "still running"
+        throw e;
     }
     return r.json();
 }
@@ -186,10 +188,27 @@ export async function refreshRunning(base, rows) {
 export async function deleteRun(base, jobId) {
     let failed = null;
     if (base) {
+        // The run itself first: its row in the model server's catalogue and
+        // its result directory. Deleting used to mean only "drop it from this
+        // list", so the GeoPackage stayed on the node for good and the run was
+        // still in /area/tasks.
+        try {
+            await call(base, `/area/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+        } catch (e) {
+            if (e.status === 409) {
+                // Queued or running. The server has cancelled it; nothing is
+                // removed, so the row stays and the next click finishes it.
+                throw e;
+            }
+            // 404 is fine: already gone, or this run belongs to another node.
+            if (e.status !== 404) failed = e;
+        }
+        // Then the shared list, which tombstones the id so no client puts
+        // it back.
         try {
             await call(base, `/runs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
         } catch (e) {
-            failed = e;
+            failed = failed || e;
         }
     }
     const rows = forgetRun(jobId);

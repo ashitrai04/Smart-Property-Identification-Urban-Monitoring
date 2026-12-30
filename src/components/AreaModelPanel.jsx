@@ -3777,15 +3777,21 @@ function RecentRunRow({ run, replaying, onReplay, onChange, onError }) {
                                 onChange(await deleteRun(base, run.jobId));
                                 onError("");
                             } catch (e) {
-                                // The row goes either way - deleteRun drops the
-                                // local copy first - but say so when the server
-                                // kept it, because the next sync brings it back
-                                // and the silence made that look like the button
-                                // was broken.
                                 onChange(e.rows || listRuns());
-                                onError(`Removed here, but the server kept it: ${
-                                    String(e.message || e).slice(0, 140)
-                                }. It will reappear on the next refresh.`);
+                                onError(e.status === 409
+                                    // Nothing was deleted: the run was still
+                                    // going, so the server cancelled it and
+                                    // kept everything. The row stays on
+                                    // purpose, for a second click.
+                                    ? "That run was still going, so it has been "
+                                      + "cancelled instead. Delete it again once "
+                                      + "it has stopped."
+                                    // Deleted here but not there, which the
+                                    // next sync would undo. Silence about that
+                                    // made the button look broken.
+                                    : `Removed here, but the server kept it: ${
+                                        String(e.message || e).slice(0, 140)
+                                    }. It may reappear on the next refresh.`);
                             }
                         }}
                         className="rounded px-1 py-1" style={{ color: "var(--text-muted)" }}>

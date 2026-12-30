@@ -311,6 +311,41 @@ class SplitRuns:
             self._save(m)
         return {"id": pid, "status": "cancelled"}
 
+    def remove(self, pid):
+        """Delete a split run: every piece on the model server, then us.
+
+        A piece is deleted by the same route the webapp uses for a plain run,
+        so there is one definition of what deleting means. A run still going
+        is cancelled and refused, as the model server does - the pieces have
+        to stop before their directories can go.
+        """
+        import shutil
+        m = self.get(pid)
+        if not m:
+            return None
+        if m.get("status") in ("queued", "running"):
+            self.cancel(pid)
+            return {"id": pid, "status": "cancelled", "deleted": False,
+                    "detail": "that run is still going - it has been "
+                              "cancelled, delete it once it has stopped"}
+        gone, failed = [], []
+        for part in m.get("parts") or []:
+            jid = part.get("job")
+            if not jid:
+                continue
+            try:
+                _http("%s/area/%s" % (self.gpu, jid), None, method="DELETE", timeout=120)
+                gone.append(jid)
+            except Exception as e:                            # noqa: BLE001
+                failed.append("%s: %s" % (jid, e))
+        shutil.rmtree(self._dir(pid), ignore_errors=True)
+        with self.lock:
+            self.runs.pop(pid, None)
+            self.tile_cache = {k: v for k, v in self.tile_cache.items()
+                               if not str(k).startswith(pid)}
+        return {"id": pid, "deleted": True, "parts_deleted": gone,
+                "parts_failed": failed}
+
     # ── what the panel polls ──────────────────────────────────────
     def status(self, pid):
         m = self.get(pid)

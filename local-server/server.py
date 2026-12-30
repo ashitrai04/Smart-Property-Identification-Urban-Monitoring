@@ -788,13 +788,18 @@ async def _area_submit(request: Request):
     return await _proxy_body(request, request.url.path, raw)
 
 
-@app.api_route("/area/{rest:path}", methods=["GET", "POST", "OPTIONS"])
+@app.api_route("/area/{rest:path}", methods=["GET", "POST", "DELETE", "OPTIONS"])
 async def _area_routes(request: Request, rest: str = ""):
     head = rest.split("/", 1)[0]
     if _SJ.SplitRuns.is_split(head):
         sj = _splits()
         tail = rest[len(head):].strip("/")
-        if tail == "":
+        if tail == "" and request.method == "DELETE":
+            # Dispatch here is by path, so the method has to be asked for
+            # explicitly: without this a DELETE of a split run answered with
+            # its status and deleted nothing.
+            st = await run_in_threadpool(sj.remove, head)
+        elif tail == "":
             st = sj.status(head)
         elif tail == "live":
             st = sj.live(head)
