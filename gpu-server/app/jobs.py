@@ -1645,7 +1645,8 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
                         zoom_conf=params.get("v4_zoom_conf"),
                         unmerge_conf=params.get("v4_unmerge_conf"),
                         min_px=params.get("v4_min_px"),
-                        exg_max=params.get("v4_exg_max"))
+                        exg_max=params.get("v4_exg_max"),
+                        step=params.get("v4_step"))
                     scored.extend(sh)
                     return B._dedup(sh)
                 if seamless and sat_v2:

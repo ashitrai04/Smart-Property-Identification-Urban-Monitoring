@@ -113,7 +113,29 @@ DEVICE = os.environ.get("SEG_DEVICE") or ("cuda" if torch.cuda.is_available() el
 # window is resampled to that rather than the thresholds rescaled.
 WORK_GSD = float(os.environ.get("DRONE_V4_GSD", "0.12"))
 CLIP = 1008
-STEP = 896          # the package's own tiling step in run_geotiff()
+# The package tiles run_geotiff() on a 896 px step, which leaves consecutive
+# clips overlapping by CLIP - STEP = 112 px, 13.4 m at the trained resolution.
+# A roof longer than that overlap can straddle the band where one clip ends
+# before it does and the next starts after it began: both see a partial, and
+# _resolve_across_clips keeps both halves, because it deduplicates and does
+# not merge. Houses are shorter than 13.4 m and never hit it; a 60 m shed hits
+# it at roughly two boundaries in five.
+#
+# Raising that overlap is NOT free, and it is not the default for a measured
+# reason. On 273 m of Repalle, dropping the step to 633 (45 m of overlap) lost
+# 28 of 348 normal buildings and changed the area of 68 more by over 5%, some
+# by nearly 40%: the extra overlap yields more near-duplicate detections of
+# one roof, and any pair overlapping at 18% or less goes down the
+# subtract-rather-than-drop path above and gets nibbled instead of
+# deduplicated. That test area held no roof over 45 m, so it paid the whole
+# cost for none of the benefit.
+#
+# So the package's 896 stays, and the overlap is opt-in per job through
+# v4_step (or DRONE_V4_STEP here) for an area known to hold long roofs:
+#   896 -> 13.4 m   633 -> 45.0 m   504 -> 60.5 m   336 -> 80.6 m
+# Splits at clip seams want a seam-merge, not more overlap - see the note on
+# _resolve_across_clips, which deduplicates and does not merge.
+STEP = int(os.environ.get("DRONE_V4_STEP", "896"))
 
 # The package's defaults, overridable per request but never silently.
 FULL_CONF = float(os.environ.get("DRONE_V4_FULL_CONF", "0.24"))
@@ -559,7 +581,7 @@ def _resolve_across_clips(items):
 
 
 def extract_buildings(rgb, gsd, device=None, full_conf=None, zoom_conf=None,
-                      unmerge_conf=None, min_px=None, exg_max=None):
+                      unmerge_conf=None, min_px=None, exg_max=None, step=None):
     """Buildings in one drawn window.
 
     `rgb` is HxWx3 uint8 at `gsd` metres per pixel. Returns
@@ -607,8 +629,18 @@ def extract_buildings(rgb, gsd, device=None, full_conf=None, zoom_conf=None,
               exg_max=EXG_MAX if exg_max is None else float(exg_max))
 
     items = []
-    for r in range(0, max(1, Hw - CLIP + STEP), STEP):
-        for c in range(0, max(1, Ww - CLIP + STEP), STEP):
+    # Consecutive clips overlap by CLIP - st. A building is guaranteed to sit
+    # wholly inside SOME clip only if it is shorter than that overlap: longer
+    # than it, and it can straddle the band where one clip ends before the
+    # roof does and the next begins after it started, so both see a partial
+    # and _resolve_across_clips keeps both halves - it deduplicates, it does
+    # not merge. At the package's 896 the overlap is 112 px, 13.4 m at the
+    # trained resolution, which is why long roofs come back cut in half while
+    # houses do not. Lowering st widens that guarantee at the cost of
+    # (STEP/st)^2 forward passes.
+    st = STEP if step is None else max(64, min(CLIP, int(step)))
+    for r in range(0, max(1, Hw - CLIP + st), st):
+        for c in range(0, max(1, Ww - CLIP + st), st):
             r0 = min(r, max(0, Hw - CLIP))
             c0 = min(c, max(0, Ww - CLIP))
             sub = work[r0:r0 + CLIP, c0:c0 + CLIP]

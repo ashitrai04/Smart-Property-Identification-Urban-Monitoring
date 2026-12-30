@@ -1465,7 +1465,7 @@ async def area_start(payload: dict = Body(...)):
               # The rest are its own thresholds, overridable for a
               # comparison but never changed silently.
               "drone_detector", "v4_full_conf", "v4_zoom_conf",
-              "v4_unmerge_conf", "v4_min_px", "v4_exg_max",
+              "v4_unmerge_conf", "v4_min_px", "v4_exg_max", "v4_step",
               # Which land-cover classes survive into the result. Water
               # detection is this set to ["water"].
               "only_classes",
