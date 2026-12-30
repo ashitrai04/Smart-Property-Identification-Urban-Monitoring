@@ -30,6 +30,8 @@ from pathlib import Path
 RUNS_KEY = "runtime/recent_runs.json"
 # No limit: every run is kept until it is deleted by hand.
 RUNS_MAX = None
+# Ids of deleted runs, so a client with older news cannot put one back.
+TOMBSTONE_MAX = 2000
 _lock = threading.Lock()
 
 # What a stored run may carry, and how long each text field may be. The list
@@ -88,13 +90,21 @@ class Store:
                 raw = s3.get_object(Bucket=bucket, Key=RUNS_KEY)["Body"].read()
             else:
                 raw = self.local.read_bytes()
-            rows = json.loads(raw)
-            return rows if isinstance(rows, list) else []
+            doc = json.loads(raw)
         except Exception:                                     # noqa: BLE001
-            return []
+            return [], {}
+        # Older hosts wrote a bare list. Read either shape; write the new one.
+        if isinstance(doc, list):
+            return doc, {}
+        if isinstance(doc, dict):
+            rows = doc.get("runs")
+            dead = doc.get("deleted")
+            return (rows if isinstance(rows, list) else [],
+                    dead if isinstance(dead, dict) else {})
+        return [], {}
 
-    def _write(self, rows):
-        body = json.dumps(rows).encode()
+    def _write(self, rows, dead=None):
+        body = json.dumps({"runs": rows, "deleted": dead or {}}).encode()
         if self._r2:
             s3, bucket = self._r2
             s3.put_object(Bucket=bucket, Key=RUNS_KEY, Body=body,
@@ -106,33 +116,66 @@ class Store:
             os.replace(tmp, self.local)
 
     def list(self):
-        return self._read()
+        rows, dead = self._read()
+        return [r for r in rows if r.get("jobId") not in dead]
 
     def add(self, run):
+        """Record a run - unless it was deleted, in which case ignore it.
+
+        Deleting used to be undone by the next client to sync. syncRuns sends
+        up every run the shared list does not have, and a run that was deleted
+        is indistinguishable from one the server has never seen, so any tab,
+        browser or phone still holding it put it straight back. The same tab
+        could do it to itself: the rail and the panel sync independently, so
+        one could read the list before a delete and write it back after.
+
+        A deleted id is therefore remembered, and an add for it is dropped
+        rather than refused - the client is not wrong to have offered it, it
+        simply has older news. TOMBSTONE_MAX of them are kept, newest first.
+        """
         run = _clean(run)
         if not run:
             raise ValueError("not a run")
         with _lock:
-            rows = [r for r in self._read() if r.get("jobId") != run["jobId"]]
+            rows, dead = self._read()
+            if run["jobId"] in dead:
+                return [r for r in rows if r.get("jobId") not in dead]
+            rows = [r for r in rows if r.get("jobId") != run["jobId"]]
             rows.insert(0, run)
             rows.sort(key=lambda r: -(r.get("when") or 0))
-            self._write(rows)
+            self._write(rows, dead)
             return rows
 
     def update(self, jid, **fields):
         with _lock:
-            rows = self._read()
+            rows, dead = self._read()
+            if jid in dead:
+                return [r for r in rows if r.get("jobId") not in dead]
             for r in rows:
                 if r.get("jobId") == jid:
                     r.update({k: v for k, v in fields.items() if k in _FIELDS})
-            self._write(rows)
+            self._write(rows, dead)
             return rows
 
     def remove(self, jid):
         with _lock:
-            rows = [r for r in self._read() if r.get("jobId") != jid]
-            self._write(rows)
-            return rows
+            rows, dead = self._read()
+            rows = [r for r in rows if r.get("jobId") != jid]
+            dead = dict(dead)
+            dead[jid] = int(time.time())
+            if len(dead) > TOMBSTONE_MAX:
+                keep = sorted(dead.items(), key=lambda kv: -kv[1])[:TOMBSTONE_MAX]
+                dead = dict(keep)
+            self._write(rows, dead)
+            return [r for r in rows if r.get("jobId") not in dead]
+
+    def forget_deletion(self, jid):
+        """Let a deleted id be recorded again, should one ever need to."""
+        with _lock:
+            rows, dead = self._read()
+            dead = {k: v for k, v in dead.items() if k != jid}
+            self._write(rows, dead)
+            return [r for r in rows if r.get("jobId") not in dead]
 
 
 # ── publishing a run under its image ─────────────────────────────

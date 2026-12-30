@@ -170,10 +170,32 @@ export async function refreshRunning(base, rows) {
     return changed ? read().sort(newestFirst) : rows;
 }
 
+/**
+ * Delete a run everywhere, server first.
+ *
+ * Server first because forgetting it here only makes it invisible to this
+ * browser: syncRuns sends up every run the shared list is missing, so until
+ * the server knows it is gone, the next sync - from this tab, another tab, or
+ * a phone left open - puts it straight back. The server keeps a tombstone so
+ * a late push cannot undo the deletion.
+ *
+ * Throws when the server refused, AFTER dropping the local copy, so the list
+ * still updates but the caller can say it did not stick. Swallowing that was
+ * why a deleted run came back on refresh with nothing explaining it.
+ */
 export async function deleteRun(base, jobId) {
-    const rows = forgetRun(jobId);
+    let failed = null;
     if (base) {
-        try { await call(base, `/runs/${encodeURIComponent(jobId)}`, { method: "DELETE" }); } catch { /* local copy already updated */ }
+        try {
+            await call(base, `/runs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+        } catch (e) {
+            failed = e;
+        }
+    }
+    const rows = forgetRun(jobId);
+    if (failed) {
+        failed.rows = rows;
+        throw failed;
     }
     return rows;
 }

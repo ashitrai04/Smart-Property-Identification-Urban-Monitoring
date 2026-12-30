@@ -3773,7 +3773,20 @@ function RecentRunRow({ run, replaying, onReplay, onChange, onError }) {
                             if (run.publishedAs) {
                                 try { await unpublishRun(base, run.jobId); } catch { /* still removed from the list */ }
                             }
-                            onChange(await deleteRun(base, run.jobId));
+                            try {
+                                onChange(await deleteRun(base, run.jobId));
+                                onError("");
+                            } catch (e) {
+                                // The row goes either way - deleteRun drops the
+                                // local copy first - but say so when the server
+                                // kept it, because the next sync brings it back
+                                // and the silence made that look like the button
+                                // was broken.
+                                onChange(e.rows || listRuns());
+                                onError(`Removed here, but the server kept it: ${
+                                    String(e.message || e).slice(0, 140)
+                                }. It will reappear on the next refresh.`);
+                            }
                         }}
                         className="rounded px-1 py-1" style={{ color: "var(--text-muted)" }}>
                     <Trash2 size={12} />
