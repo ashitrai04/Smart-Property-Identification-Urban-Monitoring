@@ -95,6 +95,46 @@ UNMERGE_CONF = float(os.environ.get("DRONE_V4_UNMERGE_CONF", "0.44"))
 MIN_PX = int(os.environ.get("DRONE_V4_MIN_PX", "450"))
 EXG_MAX = float(os.environ.get("DRONE_V4_EXG_MAX", "0.14"))
 
+# The margin a window keeps out of its own edge, in metres. 192 px at the
+# trained 0.12 m/px, which is what the seamless path uses: a roof longer
+# than twice this sitting on a window boundary would be cut.
+MARGIN_M = 192 * WORK_GSD
+# Biggest window, in SOURCE pixels, we will ask a caller to read at once.
+# 6144 px of 0.03 m imagery is 113 MB of RGB; beyond that the read, not the
+# forward pass, becomes the cost.
+MAX_WINDOW = int(os.environ.get("DRONE_V4_MAX_WINDOW", "6144"))
+
+
+def window_for(gsd):
+    """Window size and edge margin, in source pixels, for imagery at `gsd`.
+
+    extract_buildings resamples the window to WORK_GSD and tiles THAT into
+    CLIP px clips on a STEP px step, so a window has to be chosen in ground
+    metres - a fixed pixel size cannot hold across resolutions. At 0.12 m/px
+    a 1536 px window is 184 m and tiles cleanly; at 0.03 m/px the same 1536
+    px is 46 m, under half a clip, so most of what the detector saw was
+    mirrored padding rather than ground.
+
+    Returns (window_px, margin_px), the window being the largest whole
+    number of clips that still fits MAX_WINDOW source pixels.
+    """
+    gsd = float(gsd)
+    if gsd <= 0:
+        raise ValueError("gsd must be positive")
+    work = CLIP
+    for k in (2, 1, 0):
+        cand = CLIP + k * STEP
+        if int(round(cand * WORK_GSD / gsd)) <= MAX_WINDOW:
+            work = cand
+            break
+    win = max(CLIP, int(round(work * WORK_GSD / gsd)))
+    margin = max(8, int(round(MARGIN_M / gsd)))
+    # The kept band has to stay a real fraction of the window, or the grid
+    # advances too slowly to finish.
+    if win - 2 * margin < win // 4:
+        margin = max(8, win // 8)
+    return win, margin
+
 _LOCK = threading.Lock()
 _MODEL = None
 _PROMPT = None
@@ -506,12 +546,24 @@ def extract_buildings(rgb, gsd, device=None, full_conf=None, zoom_conf=None,
     # To the resolution the checkpoint was trained at.
     f = float(gsd) / WORK_GSD
     if abs(f - 1.0) < 0.02:
-        work, inv = rgb, 1.0
+        work, invx, invy = rgb, 1.0, 1.0
     else:
+        # To the trained resolution, exactly. Clamping these up to CLIP, as
+        # the first version did, served the model a different resolution
+        # from the one it was trained at AND then mapped the polygons back
+        # with a factor that no longer matched the resize. On 0.03 m drone
+        # imagery in a 1536 px window it showed the detector 0.046 m/px
+        # instead of 0.12 and inflated every footprint 6.89x in area. A
+        # window smaller than one clip is handled by the padding below,
+        # which is what that clamp was reaching for.
+        ww = max(1, int(round(W * f)))
+        hh = max(1, int(round(H * f)))
         work = cv2.resize(
-            rgb, (max(CLIP, int(round(W * f))), max(CLIP, int(round(H * f)))),
+            rgb, (ww, hh),
             interpolation=(cv2.INTER_AREA if f < 1 else cv2.INTER_CUBIC))
-        inv = 1.0 / f
+        # Taken from the size actually produced, not from 1/f, so rounding
+        # in the line above cannot leak into the geometry.
+        invx, invy = W / float(ww), H / float(hh)
     Hw, Ww = work.shape[:2]
 
     # Pad rather than refuse when the drawn area is smaller than one clip:
@@ -547,8 +599,8 @@ def extract_buildings(rgb, gsd, device=None, full_conf=None, zoom_conf=None,
     out = []
     frame = sbox(0, 0, W, H)
     for g, sc in resolved:
-        if inv != 1.0:
-            g = Polygon([(x * inv, y * inv) for x, y in g.exterior.coords])
+        if invx != 1.0 or invy != 1.0:
+            g = Polygon([(x * invx, y * invy) for x, y in g.exterior.coords])
         if not g.is_valid:
             g = g.buffer(0)
         if isinstance(g, MultiPolygon):

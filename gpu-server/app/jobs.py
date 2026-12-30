@@ -1345,16 +1345,20 @@ def _run_hisup(job, img, out_dir, *, params_override=None,
         #   window boundary is cut, and a footprint is kept by the window
         #   holding its centre. 192 px is 24 m, as for seamless.
         #
-        #   width: v4 resamples the window to 0.12 m/px and tiles it into
-        #   1008 px clips on a 896 px step. A 1024 px window becomes 1067 px
-        #   of work frame - 59 px more than one clip - so it tiled into FOUR
-        #   near-identical clips offset by 59 px: 24 forward passes to cover
-        #   one clip of ground. At 1536 the work frame is 1600 px and the
-        #   clips sit at 0 and 592, which is real coverage. Same 24 passes,
-        #   1.65x the ground per pass.
+        #   width: v4 resamples the window to 0.12 m/px and tiles THAT into
+        #   1008 px clips on a 896 px step, so its window has to be sized in
+        #   ground metres. One pixel figure cannot serve every resolution:
+        #   1536 px is 184 m at 0.12 m/px, but only 46 m at the 0.03 m of a
+        #   drone survey - under half a clip, which left most of every clip
+        #   the detector saw as mirrored padding instead of ground.
+        #   window_for() returns whole clips, and a 23 m margin, at any
+        #   resolution. An explicit `window` param still overrides it.
         wide = seamless or drone_v4
         wov = 192 if wide else OVERLAP
         win = int(params.get("window") or (1536 if wide else 1024))
+        if drone_v4 and not params.get("window"):
+            import dronebuildings_v4 as _V4
+            win, wov = _V4.window_for(gsd)
         step = win - 2 * wov
         cells = _aoi_cells(aoi, T, W, H, win, step)
         if not cells:
