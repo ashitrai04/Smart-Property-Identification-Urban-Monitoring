@@ -632,10 +632,23 @@ def _use_context(aoi, crs, need=("survey", "estates", "roads")):
         import floorchange as FC
     except Exception:
         return None, None, None
-    geo = os.environ.get("GEO_DATA_DIR") or r"D:\GEO_SERVE"
+    geo = os.environ.get("GEO_DATA_DIR")
+    if not geo:
+        # Sibling of the checkout, which is where go_live.sh points
+        # GEO_DATA_DIR. The default used to be a Windows path outright: on a
+        # Linux node it resolved to nothing, the survey was skipped WITHOUT A
+        # WORD - a missing file takes the else of an os.path.exists, it does
+        # not raise - and every footprint came back with no ward, no use and
+        # no record. Columns absent, not merely empty, which reads like the
+        # detector dropped them.
+        cand = Path(__file__).resolve().parents[3] / "GEO_SERVE"
+        geo = str(cand) if cand.is_dir() else r"D:\GEO_SERVE"
     survey_path = os.path.join(geo, "Ongole_survey_2017.gpkg")
     ctx_path = os.path.join(geo, "_reference", "ongole_context.gpkg")
     survey = estates = roads = None
+    if "survey" in need and aoi is not None and not os.path.exists(survey_path):
+        print("[use] no survey at %s - footprints will carry no ward, use or "
+              "record. Set GEO_DATA_DIR on this node." % survey_path, flush=True)
     try:
         if "survey" in need and os.path.exists(survey_path) and aoi is not None:
             # Padded, because a building on the AOI edge is judged by
