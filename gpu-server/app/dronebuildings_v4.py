@@ -34,6 +34,7 @@ and zero overlapping pairs above 1 %. On the 16-clip dense subset the same
 package scores the paired segmenter path at F1 0.5601 and zero-shot SAM 3.1
 at 0.6775, against 0.7707 for this checkpoint.
 """
+import glob
 import os
 import threading
 
@@ -69,8 +70,34 @@ def build_sam3_image_model(**kw):
     return _build(**kw)
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WEIGHTS = os.environ.get("DRONE_V4_WEIGHTS") or os.path.join(
-    HERE, "weights", "sam3_drone_v4", "sam3.1_ongole_drone_best_fp16.safetensors")
+def _find_weights():
+    """The checkpoint this node serves.
+
+    DRONE_V4_WEIGHTS wins outright. Otherwise the newest of the known
+    filenames that is actually present, because the nodes do not all carry
+    the same one: a node given a retrained checkpoint keeps the training
+    run's own name rather than being made to overwrite the earlier file,
+    and health() reports which one answered. The last name is the fallback
+    for the error message when none of them is there.
+    """
+    env = os.environ.get("DRONE_V4_WEIGHTS")
+    if env:
+        return env
+    d = os.path.join(HERE, "weights", "sam3_drone_v4")
+    names = ("sam3.1_ongole_full_best_fp16.safetensors",
+             "sam3.1_ongole_drone_best_fp16.safetensors")
+    here = [os.path.join(d, n) for n in names if os.path.exists(os.path.join(d, n))]
+    if here:
+        return max(here, key=os.path.getmtime)
+    # Anything else dropped in that directory, newest first - so a checkpoint
+    # named something we have not seen still gets served rather than ignored.
+    loose = glob.glob(os.path.join(d, "*.safetensors"))
+    if loose:
+        return max(loose, key=os.path.getmtime)
+    return os.path.join(d, names[0])
+
+
+WEIGHTS = _find_weights()
 
 # SAM 3.1's text encoder needs the CLIP BPE vocabulary; the wheel does not
 # ship it. Same copy bldgchange_arch.py uses.
@@ -625,4 +652,16 @@ def health():
             "work_gsd": WORK_GSD, "clip_px": CLIP, "step_px": STEP,
             "full_conf": FULL_CONF, "zoom_conf": ZOOM_CONF,
             "unmerge_conf": UNMERGE_CONF, "min_px": MIN_PX, "exg_max": EXG_MAX,
-            "note": "fine-tuned drone detector, F1@50 0.7544 on 48 unseen clips"}
+            # Tied to the file actually being served: a node carrying the
+            # retrained checkpoint must not report the earlier one's score.
+            "note": _NOTES.get(os.path.basename(WEIGHTS), _NOTES[None])}
+
+
+_NOTES = {
+    "sam3.1_ongole_drone_best_fp16.safetensors":
+        "fine-tuned drone detector, F1@50 0.7544 on 48 unseen clips",
+    "sam3.1_ongole_full_best_fp16.safetensors":
+        "fine-tuned drone detector, retrained on the full Ongole survey; "
+        "not yet scored on a held-out set",
+    None: "fine-tuned drone detector; this checkpoint has no recorded score",
+}
