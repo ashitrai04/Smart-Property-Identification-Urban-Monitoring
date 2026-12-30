@@ -125,6 +125,7 @@ QUALITY = [
 # model names: the platform does not show them.
 METHOD = [
     ("Standard — the default for the imagery", {}),
+    ("Version 4 — trained on this city (drone imagery)", {"drone_detector": "v4"}),
     ("Version 3 — paired segmenter (drone imagery)", {"hisup_only": False}),
     ("v2 — seamless single detector (satellite imagery)", {"sat_detector": "v2"}),
 ]
@@ -645,10 +646,15 @@ class DelineatorPanel(QWidget):
         self.method = QComboBox()
         self.method.addItems([m[0] for m in METHOD])
         self.method.setToolTip(
-            "Standard runs the default for the imagery. Version 3 (drone) "
-            "pairs the detector with a segmenter that draws each roof - "
-            "slower, better where roofs touch. v2 (satellite) reads one "
-            "blended map with no segmenter - far fewer false buildings.")
+            "Standard runs the default for the imagery. Version 4 (drone) "
+            "is fine-tuned on this city's own survey: it finds more "
+            "buildings, rejects trees, and never draws two outlines over "
+            "each other - slower than Standard. Version 3 (drone) pairs "
+            "the detector with a segmenter that draws each roof - slower, "
+            "better where roofs touch. v2 (satellite) reads one blended "
+            "map with no segmenter - far fewer false buildings.\n\n"
+            "A method meant for other imagery is ignored, so Standard is "
+            "always safe.")
         f.addRow("Method", self.method)
 
         self.regularize = QCheckBox("Square off to rectilinear outlines")
